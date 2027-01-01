@@ -18,6 +18,7 @@ from card_grading import (
     activity,
     app,
     app_card_ops,
+    app_cards,
     capture,
     catalogue,
     dashboard,
@@ -40,6 +41,8 @@ ROUTE = "/api/identities/local/v1"
 READ = dict(ROSE, team="Reds", player_position="", read_by="Mac", identify_note="",
             evidence=dict(front="Pete Rose", back="Pete Rose", number="320", sure=True, twin=False, warning=""))
 PAIR = dict(reading=READ, suggestions=[ROSE], front_rotation=0, back_rotation=0)
+MINI = dict(ROSE, brand="TOPPS MINI")
+SIZE_NOTE = "Read on Mac: The same card in two sizes: a photo does not show which one this is."
 
 
 def plan(api, batch=""):
@@ -106,6 +109,157 @@ def test_mac_reader_opt_in_and_missing_executable(service, tmp_path, monkeypatch
     with pytest.raises(app.ApiError, match="CardAtlasReader"):
         app.make_server(unused, port=0, mac_reader=True)
     assert not unused.exists()
+
+
+def size_pair(api, *, standard=False, other="Pete Rose", dpi=300):
+    """The helper only has pixels. The library has both independently calibrated scans."""
+    sets.add_set(api.library, "1975", "Topps Mini", [f"{other} #320|7.50|11|20"], "fixture")
+    columns, saved = app.read_catalogue(api.library)
+    row = saved[0]
+    row.update(dpi=str(dpi))
+    w, h = (750, 1050) if standard else (680, 950)
+    for face, color, size in (("front", "purple", (w, h)), ("back", "olive", (h, w))):
+        Image.new("RGB", tuple(n * dpi // 300 for n in size), color).save(
+            api.library / row[face + "_file"], dpi=(dpi, dpi))
+    app.write_catalogue(api.library, columns, saved)
+    payload = copy.deepcopy(PAIR)
+    payload["reading"]["identify_note"] = SIZE_NOTE
+    payload["reading"]["evidence"]["twin"] = True
+    payload["suggestions"].append(MINI.copy())
+    return payload
+
+
+@pytest.mark.parametrize("standard,dpi", [(False, 300), (True, 600)])
+def test_mac_uses_both_scans_to_select_and_price_the_measured_edition(enabled, monkeypatch, standard, dpi):
+    payload = size_pair(enabled, standard=standard, dpi=dpi)
+    if standard:
+        payload["suggestions"].reverse()
+        payload["reading"]["brand"] = MINI["brand"]
+    answer(monkeypatch, "review", payload)
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "done" and not job.problem and "1 identified" in job.message, job.as_dict()
+    card = rows(enabled)[0]
+    assert card["brand"] == ("TOPPS" if standard else "TOPPS MINI")
+    assert card["read_size"] == ("standard" if standard else "mini")
+    assert card["card_code"] and card["price_ungraded"] == ("2.50" if standard else "7.50")
+    assert not card.get("read_warning") and not card.get("identify_note")
+    assert reader_images.current(enabled.library, card)
+    assert not identity_drafts.records(enabled.library)
+
+
+def test_size_only_resolution_does_not_turn_and_remeasure_an_assessed_pair(enabled, monkeypatch):
+    payload = size_pair(enabled)
+    columns, saved = app.read_catalogue(enabled.library)
+    saved[0].update(corners_seen="3", back_corners_seen="2", corner_wear="0.26", condition_grade="7")
+    app.write_catalogue(enabled.library, columns, saved)
+    original = snapshot(enabled)
+    answer(monkeypatch, "review", payload | {"back_rotation": 90})
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "done" and not job.problem, job.as_dict()
+    card = rows(enabled)[0]
+    assert card["brand"] == MINI["brand"] and card["price_ungraded"] == "7.50"
+    assert all(card.get(k, "") == original[0][0].get(k, "") for k in app_cards.MEASURE_COLUMNS)
+    assert snapshot(enabled)[3] == original[3] and reader_images.current(enabled.library, card)
+
+
+@pytest.mark.parametrize("verified", ["320", "321", None])
+def test_only_an_independent_local_number_check_can_clear_a_nearby_year_for_twins(enabled, verified):
+    payload = size_pair(enabled)
+    sets.add_set(enabled.library, "1974", "Topps", ["Pete Rose #321|3.00"], "fixture")
+    reply = dict(decision="review", payload=payload)
+    if verified:
+        reply["verified_number"] = verified
+    helper(enabled, HEADER + f"print(json.dumps(dict({reply!r}, id=item['id'])),flush=True)\n")
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "done" and not job.problem, job.as_dict()
+    card = rows(enabled)[0]
+    if verified == "320":
+        assert card["brand"] == MINI["brand"] and card["price_ungraded"] == "7.50"
+    else:
+        assert not card.get("card_code") and not card.get("price_ungraded")
+        detail = identity_review.detail(enabled, "A")
+        assert detail["warning"] and not detail["quick"]
+        if verified:
+            assert detail["check_pair"] and detail["warning"] == match_evidence.WRONG_NUMBER
+
+
+@pytest.mark.parametrize("issue", [
+    "photo", "no-scale", "wrong-dpi", "different-sizes", "recorded-size", "missing-back-name",
+    "unread-number", "wrong-number", "different-name", "warning", "note", "weak", "dispute",
+    "not-twins", "one-option", "other-title", "other-maker", "other-year", "price-only", "sport",
+])
+def test_mac_size_cannot_settle_other_doubts(enabled, monkeypatch, issue):
+    payload = size_pair(enabled, other="Joe Morgan" if issue == "other-title" else "Pete Rose")
+    reading = payload["reading"]
+    proof = reading["evidence"]
+    library = enabled.library
+    columns, saved = app.read_catalogue(library)
+    if issue in ("photo", "recorded-size"):
+        saved[0].update({"capture_source": "photo"} if issue == "photo" else {"card_size": "standard"})
+        app.write_catalogue(library, columns, saved)
+    elif issue in ("no-scale", "wrong-dpi", "different-sizes"):
+        dpi = {"no-scale": 72, "wrong-dpi": 600, "different-sizes": 300}[issue]
+        size = (750, 1050) if issue == "different-sizes" else (680, 950)
+        Image.new("RGB", size, "olive").save(library / saved[0]["back_file"], dpi=(dpi, dpi))
+    elif issue in ("missing-back-name", "different-name"):
+        proof["back"] = "" if issue == "missing-back-name" else "Joe Morgan"
+    elif issue in ("unread-number", "wrong-number"):
+        proof["number"] = "" if issue == "unread-number" else "321"
+    elif issue == "warning":
+        proof["warning"] = "Check the year."
+    elif issue == "note":
+        reading["identify_note"] = "Check the printing."
+    elif issue == "weak":
+        proof["sure"] = False
+    elif issue == "not-twins":
+        payload["suggestions"][1]["year"] = "1976"
+    elif issue == "one-option":
+        payload["suggestions"].pop()
+    elif issue == "other-maker":
+        sets.add_set(library, "1975", "O-Pee-Chee", ["Pete Rose #320"], "fixture")
+    elif issue == "other-year":
+        sets.add_set(library, "1974", "Topps", ["Pete Rose #321"], "fixture")
+    elif issue == "price-only":
+        with (library / prices.GUIDE_FILE).open("a", newline="") as out:
+            csv.DictWriter(out, fieldnames=prices.GUIDE_COLUMNS).writerow(
+                dict(year="1976", brand="Topps", player="Pete Rose", card_number="320", price_ungraded="55"))
+    elif issue == "sport":
+        reading["player_position"] = "Goalie"
+    answer(monkeypatch, "dispute" if issue == "dispute" else "review", payload)
+    if issue in ("different-sizes", "recorded-size", "wrong-dpi"):
+        assert not plan(enabled)["targets"]
+    else:
+        assert post(enabled)[0] == 200
+        job = wait(enabled)
+        assert job.state == "done" and not job.problem, job.as_dict()
+        detail = identity_review.detail(enabled, "A")
+        assert detail["warning"] and not detail["quick"]
+        if issue in ("other-title", "not-twins", "one-option"):
+            assert "Mini" in detail["warning"] and detail["fields"]["brand"] == ROSE["brand"]
+        if issue in ("photo", "no-scale"):
+            assert not detail["size"] and detail["fields"]["brand"] == ROSE["brand"]
+    card = rows(enabled)[0]
+    assert not card.get("card_code") and not card.get("price_ungraded")
+
+
+def test_saved_mac_size_draft_shows_the_calibrated_set_for_confirmation(enabled):
+    payload = size_pair(enabled)
+    # Old drafts have no confidence flag. Never turn them into automatic reads.
+    item = plan(enabled)["targets"][0]
+    identity_review.decide(enabled, item | payload | {"action": "stage"})
+    before = snapshot(enabled)
+    detail = identity_review.detail(enabled, "A")
+    assert detail["fields"]["brand"] == detail["candidates"][0]["brand"] == MINI["brand"]
+    assert detail["status"] == "review" and detail["warning"] != SIZE_NOTE and not detail["quick"]
+    assert not plan(enabled)["targets"] and snapshot(enabled) == before
+    saved = identity_review.decide(enabled, dict(action="confirm", card_id="A", version=detail["version"],
+                                                 fields=detail["fields"]))
+    card = rows(enabled)[0]
+    assert card["brand"] == MINI["brand"] and card["price_ungraded"] == saved["price"] == "7.50"
+    assert not identity_drafts.current(enabled.library, card, identity_drafts.records(enabled.library))
 
 
 def test_one_process_one_pair_saved_once_and_priced(enabled):

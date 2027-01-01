@@ -110,6 +110,12 @@ Open only the address printed by this successful start. Port zero lets macOS cho
 
 In **Tools**, pick a box or all cards. Use a fresh library with the matching local sports checklist and free guide. In **Tools → Identify cards**, choose **Read & price … unread on Mac** or **Read & price this card on Mac** for eligible saved pairs. The bulk button takes up to 500 eligible unread cards at a time. The control needs the opt-in server and a current view of the saved cards. Opening a library alone does not run this reader.
 
+For sets such as 1975 Topps and Topps Mini, CardAtlas checks the pixel dimensions and scan resolution of both faces. At 300 dpi, the card itself is about 750 pixels wide for a standard card and 675 for a Mini. Both scans must indicate the same size, and both checklist entries must agree on the player, year and number. A phone photo’s print resolution cannot establish the physical size.
+
+Size resolves only the edition. If the same player has a similar number in another year, the Mac reader checks the printed number in two close-ups. A missing back name, a competing printing or an inconsistent scan stays in review. Resolving the edition preserves the orientation and corner readings of already measured scans.
+
+For an earlier Mac suggestion that asked only about size, reopen **Identify cards** to see the measured edition. Check both images before confirming. An existing draft keeps its original reading until you decide.
+
 Compare the printed number, player or team, year, manufacturer and exact set on the two faces. Resolve conflicts and variants individually. Preserve separate copies even when the printing matches. A held or unread card can be reviewed from the files without another physical scan. This reader and local guide lookups do not require the optional model servers below.
 
 ## Vision Identification (VLM Reader)
@@ -216,6 +222,8 @@ These rule-based review labels indicate evidence quality (they are not calibrate
 
 ### Preview, Undo & Finding Reviews
 
+For a rounded printed frame such as 1981 Fleer, try **Tools → Preview** on the saved scans first. CardAtlas checks the ink around the photograph separately from the paper edge. If the paper edge is still unclear, look for at least 0.5 mm of real scanner backing on both sides of each corner. That is 6 pixels at 300 dpi or 12 at 600 dpi. Adding a digital border cannot recover missing edges.
+
 Two backs can both display **90/10** even when one falls just above the 90% limit. CardAtlas saves the back grade limit before rounding and checks it separately from corner wear. When an older result is ambiguous, CardAtlas tries to reproduce the original measurement from the saved images before allowing a grade 9 back. If it cannot verify the earlier limit, the change stays blocked.
 
 For linked scans, a fresh measurement can correct an unsupported corner count after manual review. A verified count, a stricter grade limit or a recorded defect on either pass still takes precedence. CardAtlas checks the contributing scans again when you apply the change.
@@ -311,7 +319,9 @@ Stored per library in `<library>/settings.json` and editable via **Add cards** a
 
 ## Catalogue Schema (`cards.csv`)
 
-`cards.db` is the primary store and `cards.csv` is kept synchronized as a human-readable mirror:
+CardAtlas saves each card’s identity, measurements, prices and review history in SQLite (`cards.db`). By default it also writes a spreadsheet copy of the card rows to `cards.csv` and imports external edits. Review history stays in the database. Back up the whole library.
+
+For large libraries, `CARD_GRADING_NO_CSV_SYNC=1` skips automatic writes to `cards.csv`. An existing spreadsheet can become stale, and saving a change to it can still trigger an import. The setting leaves the separate reference files alone. Keep `checklist.csv` and `price_guide.csv` in place because removing either file removes the entries it supplied to `prices.db` on the next sync.
 
 | Column(s) | Description |
 | --- | --- |

@@ -58,6 +58,9 @@ from card_grading.checklist_search import checklist_key, name_key
 from card_grading.duplicates import linked_owners
 
 CONFLICT = "This card changed. Refresh and check both sides before confirming."
+# The format-1 Mac reader has no physical scale. Recognize only its specific
+# size caveat, including on previously staged readings that lack a confidence flag.
+MAC_SIZE_NOTE = "Read on Mac: The same card in two sizes: a photo does not show which one this is."
 PAGE_DISPUTE = ("An original image may belong to more than one pair. "
                 "Compare both faces and restore the correct originals before identifying this card.")
 SIZE_WARNING = match_evidence.SIZE_WARNING
@@ -639,6 +642,25 @@ def checklist_conflict(guide, reading: dict) -> str:
             f"#{next(iter(alternatives)).upper()}. Back name and number match #{number.upper()}.")
 
 
+def mac_size_pair(library: Path, reading: dict, suggestions: list[dict], size: str) -> dict[str, str]:
+    """Verify the two leading suggestions against both local checklist entries."""
+    if not size or reading.get("identify_note") != MAC_SIZE_NOTE or len(suggestions) < 2:
+        return {}
+    checklist = sets.load_checklist(library)
+    editions = match_evidence.size_listings(reading, checklist)
+    if not editions.get(size) or not all(editions.values()):
+        return {}
+    expected = {checklist_key(reading | {"brand": brand}) for brand in editions.values()}
+    if (len(expected) != 2 or checklist_key(reading) not in expected
+            or {checklist_key(s) for s in suggestions[:2]} != expected):
+        return {}
+    for year, maker, number, player in expected:
+        entry = checklist.cards.get((year, maker, number))
+        if not entry or name_key(entry["player"]) != player:
+            return {}
+    return editions
+
+
 def _reader_suggestions(app, reading: dict, size: str) -> list[dict]:
     """A connected reader supplies text, not a ranked list. Require an exact local match."""
     if _warning(reading) or not reading.get("read_front") or not reading.get("read_number"):
@@ -747,6 +769,18 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
         warning = "No checklist match yet. Search by player or #number, or enter the identity."
     fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
     item = _item(app.library, row, record, size, linked_key=notice.key if notice else "", rows=graph_rows)
+    # Earlier Mac drafts stay in review. Prefill the measured edition when
+    # the original images still agree, without rewriting the saved evidence.
+    if (warning == MAC_SIZE_NOTE and record.get("source") == "Apple Vision"
+            and not item["check_pair"] and size in ("standard", "mini")):
+        stock = "Mini" if size == "mini" else "standard"
+        if (reading.get("read_number") and reading["read_number"] == reading.get("card_number")
+                and name_key(reading.get("read_front") or "") == name_key(fields["player"])
+                and (editions := mac_size_pair(app.library, reading, record.get("suggestions", []), size))):
+            fields["brand"] = editions[size]
+            warning = f"Both scans match {stock} stock. Check the printed name and number before confirming."
+        else:
+            warning = f"Both scans indicate {stock} stock. Check the name and number against both set lists."
     if notice:
         notice.hold(item, record)
         if notice.links:

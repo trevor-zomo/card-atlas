@@ -548,7 +548,7 @@ public struct GuideMatcher: Sendable {
     }
 
     /// Whether two lines of an upright side stand at the same height.
-    private static func inOneRow(_ a: ReadLine, _ b: ReadLine) -> Bool {
+    static func inOneRow(_ a: ReadLine, _ b: ReadLine) -> Bool {
         min(a.y + a.height, b.y + b.height) - max(a.y, b.y) >= 0.5 * min(a.height, b.height)
     }
 
@@ -660,8 +660,8 @@ public struct GuideMatcher: Sendable {
         var listed: [Int: Set<String>] = [:]
         var listedOf: [Int: Int] = [:]
         var surnames: Set<Int> = []
-        /// The cards whose number stands on the line of their own name, or right beside it.
-        var numberBesideName: Set<Int> = []
+        /// Keep the actual name lines beside each matching printed number.
+        var numberedLines: [Int: [ReadLine]] = [:]
         /// The figures that are printed as a card number is: large, and in a corner.
         var printedNumbers: Set<String> = []
         var headingNumbers: Set<String> = []
@@ -957,7 +957,7 @@ public struct GuideMatcher: Sendable {
             }
             if !side.headingNumbers.isEmpty { beside.formIntersection(side.printedNumbers) }
             for entry in mentioned where beside.contains(entries[entry].numberKey) {
-                side.numberBesideName.insert(entry)
+                side.numberedLines[entry, default: []].append(line)
             }
         }
         return side
@@ -1175,7 +1175,7 @@ public struct GuideMatcher: Sendable {
         for (index, level) in side.names {
             guard level == .exact, entries[index].isPerson else { continue }
             let entry = entries[index]
-            if side.isBack && !side.nameHeadings.contains(index) && !side.numberBesideName.contains(index)
+            if side.isBack && !side.nameHeadings.contains(index) && side.numberedLines[index] == nil
                 && !side.printedNumbers.contains(entry.numberKey) { continue }
             // Team headings can look like two-word names alongside the manager's name.
             guard let name = guide.sets[entry.set].cards[entry.card].names.first,
@@ -1231,6 +1231,44 @@ public struct GuideMatcher: Sendable {
         return title
     }
 
+    /// Vintage backs can print a full legal name beside the card number and
+    /// use the checklist's short name in the biography below the record.
+    /// A surname or a nickname expansion alone cannot confirm the back.
+    private static func confirmsNumberedName(_ name: String, headings: [ReadLine], back: [ReadLine]) -> Bool {
+        let listed = words(name)
+        guard listed.count == 2, headings.count == 1, let line = headings.first,
+              line.y < 0.5, line.width > 0.25, line.height > 0,
+              let label = line.text.split(separator: "•").first else { return false }
+        let heading = label.trimmingCharacters(in: .whitespaces)
+        let namePart = heading.prefix { $0 != "(" }
+        let printed = words(String(namePart))
+        guard isPersonName(printed), printed.last == listed.last else { return false }
+        let given = listed[0]
+        if namePart.count != heading.count {
+            // Some numbered headings append a second family name in
+            // parentheses. Require the exact given name and its biography.
+            let extra = heading.dropFirst(namePart.count).dropFirst().dropLast()
+            guard printed.first == given, heading.last == ")", extra.count >= 3,
+                  extra.allSatisfy(\.isLetter), !nameSuffixes.contains(extra.uppercased()) else { return false }
+        } else if printed.first == given {
+            return true
+        }
+        // These forms only check compatibility. Require the actual short
+        // name as a separate printed word, outside the quiz and statistics.
+        let formal = ["BILL": "WILLIAM", "BOB": "ROBERT", "CHARLIE": "CHARLES", "DAVE": "DAVID",
+                      "DICK": "RICHARD", "HAL": "HAROLD", "JIM": "JAMES", "TOM": "THOMAS"]
+        guard given.count >= 3, printed.dropLast().contains(where: {
+            $0.hasPrefix(given) || $0 == formal[given]
+        }) else { return false }
+        return back.contains { row in
+            guard row.y > 0.55, row.width > 0.25 else { return false }
+            let text = row.text.uppercased().replacingOccurrences(of: "’S", with: "")
+                .replacingOccurrences(of: "'S", with: "")
+            let tokens = words(text)
+            return tokens.count >= 3 && tokens.contains(given)
+        }
+    }
+
     /// Examine the designated front and back independently. A name taken from the back
     /// alone cannot corroborate a front, and a season statistic cannot stand in for a number.
     func faceEvidence(front: [ReadLine], back: [ReadLine], match: GuideMatch) -> FaceEvidence {
@@ -1247,13 +1285,22 @@ public struct GuideMatcher: Sendable {
         if title { evidence.front = name }
         if indices.contains(where: { reverse.names[$0] == .exact }) { evidence.back = name }
         if reverse.isBack && (reverse.printedNumbers.contains(number)
-            || indices.contains(where: { reverse.numberBesideName.contains($0) })) {
+            || indices.contains(where: { reverse.numberedLines[$0] != nil })) {
             evidence.number = top.card.number
         } else if case .shared(let printed) = top.evidence.number, reverse.printedNumbers.contains(printed) {
             evidence.number = printed
         }
         if evidence.front.isEmpty { evidence.front = singlePlayer(on: face) ?? "" }
         if evidence.back.isEmpty && !title && !reverse.isTeamRecords { evidence.back = singlePlayer(on: reverse) ?? "" }
+        if evidence.back.isEmpty, evidence.sure, evidence.twin, !title, !reverse.isTeamRecords,
+           evidence.front == name, evidence.number == top.card.number, top.card.names.count == 1,
+           indices.count == 1, let index = indices.first, entries[index].isPerson,
+           let year = reverse.copyrightYear, year == entries[index].year,
+           !reverse.maker.isEmpty, reverse.maker == entries[index].maker,
+           let headings = reverse.numberedLines[index],
+           Self.confirmsNumberedName(name, headings: headings, back: back) {
+            evidence.back = name
+        }
         if evidence.back.isEmpty, evidence.sure, !evidence.twin, !evidence.front.isEmpty,
            !evidence.number.isEmpty, reverse.printedNumbers == [number], !title, !reverse.isTeamRecords,
            top.card.names.count == 1, top.evidence.name == .exact,
@@ -1367,7 +1414,7 @@ public struct GuideMatcher: Sendable {
             }
             surnames.formUnion(side.surnames)
         }
-        let beside = backs.reduce(into: Set<Int>()) { $0.formUnion($1.numberBesideName) }
+        let beside = backs.reduce(into: Set<Int>()) { $0.formUnion($1.numberedLines.keys) }
         let printed = backs.reduce(into: Set<String>()) { $0.formUnion($1.printedNumbers) }
         let seen = backs.reduce(into: Set<String>()) { $0.formUnion($1.seenNumbers) }
         let copyrightYear = backs.compactMap(\.copyrightYear).max() ?? read.compactMap(\.copyrightYear).max()

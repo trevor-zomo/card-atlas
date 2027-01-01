@@ -53,7 +53,7 @@ def test_pre_surround_receipt_cannot_keep_a_fictitious_grade_or_guide(tmp_path, 
 
 @pytest.mark.parametrize("cut", [True, False])
 @pytest.mark.parametrize("version", [
-    "old", "previous", "last", "v12", "v13", "v14", "v15", "v16", "v17", "v18",
+    "old", "previous", "last", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19",
     "omitted", "mixed", "prehistory", "current", "malformed",
 ])
 def test_only_current_single_preview_can_be_applied(tmp_path, cut, version):
@@ -73,7 +73,11 @@ def test_only_current_single_preview_can_be_applied(tmp_path, cut, version):
         if version != "current":
             token = prior_seal(grader.measurement_source(tmp_path, row), row, after,
                                "cut-border-v2" if cut else "stock-frame-v9")
-            if version == "v18":
+            if version == "v19":
+                after[scan_backing.MEASURE_MEDIA] = prior_seal(
+                    grader.measurement_source(tmp_path, row), row, after,
+                    "cut-border-v12" if cut else "stock-frame-v19")
+            elif version == "v18":
                 after[scan_backing.MEASURE_MEDIA] = prior_seal(
                     grader.measurement_source(tmp_path, row), row, after,
                     "cut-border-v11" if cut else "stock-frame-v18")

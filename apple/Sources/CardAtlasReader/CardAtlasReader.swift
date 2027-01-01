@@ -109,7 +109,8 @@ private struct Pair {
         if let front, let back {
             let pair = await OnDeviceCardReader.readLocalPair(frontData: front, backData: back, matcher: matcher)
             let result = try APIClient.localPairReading(pair.reading, identicalFaces: front == back)
-            if result.decision == "identify", let number = pair.verifiedNumber {
+            let sizeReview = result.decision == "review" && pair.reading.evidence?.twin == true
+            if result.decision == "identify" || sizeReview, let number = pair.verifiedNumber {
                 output["verified_number"] = number
             }
             output["decision"] = result.decision

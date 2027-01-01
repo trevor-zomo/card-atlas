@@ -652,6 +652,56 @@ struct OnDeviceCardReaderTests {
         #expect(check(card, guide: matcher) == nil)
     }
 
+    @Test("The Mac can recheck a size twin's numbered name above the career table")
+    func localTwinNumber() {
+        let cards = [GuideCard(number: "320", player: "PETE ROSE")]
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "twins", sets: [
+            GuideSet(year: "1975", brand: "TOPPS", twin: "TOPPS MINI", cards: cards),
+            GuideSet(year: "1975", brand: "TOPPS MINI", twin: "TOPPS", cards: cards),
+            GuideSet(year: "1974", brand: "TOPPS", cards: [GuideCard(number: "321", player: "PETE ROSE")])
+        ]))
+        let front = SideOCRResult(lines: [ReadLine("PETE ROSE")])
+        let back = SideOCRResult(lines: [
+            ReadLine("320", x: 0.07, y: 0.38, width: 0.1, height: 0.04),
+            ReadLine("PETE ROSE", x: 0.19, y: 0.38, width: 0.5, height: 0.04),
+            ReadLine("© 1975 TOPPS", x: 0.2, y: 0.94, width: 0.6, height: 0.03)
+        ])
+        let card = OnDeviceCardReader.interpret(front: front, back: back, matcher: matcher, deviceName: "Mac")
+        #expect(card.confidence == .likely && card.evidence?.twin == true && card.evidence?.sure == true)
+        for caption in ["PRO HOCKEY", "QUARTERBACK", "1976 TOPPS"] {
+            let conflict = SideOCRResult(lines: front.lines + [ReadLine(caption)])
+            let result = OnDeviceCardReader.interpret(front: conflict, back: back, matcher: matcher, deviceName: "Mac")
+            #expect(!result.isIdentifiable && result.evidence?.sure == false, "\(caption)")
+        }
+        func check(_ source: SideOCRResult, _ first: [String], _ second: [String]) -> String? {
+            var verified: String?
+            var regions: [CGRect] = []
+            let result = OnDeviceCardReader.checkRivalNumber(card, back: source, matcher: matcher,
+                confirm: { verified = $0 }, native: { regions.append($0); return second },
+                read: { regions.append($0); return first })
+            #expect(result == card)
+            if verified != nil {
+                #expect(regions.count == 2 && regions[0] != regions[1])
+                #expect(regions.allSatisfy { $0.contains(CGPoint(x: 0.12, y: 0.4)) && $0.maxY < 0.5 })
+            }
+            return verified
+        }
+        #expect(check(back, ["320"], ["320"]) == "320")
+        for bad in [[], ["321"], ["#320"], ["320", "321"]] {
+            #expect(check(back, bad, ["320"]) == nil)
+            #expect(check(back, ["320"], bad) == nil)
+        }
+        var table = back
+        table.lines[0].y = 0.68
+        #expect(check(table, ["320"], ["320"]) == nil)
+        var wrongName = back
+        wrongName.lines[1].text = "JOHNNY BENCH"
+        #expect(check(wrongName, ["320"], ["320"]) == nil)
+        var repeated = back
+        repeated.lines.append(back.lines[0])
+        #expect(check(repeated, ["320"], ["320"]) == nil)
+    }
+
     @Test("An exact name and number on the back cannot overrule the other player on the front")
     func disagreeingNamesRequireReview() {
         let matcher = GuideMatcher(guide: Self.makeGuide())
