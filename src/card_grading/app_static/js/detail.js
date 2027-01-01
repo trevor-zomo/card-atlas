@@ -16,7 +16,8 @@ function syncReviewPanel() {
   for (const name of reviewPanels) $("panel-" + name).setAttribute("aria-pressed", String(name === reviewPanel));
   $("detail").dataset.panel = reviewPanel;
   $("review-summary").hidden = $("review-links").hidden = !review;
-  $("stage-bar").hidden = $("inspection-tools").hidden = !inspect;
+  $("inspection-tools").hidden = !inspect;
+  $("stage-bar").hidden = !inspect || !!current()?.protection;
   const held = current()?.grade_review?.action === "verify";
   $("grade-input").hidden = held || !review && reviewPanel !== "prices";
   $("ladder-panel").hidden = held;
@@ -77,6 +78,7 @@ function openDetail(cardId, listIds, face = "front", pending = false) {
     reviewPanel = "review";
   }
   resetCardReview();
+  cancelOverlayLoad();
   selected = cardId;
   if (Array.isArray(listIds) && listIds.length) detailList = listIds;
   else if (!detailList.includes(cardId)) {
@@ -108,6 +110,7 @@ const typedIn = input => !!input && input.value !== inputFilled.get(input)?.text
 function closeDetail() {
   clearTimeout(previewTimer);
   resetCardReview();
+  cancelOverlayLoad();
   // Back and Close leave a field without a word: what was typed in it is saved like after a Tab
   activeField()?.blur();
   selected = null;
@@ -158,6 +161,9 @@ function nextPending() {
 }
 $("next-pending").onclick = nextPending;
 let lbZoom = 1, lbX = 0, lbY = 0, lbDragging = false, lbMoved = false, lbStartX = 0, lbStartY = 0;
+let incomingView = null;
+
+const originalScale = () => incomingView?.scale || 1;
 
 function applyLightboxTransform() {
   const img = $("lightbox-media");
@@ -165,13 +171,20 @@ function applyLightboxTransform() {
   const label = $("lb-zoom");
   if (!img || !stage) return;
   if (lbZoom <= 1) { lbZoom = 1; lbX = 0; lbY = 0; }
+  if (incomingView?.scale) {
+    const {width, height, frame} = incomingView;
+    const clamp = (offset, size) => Math.sign(offset) * Math.min(Math.abs(offset), Math.max(0, size / 2));
+    lbX = clamp(lbX, width * lbZoom - frame.width);
+    lbY = clamp(lbY, height * lbZoom - frame.height);
+    img.style.setProperty("--line-scale", 1 / lbZoom);
+  }
   img.style.transform = `translate(${lbX}px, ${lbY}px) scale(${lbZoom})`;
   stage.classList.toggle("zoomed", lbZoom > 1);
-  if (label) label.textContent = `${Math.round(lbZoom * 100)}%`;
+  if (label) label.textContent = `${Math.round(lbZoom / originalScale() * 100)}%`;
 }
 
 function setLightboxZoom(next) {
-  lbZoom = Math.max(1, Math.min(6, Math.round(next * 4) / 4));
+  lbZoom = Math.max(1, Math.min(Math.max(6, originalScale()), Math.round(next * 4) / 4));
   if (lbZoom <= 1) { lbX = 0; lbY = 0; }
   applyLightboxTransform();
 }
@@ -195,17 +208,168 @@ function mountLightboxGuides(data, corner) {
 }
 
 function openLightbox(src, caption, boundaryKey = "", corner = "", angle = 0) {
+  resetOriginal();
   lbZoom = 1; lbX = 0; lbY = 0; lbDragging = false;
   $("lightbox-media").dataset.key = boundaryKey;
   $("lightbox-media").dataset.corner = corner;
   mountLightboxGuides(inspectCache[boundaryKey], corner);
-  $("lightboximg").src = src;
+  $("lightboximg").src = libraryAssetUrl(src);
   $("lightboximg").style.rotate = angle + "deg";
   $("lightbox-media").classList.toggle("turn-sideways", angle % 180 !== 0);
   $("lightboximg").alt = caption || "";
   $("lightboxcap").textContent = caption || "";
   applyLightboxTransform();
-  $("lightbox").showModal();
+  if (!$("lightbox").open) $("lightbox").showModal();
+}
+
+function resetOriginal() {
+  if (!incomingView) return;
+  incomingView.observer?.disconnect();
+  incomingView = null;
+  $("lightbox").classList.remove("original-view", "original-loading");
+  $("lightbox-media").querySelector(".paper-guide")?.remove();
+  $("original-data").hidden = true;
+  $("original-data").replaceChildren();
+}
+$("lightbox").onclose = () => { if (!$("lightbox").open) resetOriginal(); };
+
+function zoomToEdge(leading) {
+  if (!incomingView?.scale) return;
+  lbZoom = Math.max(1, originalScale());
+  lbX = 0;
+  const height = $("lightboximg").naturalHeight;
+  lbY = height / 2 - (leading ? 0 : incomingView.trailing || height);
+  applyLightboxTransform();
+}
+
+function incomingReadings(page) {
+  const px = n => pixelCount(n) ? n + " px" : "—";
+  return h("table", {className:"paper-readings", ariaLabel:"Margins in incoming scanner axes"},
+    h("thead", {}, h("tr", {}, ...["Edge", "Incoming", "Saved", "Overhang"].map(name => h("th", {scope:"col"}, name)))),
+    h("tbody", {}, ...paperEdges.map(edge => h("tr", {}, h("th", {scope:"row"}, nice(edge)),
+      ...["raw", "saved", "overhang"].map(kind => h("td", {}, px(page[kind]?.[edge])))))));
+}
+
+function drawPaperGuides(page, height, panel) {
+  if (page.paired !== true) {
+    panel.append(h("p", {}, "No matching Epson transfer. Check the source before using these readings."));
+    return;
+  }
+  const rows = paperGuides(page, height);
+  if (!rows) {
+    panel.append(h("p", {role:"alert"}, "Row counts disagree with the JPEG. Check the original transfer."));
+    return;
+  }
+  const {end, retained, extra} = rows;
+  if (!end && !retained) return;
+  const layer = h("span", {className:"paper-guide", ariaHidden:"true"});
+  const key = h("div", {className:"paper-key"});
+  const mark = (row, kind, label) => {
+    const line = h("i", {className:kind});
+    line.style.top = (row / height * 100) + "%";
+    layer.append(line);
+    key.append(h("div", {}, h("i", {className:kind, ariaHidden:"true"}), label + " · " + row + " rows"));
+  };
+  if (end && end !== retained) mark(end, "paper-end", "Paper end");
+  if (retained) mark(retained, "tiff-end", end === retained ? "Paper and TIFF end" : "TIFF end");
+  if (extra > 0) {
+    incomingView.trailing = retained;
+    const tail = h("span", {className:"paper-tail"});
+    tail.style.height = extra / height * 100 + "%";
+    layer.prepend(tail);
+    key.append(h("div", {}, h("i", {className:"paper-tail", ariaHidden:"true"}),
+      extra + " extra JPEG " + (extra === 1 ? "row" : "rows") + " · unverified"));
+  }
+  $("lightbox-media").append(layer);
+  $("lb-guides").hidden = false;
+  setLightboxGuides(true);
+  panel.append(key);
+}
+
+// The original may still be decoding after the collector opens another
+// image. A late result must never install guides on that image.
+async function openOriginal(card, side, page) {
+  const switching = !!incomingView;
+  const url = "/image/original/" + encodeURIComponent(card.card_id) + "/" + side;
+  const caption = (nice(card.player) || card.card_id) + " · Uncropped " + side;
+  openLightbox(url, caption);
+  if (!page) return;
+  const view = incomingView = {};
+  const dialog = $("lightbox"), panel = $("original-data"), image = $("lightboximg");
+  dialog.classList.add("original-view", "original-loading");
+  panel.hidden = false;
+  panel.replaceChildren(h("p", {}, "Loading the original " + side + "…"));
+  try {
+    await image.decode();
+    if (!image.naturalWidth || !image.naturalHeight) throw Error("Missing image size");
+  } catch {
+    if (view !== incomingView || !dialog.open) return;
+    panel.replaceChildren(h("p", {role:"alert"}, "Couldn’t load the original " + side + ". Check the saved transfer."),
+      reviewButton("Retry", () => openOriginal(card, side, page)));
+    return;
+  }
+  if (view !== incomingView || !dialog.open) return;
+  const media = $("lightbox-media");
+  media.style.setProperty("--scan-ratio", image.naturalWidth / image.naturalHeight);
+  media.classList.add("guided");
+  const paired = page.paired === true;
+  const header = h("div", {className:"paper-heading"}, h("strong", {}, (paired ? "Incoming " : "Original ") + side),
+    h("a", {href:libraryAssetUrl(url), target:"_blank", rel:"noopener"}, paired ? "Open full JPEG ↗" : "Open image ↗"));
+  const size = image.naturalWidth + " × " + image.naturalHeight + " px";
+  const dpi = pixelCount(page.dpi) && !page.issue ? " · " + page.dpi + " dpi" : "";
+  const picker = originalPicker(card, side);
+  panel.replaceChildren(header, picker, h("p", {}, size + dpi + (paired ? " · Leading edge at top" : "")));
+  drawPaperGuides(page, image.naturalHeight, panel);
+  panel.append(incomingReadings(page));
+  const notes = [];
+  if (page.cut === true) notes.push("Leading edge may be clipped.");
+  const shadows = paperEdges.filter(e => Array.isArray(page.shadows) && page.shadows.includes(e));
+  if (shadows.length) notes.push("Possible shadow · " + shadows.join(", "));
+  if (page.issue) notes.push("Check this page against the saved transfer before grading.");
+  if (notes.length) panel.append(h("p", {}, notes.join(" ")));
+  if (paired) panel.append(h("div", {className:"original-actions"},
+    reviewButton("Leading 1:1", () => zoomToEdge(true)), reviewButton("Trailing 1:1", () => zoomToEdge(false))));
+  panel.scrollTop = 0;
+  dialog.classList.remove("original-loading");
+  if (switching) picker.focus({preventScroll:true});
+  // Keep subpixel dimensions. Rounding the fit size before a 1:1 zoom can
+  // hide several rows at the top or bottom on a narrow screen.
+  function fit() {
+    if (view !== incomingView) return;
+    const size = getComputedStyle(image);
+    view.width = parseFloat(size.width);
+    view.height = parseFloat(size.height);
+    view.frame = $("lightboxstage").getBoundingClientRect();
+    view.scale = view.width && image.naturalWidth / view.width;
+    setLightboxZoom(1);
+  }
+  fit();
+  if (typeof ResizeObserver !== "undefined") {
+    view.observer = new ResizeObserver(fit);
+    view.observer.observe($("lightboxstage"));
+  }
+}
+
+function originalPicker(card, side) {
+  const pages = [];
+  const primary = primaryScanId(card);
+  for (const scan of state.cards) {
+    if (primaryScanId(scan) !== primary || scan.protection || scan.grade_review?.action === "verify") continue;
+    for (const face of ["front", "back"]) {
+      const record = incomingPage(scan, face);
+      if (record && scan[face + "_original"]) pages.push({scan, face, record});
+    }
+  }
+  if (pages.length < 2 || !pages.some(p => p.scan.card_id === card.card_id && p.face === side))
+    return h("span", {}, card.card_id);
+  const pick = h("select", {ariaLabel:"Original page and scan"}, pages.map(({scan, face, record}, i) =>
+    h("option", {value:String(i), selected:scan.card_id === card.card_id && side === face},
+      scan.card_id + " · " + nice(face) + (extraRows(record) ? " · " + record.extra + " extra rows" : ""))));
+  pick.onchange = () => {
+    const {scan, face, record} = pages[pick.value];
+    openOriginal(scan, face, record);
+  };
+  return pick;
 }
 function resetDeleteButton() {
   $("deletebox").replaceChildren(h("button", { className: "danger small", type: "button", onclick: confirmDelete }, "Delete card"));
@@ -218,7 +382,7 @@ function freezeCards(ids) {
 }
 function sameSelection(proposal, ids) {
   const current = freezeCards(ids);
-  return proposal.library_key && proposal.library_key === current.library_key &&
+  return !libraryChanged && proposal.library_key && proposal.library_key === current.library_key &&
     proposal.card_ids.length === current.card_ids.length &&
     proposal.card_ids.every(id => proposal._versions[id] && proposal._versions[id] === current._versions[id]);
 }
@@ -326,7 +490,80 @@ function renderDecision(card) {
 }
 
 function inspectCacheKey(card) {
-  return `${card.card_id}|${scanVersion(card)}|${card.centering_left_right || ""}|${card.centering_top_bottom || ""}`;
+  if (!card) return "";
+  const present = (obj, key) => Object.hasOwn(obj, key) && obj[key] !== undefined ? [1, obj[key]] : [0];
+  const review = card.grade_review;
+  const reviewKey = !Object.hasOwn(card, "grade_review") || review === undefined ? [0] :
+    (!review || typeof review !== "object" || Array.isArray(review)) ? [1, null] :
+    [1, review.action ?? null, review.edge_status ?? null, present(review, "ai_paused"),
+      review.front_corners ?? null, review.back_corners ?? null, review.dpi ?? null, review.advice ?? null];
+  return String(card.card_id ?? "") + "|" + JSON.stringify([
+    state.home?.source?.key ?? null,
+    state.library ?? null,
+    scanVersion(card),
+    card.edit_version ?? null,
+    card.front_file ?? null,
+    card.back_file ?? null,
+    card.front_original ?? null,
+    card.back_original ?? null,
+    card.front_fragment ?? null,
+    card.back_fragment ?? null,
+    card.scanned_at ?? null,
+    card.dpi ?? null,
+    card.card_size ?? null,
+    card.capture_source ?? null,
+    card.scan_pairing ?? null,
+    card.recovery_position ?? null,
+    card.status ?? null,
+    card.sides ?? null,
+    card.centering_left_right ?? null,
+    card.centering_top_bottom ?? null,
+    card.centering_worst ?? null,
+    present(card, "centring_grade"),
+    present(card, "centering_cropped"),
+    present(card, "centering_inferred"),
+    card.centering_conflict ?? null,
+    card.measurement_hold ?? null,
+    card.protection ?? null,
+    card.miscut ?? null,
+    card.note ?? null,
+    card.feed_cut_before_edit ?? null,
+    card.front_backing ?? null,
+    card.back_backing ?? null,
+    card.backing_sites ?? null,
+    card.backing_review ?? null,
+    card.backing_conflicts ?? null,
+    card.merged_corner_sites ?? null,
+    card.unverified_corner_sites ?? null,
+    card.corners_seen ?? null,
+    card.back_corners_seen ?? null,
+    card.edge_review ?? null,
+    card.corner_tip_review ?? null,
+    card.repeated_margin_review ?? null,
+    card.backing_clearance_review ?? null,
+    card.submission_evidence_review ?? null,
+    card.shared_image ?? null,
+    card.position_conflict ?? null,
+    card.position_review ?? null,
+    card.duplicate ?? null,
+    card.same_as ?? null,
+    card.second_look ?? null,
+    card.rescan_blocked ?? null,
+    card.capture_checks ?? null,
+    card.grading_status ?? null,
+    card.grading_conflict ?? null,
+    card.specimen_id ?? null,
+    card.capture_id ?? null,
+    reviewKey,
+  ]);
+}
+
+function stageCard(card) {
+  const cached = card && inspectCache[inspectCacheKey(card)];
+  const protection = card?.protection || cached?.protection || "";
+  const miscut = card?.miscut || cached?.miscut || "";
+  if (!card || (protection === (card.protection || "") && miscut === (card.miscut || ""))) return card;
+  return { ...card, protection, miscut };
 }
 
 function boundaryCacheKey(card, side = loupeSide) {
@@ -355,13 +592,22 @@ function renderInspection(card) {
   syncReviewPanel();
   renderStageSwitcher(card);
   renderStage(card);
+  const paper = $("scan-backing");
+  const summary = (reviewPanel === "review" || reviewPanel === "inspect") &&
+    (stageMode === "card" || stageMode === "boundary") && scanBacking(card, reviewPanel === "review");
+  paper.hidden = !summary;
+  paper.replaceChildren(...(summary ? [summary] : []));
   renderLoupe(card);
   if (stageMode === "centering" && card.front_file) loadOverlay(card);
+  else {
+    cancelOverlayLoad();
+    $("overlay-hud")?.classList.remove("on");
+  }
 }
 
 function setStageMode(mode) {
   const card = current();
-  if (!card || !canShowStage(card, mode)) return;
+  if (!card || !canShowStage(stageCard(card), mode)) return;
   stageMode = STAGE_MODES.some(m => m.key === mode) ? mode : "card";
   if (mode === "centering" || mode === "findings" || reviewPanel !== "review") reviewPanel = "inspect";
   if (stageMode === "centering") {
@@ -375,13 +621,14 @@ function setStageMode(mode) {
 
 function renderStageSwitcher(card) {
   const bar = $("stage-bar");
-  const key = [card.card_id, stageMode, !!card.front_file, !!card.back_file, !!card.miscut].join("|");
+  const effective = stageCard(card);
+  const key = [card.card_id, stageMode, !!card.front_file, !!card.back_file, !!effective.miscut, effective.protection].join("|");
   if (bar.dataset.key === key) return;
   bar.dataset.key = key;
   const toggles = STAGE_MODES.map(mode => {
     const button = h("button", {
       type: "button", className: "stage-pill",
-      disabled: !canShowStage(card, mode.key),
+      disabled: !canShowStage(effective, mode.key),
       onclick: () => { setStageMode(mode.key); $(button.id)?.focus({preventScroll: true}); },
       id: "stage-" + mode.key
     }, mode.label);
@@ -406,8 +653,7 @@ function scanImage(card, side, key) {
   const scan = h("button", {className:"scan-wrap", type:"button", ariaLabel:"Enlarge " + side + " scan", onclick:zoom},
     h("img", {alt:side + " scan", title:"View full resolution", src:imageUrl(card, side, 900)}));
   if (stageMode === "centering") {
-    scan.append(svgEl("svg", {id:"center-svg", class:"center-svg", "aria-hidden":"true"}),
-      h("span", {id:"overlay-hud", className:"overlay-hud"}));
+    scan.append(svgEl("svg", {id:"center-svg", class:"center-svg", "aria-hidden":"true"}));
   }
   return stageMode === "findings" ? h("div", {className:"finding-map"}, scan) : scan;
 }
@@ -423,7 +669,7 @@ function scanCommands(side, both, paired) {
       renderStage(current());
       $("scan-layout").focus({preventScroll:true});
     }}, collectionIcon(paired ? "scan" : "compare"), h("span", {}, paired ? "One side" : "Both"));
-  const outline = h("button", {type:"button", id:"outline-scan", ariaPressed:String(stageMode === "boundary"),
+  const outline = !current()?.protection && h("button", {type:"button", id:"outline-scan", ariaPressed:String(stageMode === "boundary"),
     title:"Show detected edges and measured corners (B)", onclick:() => {
       setStageMode(stageMode === "boundary" ? "card" : "boundary");
       $("outline-scan").focus({preventScroll:true});
@@ -452,7 +698,7 @@ function renderStage(card) {
   const both = !!(card.front_file && card.back_file);
   const paired = both && stageMode === "card" && showBoth;
   const sidesKey = [card.card_id, stageMode, paired ? "pair" : side, card.front_file, card.back_file, scanVersion(card),
-    card.dpi, card.scanned_at, card.note, card.duplicate, card.same_as].join("|");
+    card.dpi, card.scanned_at, card.note, card.duplicate, card.same_as, card.protection].join("|");
   const sides = $("sides");
   if (sidesKey === lastSidesKey) {
     // Selecting the other face keeps both decoded images and their focus targets.
@@ -496,35 +742,83 @@ function renderStage(card) {
   if (findings) loadFindings(card, side, sides.querySelector(".finding-map"), category);
 }
 
+let overlayRequest = 0;
+let overlayInFlight = null;
+
+function cancelOverlayLoad() {
+  overlayRequest++;
+  overlayInFlight = null;
+}
+
 async function loadOverlay(card) {
   const svg = $("center-svg");
   const hud = $("overlay-hud");
   if (!svg || !hud) return;
-  if (!overlayOn || !card.front_file) {
+  if (!overlayOn || !card?.front_file) {
+    cancelOverlayLoad();
     svg.classList.remove("on");
     hud.classList.remove("on");
     return;
   }
   const cacheKey = inspectCacheKey(card);
-  let data = inspectCache[cacheKey];
-  if (!data) {
+  const cacheObj = inspectCache;
+  const cached = inspectCache[cacheKey];
+  if (cached) {
+    cancelOverlayLoad();
+    const latest = current();
+    if (libraryChanged || selected !== card.card_id || !overlayOn || !latest ||
+        inspectCacheKey(latest) !== cacheKey) return;
+    drawOverlay(cached, latest);
+    renderStageSwitcher(latest);
+    renderCenteringBars(latest, cached);
+    return;
+  }
+  const reuse = overlayInFlight && overlayInFlight.key === cacheKey &&
+    overlayInFlight.cardId === card.card_id && overlayInFlight.cacheObj === cacheObj &&
+    overlayInFlight.req === overlayRequest;
+  const req = ++overlayRequest;
+  let promise;
+  if (reuse) {
+    overlayInFlight.req = req;
+    promise = overlayInFlight.promise;
+  } else {
+    svg.replaceChildren();
+    svg.classList.remove("on");
+    hud.classList.remove("warn");
     hud.textContent = "Measuring border lines ...";
     hud.classList.add("on");
-    try {
-      data = await api(`/api/card/${encodeURIComponent(card.card_id)}/inspect`);
-      inspectCache[cacheKey] = data;
-    } catch (error) {
-      if (selected === card.card_id) {
-        hud.textContent = "Overlay unavailable";
-        toast(error.message);
-      }
-      return;
-    }
+    promise = api(`/api/card/${encodeURIComponent(card.card_id)}/inspect`);
+    overlayInFlight = { req, key: cacheKey, cardId: card.card_id, cacheObj, promise };
   }
-  if (selected !== card.card_id || !overlayOn || inspectCacheKey(current()) !== cacheKey) return;
-  drawOverlay(data, card);
-  renderStageSwitcher(card);
-  renderCenteringBars(card);
+  let data;
+  try {
+    data = await promise;
+  } catch (error) {
+    if (overlayInFlight?.promise === promise) overlayInFlight = null;
+    const latest = current();
+    if (req === overlayRequest && inspectCache === cacheObj && !libraryChanged &&
+        selected === card.card_id && overlayOn && latest && inspectCacheKey(latest) === cacheKey) {
+      svg.replaceChildren();
+      svg.classList.remove("on");
+      hud.classList.remove("warn");
+      hud.textContent = "Overlay unavailable";
+      hud.classList.add("on");
+      toast(error.message);
+    }
+    return;
+  }
+  if (overlayInFlight?.promise === promise) overlayInFlight = null;
+  const latest = current();
+  if (req !== overlayRequest || inspectCache !== cacheObj || libraryChanged ||
+      selected !== card.card_id || !overlayOn || !latest || inspectCacheKey(latest) !== cacheKey) {
+    return;
+  }
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    inspectCache[cacheKey] = data;
+  }
+  drawOverlay(data, latest);
+  renderStageSwitcher(latest);
+  renderCenteringBars(latest, data);
 }
 
 function frameHeading(f) {
@@ -532,21 +826,341 @@ function frameHeading(f) {
 }
 
 function frameSummary(f) {
-  const {left, right, top, bottom} = f.margins;
-  const split = [left, right, top, bottom].map(v => Math.round(v));
-  const widths = "Visible margins · L/R " + split[0] + "/" + split[1] + " px · T/B " + split[2] + "/" + split[3] + " px";
-  const note = f.conflict ? "The two border colors suggest the opposite header end. Verify the orientation before relying on the saved ratios." :
+  const margins = f.margins;
+  const hasMargins = margins && ["left", "right", "top", "bottom"].every(k => Number.isFinite(margins[k]));
+  const split = hasMargins ? [margins.left, margins.right, margins.top, margins.bottom].map(v => Math.round(v)) : null;
+  const widths = split ? "Visible margins · L/R " + split[0] + "/" + split[1] + " px · T/B " + split[2] + "/" + split[3] + " px" : "";
+  const uncertain = Array.isArray(f.uncertain) ? f.uncertain : [];
+  const note = f.conflict
+    ? (f.reason === "landmark" && !hasMargins
+      ? "The detected border landmarks conflict with the measured frame. Verify the physical borders and orientation before relying on the saved ratios."
+      : "The two border colors suggest the opposite header end. Verify the orientation before relying on the saved ratios.") :
     f.reason === "feed" ? "Several edges could have entered the scanner first." :
     f.reason === "variation" ? "The frame held but the margin ratios changed during repeat checks." :
-    f.status === "frame" ? "The intended offset for this layout is unknown." :
+    f.status === "frame" || !Number.isFinite(f.top_share) ? "The intended offset for this layout is unknown." :
     f.kind === "plain" ? "This preview assumes equal opposing margins." :
     "The design puts " + Math.round(100 * f.top_share) + "% of the combined top and bottom margins above the photo. The adjusted split reaches its limit at 0/100 or 100/0.";
-  return h("div", {className: "frame-preview"},
-    h("strong", {}, frameHeading(f), f.status === "provisional" ? " · L/R " + f.left_right + " · T/B " + f.top_bottom : ""),
-    h("div", {}, widths), h("div", {}, note),
-    f.uncertain.length ? h("div", {}, "Possible clipping · " + f.uncertain.join(", ")) : null,
+  const cls = "frame-preview" + (f.conflict || uncertain.length || f.inferred ? " warn" : "");
+  return h("div", {className: cls, role: "note"},
+    h("strong", {}, frameHeading(f), !f.conflict && f.status === "provisional" && f.left_right && f.top_bottom ? " · L/R " + f.left_right + " · T/B " + f.top_bottom : ""),
+    widths ? h("div", {}, widths) : null, h("div", {}, note),
+    uncertain.length ? h("div", {}, "Possible clipping · " + uncertain.join(", ")) : null,
     f.inferred ? h("div", {}, "Estimated from the design · " + f.inferred + " margin") : null,
     h("div", {}, "Preview only. Saved ratios and grades are unchanged."));
+}
+
+const BORDER_EDGES = ["left", "right", "top", "bottom"];
+const BACKING_SITES = new Set(["front", "back"].flatMap(side =>
+  ["top-left", "top-right", "bottom-left", "bottom-right"].map(corner => side + " " + corner)));
+
+function inspectEdge(source, key) {
+  if (!source || !Object.hasOwn(source, key) || source[key] === undefined || source[key] === "") return "";
+  return typeof source[key] === "string" && BORDER_EDGES.includes(source[key]) ? source[key] : null;
+}
+
+function roundHalfEven(value) {
+  const floored = Math.floor(value);
+  const frac = value - floored;
+  if (Math.abs(frac - 0.5) < 1e-9) return floored % 2 === 0 ? floored : floored + 1;
+  return Math.round(value);
+}
+
+function parseCanonicalSplit(text) {
+  if (typeof text !== "string") return null;
+  const m = text.match(/^(0|[1-9]\d?|100)\/(0|[1-9]\d?|100)$/);
+  if (!m) return null;
+  const first = Number(m[1]), second = Number(m[2]);
+  return first + second === 100 ? { first, second, text } : null;
+}
+
+function splitText(ratio) {
+  const first = roundHalfEven(ratio);
+  return first + "/" + (100 - first);
+}
+
+function ratiosDiffer(ratio, saved, canonical = null) {
+  return !!saved && ((canonical ?? roundHalfEven(ratio)) !== roundHalfEven(saved.first) ||
+    Math.abs(ratio - saved.first) > 0.5 + 1e-9);
+}
+
+function validCentringGrade(value) {
+  return /^(?:[1-9]|10)$/.test(String(value ?? "").trim());
+}
+
+function pageUnverified(raw, cardDpi) {
+  if (!raw) return false;
+  try {
+    const page = JSON.parse(raw);
+    return !page || typeof page !== "object" || Array.isArray(page) || !Object.keys(page).length ||
+      !!page.issue || page.paired !== true ||
+      (page.dpi !== 300 && page.dpi !== 600) || (!!cardDpi && String(page.dpi) !== String(cardDpi));
+  } catch { return true; }
+}
+
+function backingHold(card) {
+  if (!card) return false;
+  if (card.backing_conflicts && card.backing_conflicts !== "none") return true;
+  if (pageUnverified(card.front_backing, card.dpi) || pageUnverified(card.back_backing, card.dpi)) return true;
+  const readSites = raw => {
+    if (!raw || raw === "none") return [];
+    if (typeof raw !== "string") return null;
+    const names = [...new Set(raw.split("|"))];
+    return names.every(name => BACKING_SITES.has(name)) ? names : null;
+  };
+  const listed = card.backing_sites ? readSites(card.backing_sites) : [];
+  const review = readSites(card.backing_review);
+  if (!listed || !review || review.some(site => listed.includes(site))) return true;
+  if (typeof backingCoverage === "function") {
+    const cov = backingCoverage(card);
+    if (cov && (cov.inconsistent || cov.conflicts?.length ||
+        [cov.front, cov.back].some(page => page && (page.issue || page.paired !== true)) ||
+        (card.backing_sites && !cov.supported))) return true;
+  }
+  return false;
+}
+
+function pairFlagged(card) {
+  if (!card) return false;
+  if (card.front_file && card.front_file === card.back_file) return true;
+  if (/may be of different cards/i.test(String(card.note || ""))) return true;
+  if ((card.front_fragment && !card.front_file) || (card.back_fragment && !card.back_file)) return true;
+  if (!card.capture_checks) return false;
+  try {
+    const checks = JSON.parse(card.capture_checks);
+    return !Array.isArray(checks) || checks.some(item =>
+      !item || typeof item !== "object" || item.code === "pair" || item.code === "reuse");
+  } catch { return true; }
+}
+
+function disputedReturnState(card) {
+  if (!card) return false;
+  if (typeof disputedReturn === "function") return disputedReturn(card);
+  return card.grading_status === "conflict" || !!card.grading_conflict ||
+    (card.grading_status === "returned" && !!(card.specimen_id || card.capture_id) && card.grading_conflict !== "");
+}
+
+function savedCenteringState(card) {
+  const inferred = inspectEdge(card, "centering_inferred");
+  const cropped = inspectEdge(card, "centering_cropped");
+  const malformed = inferred === null || cropped === null;
+  const lr = parseRatio(card?.centering_left_right);
+  const tb = parseRatio(card?.centering_top_bottom);
+  const badAxis = raw => raw !== undefined && raw !== null && String(raw).trim() !== "" && !parseRatio(raw);
+  const badRatio = badAxis(card?.centering_left_right) || badAxis(card?.centering_top_bottom);
+  const hasSavedRatio = !!(lr || tb || (card?.centering_worst && String(card.centering_worst).trim()));
+  const hasCentringGrade = !!card && Object.hasOwn(card, "centring_grade") && card.centring_grade !== undefined;
+  const centringGradeHeld = hasCentringGrade && !validCentringGrade(card.centring_grade) && hasSavedRatio;
+  const review = card?.grade_review;
+  const badReview = !!card && Object.hasOwn(card, "grade_review") && review !== undefined &&
+    (!review || typeof review !== "object" || Array.isArray(review));
+  const rimHeld = !!(card?.edge_review || card?.corner_tip_review);
+  const reviewHeld = !!(card?.repeated_margin_review || card?.backing_clearance_review ||
+    card?.submission_evidence_review || card?.feed_cut_before_edit);
+  // rescan_blocked on an unlinked separate copy only blocks linking it as a rescan.
+  // True position holds carry position_conflict/position_review, a linked rescan, or pending second_look.
+  const linkedDispute = !!(card?.shared_image || card?.position_conflict || card?.position_review ||
+    (card?.duplicate === "rescan" && card?.rescan_blocked) ||
+    card?.second_look === "yes" || card?.second_look === "review" ||
+    pairFlagged(card) || disputedReturnState(card) || backingHold(card));
+  const held = !!(card?.protection || card?.miscut || card?.centering_conflict || card?.measurement_hold ||
+    malformed || badRatio || centringGradeHeld || badReview || rimHeld || reviewHeld || linkedDispute ||
+    review?.action === "verify" || review?.action === "measure" ||
+    review?.edge_status === "sensitive" || review?.edge_status === "incomplete");
+  return { inferred: inferred || "", cropped: cropped || "", malformed, held,
+    provisional: !!(inferred || cropped || malformed), lr, tb };
+}
+
+function validPaperMap(map, width, height) {
+  if (!map || !Number.isSafeInteger(map.width) || map.width <= 0 ||
+      !Number.isSafeInteger(map.height) || map.height <= 0 ||
+      !Array.isArray(map.matrix) || map.matrix.length !== 6 ||
+      !map.matrix.every(Number.isFinite)) return false;
+  // SVG uses [a,c,b,d,tx,ty]. Only a rigid rotation/translation into the source
+  // is a physical guide. Allow one pixel at the outer edge for raster rounding.
+  const [a,c,b,d,tx,ty] = map.matrix;
+  if (Math.abs(a-d) >= 1e-6 || Math.abs(b+c) >= 1e-6 || Math.abs(Math.hypot(a,c)-1) >= 1e-6) return false;
+  return [0, map.width].every(x => [0, map.height].every(y => {
+    const px = a*x + b*y + tx, py = c*x + d*y + ty;
+    return px >= -1 && px <= width+1 && py >= -1 && py <= height+1;
+  }));
+}
+function validatedInspect(data, card) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  if (card?.protection || data.protection || card?.miscut || data.miscut || data.print_frame?.conflict) return null;
+  if (data.measured !== true) return null;
+  const { width, height } = data;
+  if (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0) return null;
+  let w = width, hgt = height, alignment = null;
+  if (data.alignment !== undefined) {
+    const a = data.alignment;
+    if (!validPaperMap(a, width, height)) return null;
+    w = a.width;
+    hgt = a.height;
+    alignment = a;
+  }
+  const { left: l, right: r, top: t, bottom: b } = data;
+  if (![l, r, t, b].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      l + r <= 0 || t + b <= 0 || l + r >= w || t + b >= hgt) return null;
+  if (Object.hasOwn(data, "observed_borders") && data.observed_borders !== undefined &&
+      data.observed_borders !== true) return null;
+  if (Object.hasOwn(data, "framed") && data.framed !== undefined && typeof data.framed !== "boolean") return null;
+  if (Object.hasOwn(data, "uncertain_edge") && data.uncertain_edge !== undefined &&
+      typeof data.uncertain_edge !== "boolean") return null;
+  const observed = data.observed_borders === true;
+  const framed = data.framed === true;
+  const uncertain = data.uncertain_edge === true;
+  const inferred = inspectEdge(data, "inferred_edge");
+  const cropped = inspectEdge(data, "cropped_edge");
+  const feed = inspectEdge(data, "feed_edge");
+  if (inferred === null || cropped === null || feed === null) return null;
+  if (inferred && cropped) return null;
+  if (!observed && (feed || uncertain)) return null;
+  if (uncertain && (feed || inferred || cropped)) return null;
+  if (inferred && !framed) return null;
+  if (observed && framed && cropped) return null;
+  if (observed && inferred && feed !== inferred) return null;
+  if (observed && cropped && feed !== cropped) return null;
+  if (feed && inferred && feed !== inferred) return null;
+  if (feed && cropped && feed !== cropped) return null;
+  if (feed && !framed && !cropped) return null;
+
+  let lr = data.left_ratio, tb = data.top_ratio;
+  if (typeof lr !== "number" || !Number.isFinite(lr) || lr < 0 || lr > 100 ||
+      typeof tb !== "number" || !Number.isFinite(tb) || tb < 0 || tb > 100) return null;
+  const hasLR = Object.hasOwn(data, "left_right") && data.left_right !== undefined;
+  const hasTB = Object.hasOwn(data, "top_bottom") && data.top_bottom !== undefined;
+  if (observed ? (!hasLR || !hasTB) : (hasLR !== hasTB)) return null;
+  const rawLR = hasLR ? parseCanonicalSplit(data.left_right) : null;
+  const rawTB = hasTB ? parseCanonicalSplit(data.top_bottom) : null;
+  if ((hasLR && !rawLR) || (hasTB && !rawTB)) return null;
+  if (observed && (Math.abs(Math.round(lr * 10) - lr * 10) >= 1e-6 ||
+      Math.abs(Math.round(tb * 10) - tb * 10) >= 1e-6)) return null;
+
+  // Legacy servers returned 0..1 fractions on both axes instead of 0..100 percentages.
+  // Keep 0..1 percentages intact when they already match the visible border shares,
+  // and reject inconsistent non-framed ratios or mismatched canonical server splits.
+  let lrFirst, tbFirst;
+  if (!framed) {
+    const pxL = 100 * l / (l + r), pxT = 100 * t / (t + b);
+    const tol = observed ? 0.050001 : 0.6;
+    const matchesPct = Math.abs(lr - pxL) <= tol && Math.abs(tb - pxT) <= tol;
+    const matchesFrac = !observed && !hasLR && lr <= 1 && tb <= 1 &&
+      Math.abs(lr * 100 - pxL) <= 0.6 && Math.abs(tb * 100 - pxT) <= 0.6;
+    if (!matchesPct && matchesFrac) {
+      lr *= 100;
+      tb *= 100;
+    } else if (!matchesPct) {
+      return null;
+    }
+    if (rawLR && (rawLR.first !== roundHalfEven(pxL) || Math.abs(rawLR.first - lr) > 0.5 + 1e-9)) return null;
+    if (rawTB && (rawTB.first !== roundHalfEven(pxT) || Math.abs(rawTB.first - tb) > 0.5 + 1e-9)) return null;
+    lrFirst = rawLR ? rawLR.first : roundHalfEven(Math.abs(lr - pxL) <= 0.06 ? pxL : lr);
+    tbFirst = rawTB ? rawTB.first : roundHalfEven(Math.abs(tb - pxT) <= 0.06 ? pxT : tb);
+  } else {
+    if (rawLR && Math.abs(rawLR.first - lr) > 0.5 + 1e-9) return null;
+    if (rawTB && Math.abs(rawTB.first - tb) > 0.5 + 1e-9) return null;
+    lrFirst = rawLR ? rawLR.first : roundHalfEven(lr);
+    tbFirst = rawTB ? rawTB.first : roundHalfEven(tb);
+  }
+  const lrText = rawLR ? rawLR.text : `${lrFirst}/${100 - lrFirst}`;
+  const tbText = rawTB ? rawTB.text : `${tbFirst}/${100 - tbFirst}`;
+  const saved = savedCenteringState(card);
+  // Legacy servers did not emit cropped_edge. Preserve a single-pass plain cropped warning
+  // from the card only on legacy payloads, never onto modern observed exposures.
+  const effectiveCropped = cropped ||
+    (!observed && !framed && !inferred && !uncertain && !feed && saved.cropped ? saved.cropped : "");
+  // Legacy inferred_edge widths are design estimates, not observed pixel boundaries.
+  const canDrawGuides = observed || !inferred;
+  return { width, height, w, hgt, l, r, t, b, lr, tb, lrFirst, tbFirst, lrText, tbText,
+    alignment, observed, framed, uncertain, feed, inferred, cropped: effectiveCropped, canDrawGuides };
+}
+
+function inspectComparison(g, card) {
+  const saved = savedCenteringState(card);
+  const lrPct = g.lrText, tbPct = g.tbText;
+  const lrClipped = g.cropped === "left" || g.cropped === "right";
+  const tbClipped = g.cropped === "top" || g.cropped === "bottom";
+  const lrInferred = g.inferred === "left" || g.inferred === "right";
+  const tbInferred = g.inferred === "top" || g.inferred === "bottom";
+  const lrDiffers = !saved.held && ratiosDiffer(g.lr, saved.lr, g.lrFirst);
+  const tbDiffers = !saved.held && ratiosDiffer(g.tb, saved.tb, g.tbFirst);
+  const differs = lrDiffers || tbDiffers;
+  const savedDiff = [
+    lrDiffers && "L/R " + splitText(saved.lr.first),
+    tbDiffers && "T/B " + splitText(saved.tb.first),
+  ].filter(Boolean).join(" · ");
+  const hasCaution = !!(g.cropped || g.inferred || g.uncertain || g.feed);
+  return { saved, lrPct, tbPct, lrClipped, tbClipped, lrInferred, tbInferred,
+    lrDiffers, tbDiffers, differs, savedDiff, hasCaution };
+}
+
+function formatInspectAxis(g, label, pct, clipped, inferred, firstVal, secondVal, firstSide, secondSide, compact = false) {
+  const tag = clipped || (g.uncertain && !g.framed) ? "visible " :
+    (inferred && g.observed) ? "provisional " : "";
+  const showVisible = (inferred && g.observed) || (g.uncertain && g.framed);
+  const showEst = inferred && !g.observed;
+  const a = (showEst && g.inferred === firstSide ? "est. " : "") + firstVal + (compact ? "px" : "");
+  const b = (showEst && g.inferred === secondSide ? "est. " : "") + secondVal + (compact ? "px" : " px");
+  return `${label} ${tag}${pct} (${showVisible ? "visible " : ""}${a} / ${b})`;
+}
+
+function inspectSummary(g, card) {
+  const cmp = inspectComparison(g, card);
+  const needsSummary = !!(cmp.differs || g.cropped || g.inferred || g.uncertain || g.feed ||
+    (g.framed && cmp.saved.held) || ((g.observed || g.framed) && cmp.saved.provisional));
+  if (!needsSummary) return null;
+  const savedAxes = [
+    cmp.saved.lr && "L/R " + splitText(cmp.saved.lr.first),
+    cmp.saved.tb && "T/B " + splitText(cmp.saved.tb.first),
+  ].filter(Boolean).join(" · ");
+  const exposure = [
+    formatInspectAxis(g, "L/R", cmp.lrPct, cmp.lrClipped, cmp.lrInferred, g.l, g.r, "left", "right"),
+    formatInspectAxis(g, "T/B", cmp.tbPct, cmp.tbClipped, cmp.tbInferred, g.t, g.b, "top", "bottom"),
+  ].join(" · ");
+  const heading = cmp.differs ? "This scan differs from saved centering" :
+    g.uncertain ? (g.framed ? "Feed edge uncertain · provisional" : "Feed edge uncertain · visible borders only") :
+    g.cropped ? `Visible borders only · ${g.cropped} edge may be clipped` :
+    g.inferred ? (g.observed ? `Estimated ${g.inferred} margin · provisional design-based ratio` :
+      `Estimated ${g.inferred} margin · provisional`) :
+    g.feed ? `Printed frame intact · ${g.feed} feed edge` :
+    cmp.saved.held ? "This scan · saved centering under review" :
+    g.framed ? "This scan · printed frame intact" : "This scan · all four borders visible";
+  const lines = [exposure];
+  if (g.framed) {
+    lines.push("Ratios include the printed-frame design adjustment.");
+  }
+  if (cmp.saved.held) {
+    lines.push("Saved centering is under review. These numbers are from this scan only.");
+  } else if (cmp.differs && savedAxes) {
+    lines.push(`The saved${cmp.saved.provisional ? " provisional" : ""} result is ${savedAxes}.`);
+  } else if (savedAxes) {
+    if (!cmp.saved.provisional && (g.cropped || g.inferred || g.uncertain)) {
+      lines.push(`Saved centering is ${savedAxes} and can combine linked scans of this card.`);
+    } else if (g.observed && !g.cropped && !g.inferred && !g.uncertain && cmp.saved.provisional) {
+      lines.push(`Saved provisional centering is ${savedAxes} from an earlier or linked pass.`);
+    }
+  }
+  if (g.uncertain) {
+    lines.push("Multiple sides could have entered the scanner first, so this scan cannot identify which edge may be clipped.");
+  } else if (g.cropped) {
+    lines.push(`The ${g.cropped} border may extend beyond the scan. The visible strip cannot establish its full width.`);
+  } else if (g.inferred) {
+    lines.push(g.observed
+      ? `This scan estimated the clipped ${g.inferred} border from the printed design, so that axis ratio is provisional. Visible pixel widths are shown only.`
+      : `This legacy scan estimated the ${g.inferred} border width from the printed design rather than returning visible pixels.`);
+  } else if (g.feed) {
+    lines.push(`The ${g.feed} side is the scanner feed edge, but the printed frame is intact on this scan.`);
+  }
+  if (!cmp.saved.held && cmp.differs) {
+    lines.push("Saved centering can combine linked scans of this card.");
+  }
+  lines.push(g.canDrawGuides
+    ? "The guides show this scan only."
+    : `Overlay guides are omitted so the estimated ${g.inferred} border is not projected onto the image.`);
+  const cls = "frame-preview exposure-review" + (cmp.hasCaution || cmp.saved.held || !g.canDrawGuides ? " warn" : "");
+  return h("div", { className: cls, role: "note" },
+    h("strong", {}, heading),
+    ...lines.map(text => h("div", {}, text)));
 }
 
 function drawOverlay(data, card) {
@@ -554,66 +1168,114 @@ function drawOverlay(data, card) {
   const hud = $("overlay-hud");
   if (!svg || !hud) return;
   svg.replaceChildren();
-  const frame = data?.print_frame;
-  if (frame?.paths && !data.measured) {
-    svg.setAttribute("viewBox", "0 0 " + data.width + " " + data.height);
-    svg.setAttribute("preserveAspectRatio", "none");
-    const width = Math.max(1.5, Math.min(data.width, data.height) / 200);
-    for (const [from, to] of Object.values(frame.paths).flat()) {
-      for (const [stroke, size] of [["#17232e", width * 1.9], ["#81f9f1", width]]) {
-        svg.append(svgEl("line", {x1: from[0], y1: from[1], x2: to[0], y2: to[1],
-          stroke, "stroke-width": size, "stroke-dasharray": (4 * width) + " " + (2 * width)}));
-      }
-    }
-    hud.textContent = frame.status === "provisional" ?
-      "Preview · L/R " + frame.left_right + " · T/B " + frame.top_bottom : "Frame only · Centering unknown";
-    svg.classList.add("on");
-    hud.classList.add("on");
-    return;
-  }
-  if (!data || !data.measured || !data.width || !data.height) {
+  hud.classList.remove("warn");
+  if (card?.protection || data?.protection) {
     svg.classList.remove("on");
-    hud.textContent = "Border lines could not be detected on this front scan";
+    hud.textContent = "Centering overlay paused for protected card";
     hud.classList.add("on");
     return;
   }
-  const w = Number(data.alignment?.width ?? data.width), hgt = Number(data.alignment?.height ?? data.height);
-  const l = Number(data.left) || 0, r = Number(data.right) || 0;
-  const t = Number(data.top) || 0, b = Number(data.bottom) || 0;
-  const iw = Math.max(0, w - l - r), ih = Math.max(0, hgt - t - b);
-  const strokeW = Math.max(2, Math.round(Math.min(w, hgt) * 0.0045));
-  const dash = `${strokeW * 3} ${strokeW * 2}`;
+  if (card?.miscut || data?.miscut) {
+    svg.classList.remove("on");
+    hud.textContent = "Centering paused for miscut review";
+    hud.classList.add("on");
+    return;
+  }
+  const frame = data?.print_frame;
+  if (frame && (frame.conflict || (frame.paths && data.measured !== true))) {
+    const width = Number(data.width), height = Number(data.height);
+    if (frame.paths && typeof frame.paths === "object" &&
+        Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+      svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+      svg.setAttribute("preserveAspectRatio", "none");
+      const stroke = Math.max(1.5, Math.min(width, height) / 200);
+      for (const [from, to] of Object.values(frame.paths).flat()) {
+        for (const [color, size] of [["#17232e", stroke * 1.9], ["#81f9f1", stroke]]) {
+          svg.append(svgEl("line", {x1: from[0], y1: from[1], x2: to[0], y2: to[1],
+            stroke: color, "stroke-width": size, "stroke-dasharray": (4 * stroke) + " " + (2 * stroke)}));
+        }
+      }
+      svg.classList.add("on");
+    } else {
+      svg.classList.remove("on");
+    }
+    hud.textContent = frame.conflict ? "Check orientation · Centering disputed" :
+      frame.status === "provisional" ?
+      "Preview · L/R " + frame.left_right + " · T/B " + frame.top_bottom : "Frame only · Centering unknown";
+    if (frame.conflict || frame.uncertain?.length || frame.inferred) hud.classList.add("warn");
+    hud.classList.add("on");
+    return;
+  }
+  const g = validatedInspect(data, card);
+  if (!g) {
+    svg.classList.remove("on");
+    if (data?.measured === true) {
+      hud.textContent = "Centering overlay unavailable · invalid geometry";
+      hud.classList.add("warn");
+    } else if (data?.uncertain_edge === true) {
+      hud.textContent = "Feed edge uncertain · centering overlay withheld";
+      hud.classList.add("warn");
+    } else {
+      hud.textContent = "Border lines could not be detected on this front scan";
+    }
+    hud.classList.add("on");
+    return;
+  }
+  const { width, height, w, hgt, l, r, t, b, alignment } = g;
+  if (g.canDrawGuides) {
+    const iw = Math.max(0, w - l - r), ih = Math.max(0, hgt - t - b);
+    const strokeW = Math.max(2, Math.round(Math.min(w, hgt) * 0.0045));
+    const dash = `${strokeW * 3} ${strokeW * 2}`;
 
-  svg.setAttribute("viewBox", `0 0 ${data.width} ${data.height}`);
-  svg.setAttribute("preserveAspectRatio", "none");
-  const guides = svgEl("g", data.alignment ? { transform: "matrix(" + data.alignment.matrix.join(" ") + ")" } : {});
-  svg.append(guides);
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    svg.setAttribute("preserveAspectRatio", "none");
+    const guides = svgEl("g", alignment ? { transform: "matrix(" + alignment.matrix.join(" ") + ")" } : {});
+    svg.append(guides);
 
-  // Translucent emerald tint over detected outer borders
-  const borderFill = "rgba(62, 207, 154, 0.22)";
-  guides.append(
-    svgEl("rect", { x: 0, y: 0, width: w, height: t, fill: borderFill }),
-    svgEl("rect", { x: 0, y: hgt - b, width: w, height: b, fill: borderFill }),
-    svgEl("rect", { x: 0, y: t, width: l, height: ih, fill: borderFill }),
-    svgEl("rect", { x: w - r, y: t, width: r, height: ih, fill: borderFill }),
-    // Full-span dashed guide lines
-    svgEl("line", { x1: l, y1: 0, x2: l, y2: hgt, stroke: "#3ecf9a", "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
-    svgEl("line", { x1: w - r, y1: 0, x2: w - r, y2: hgt, stroke: "#3ecf9a", "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
-    svgEl("line", { x1: 0, y1: t, x2: w, y2: t, stroke: "#3ecf9a", "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
-    svgEl("line", { x1: 0, y1: hgt - b, x2: w, y2: hgt - b, stroke: "#3ecf9a", "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
-    // Inner art box with crisp contrast border
-    svgEl("rect", { x: l, y: t, width: iw, height: ih, fill: "none", stroke: "rgba(0,0,0,0.65)", "stroke-width": strokeW * 1.9 }),
-    svgEl("rect", { x: l, y: t, width: iw, height: ih, fill: "none", stroke: "#5ef0bd", "stroke-width": strokeW * 1.15 })
-  );
-  svg.classList.add("on");
+    // Translucent tint over detected outer borders; mark limited, inferred, feed, or uncertain edges in amber.
+    const caution = side => g.uncertain || side === g.cropped || side === g.inferred || side === g.feed;
+    const fillOf = side => caution(side) ? "rgba(255, 191, 98, 0.22)" : "rgba(62, 207, 154, 0.22)";
+    const strokeOf = side => caution(side) ? "#ffbf62" : "#3ecf9a";
+    const boxStroke = g.uncertain ? "#ffbf62" : "#5ef0bd";
+    guides.append(
+      svgEl("rect", { x: 0, y: 0, width: w, height: t, fill: fillOf("top") }),
+      svgEl("rect", { x: 0, y: hgt - b, width: w, height: b, fill: fillOf("bottom") }),
+      svgEl("rect", { x: 0, y: t, width: l, height: ih, fill: fillOf("left") }),
+      svgEl("rect", { x: w - r, y: t, width: r, height: ih, fill: fillOf("right") }),
+      // Full-span dashed guide lines
+      svgEl("line", { x1: l, y1: 0, x2: l, y2: hgt, stroke: strokeOf("left"), "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
+      svgEl("line", { x1: w - r, y1: 0, x2: w - r, y2: hgt, stroke: strokeOf("right"), "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
+      svgEl("line", { x1: 0, y1: t, x2: w, y2: t, stroke: strokeOf("top"), "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
+      svgEl("line", { x1: 0, y1: hgt - b, x2: w, y2: hgt - b, stroke: strokeOf("bottom"), "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
+      // Inner art box with crisp contrast border
+      svgEl("rect", { x: l, y: t, width: iw, height: ih, fill: "none", stroke: "rgba(0,0,0,0.65)", "stroke-width": strokeW * 1.9 }),
+      svgEl("rect", { x: l, y: t, width: iw, height: ih, fill: "none", stroke: boxStroke, "stroke-width": strokeW * 1.15 })
+    );
+    svg.classList.add("on");
+  } else {
+    svg.classList.remove("on");
+  }
 
-  const lrPct = data.left_ratio != null
-    ? `${Math.round((data.left_ratio <= 1 ? data.left_ratio * 100 : data.left_ratio))}/${100 - Math.round((data.left_ratio <= 1 ? data.left_ratio * 100 : data.left_ratio))}`
-    : (card.centering_left_right || "");
-  const tbPct = data.top_ratio != null
-    ? `${Math.round((data.top_ratio <= 1 ? data.top_ratio * 100 : data.top_ratio))}/${100 - Math.round((data.top_ratio <= 1 ? data.top_ratio * 100 : data.top_ratio))}`
-    : (card.centering_top_bottom || "");
-  hud.textContent = `L/R ${lrPct || `${l}/${r}px`} (${l}px / ${r}px) \u00b7 T/B ${tbPct || `${t}/${b}px`} (${t}px / ${b}px)`;
+  const cmp = inspectComparison(g, card);
+  const lrText = formatInspectAxis(g, "L/R", cmp.lrPct, cmp.lrClipped, cmp.lrInferred, l, r, "left", "right", true);
+  const tbText = formatInspectAxis(g, "T/B", cmp.tbPct, cmp.tbClipped, cmp.tbInferred, t, b, "top", "bottom", true);
+  const savedNote = cmp.saved.held ? "Saved centering under review" :
+    cmp.differs ? `Saved ${cmp.saved.provisional ? "provisional " : ""}${cmp.savedDiff}` : "";
+  const edgeTag = g.uncertain ? "Feed edge uncertain · provisional" :
+    g.inferred ? (g.observed ? `Estimated ${g.inferred} margin · provisional design-based ratio` :
+      `Estimated ${g.inferred} margin · provisional`) :
+    g.cropped ? `${nice(g.cropped)} edge may be clipped · provisional` :
+    g.feed ? `${nice(g.feed)} feed edge · printed frame intact` : "";
+  hud.textContent = [
+    (cmp.differs || cmp.saved.held) && "This scan",
+    g.framed && "Adjusted for the printed frame",
+    edgeTag,
+    lrText,
+    tbText,
+    !g.canDrawGuides && "Guides omitted",
+    savedNote
+  ].filter(Boolean).join(" · ");
+  if (cmp.hasCaution || cmp.saved.held || !g.canDrawGuides) hud.classList.add("warn");
   hud.classList.add("on");
 }
 
@@ -630,6 +1292,7 @@ const BOUNDARY_REASONS = {
 const calibratedScan = card => card.grade_review?.dpi > 0 && card.capture_source !== "photo";
 function tipReading(tip, calibrated) {
   if (!tip) return "";
+  if (tip.provisional) return "Check";
   if (!tip.point) return BOUNDARY_REASONS[tip.reason]?.[0] || "Unmeasured";
   return calibrated && Number.isFinite(tip.wear_mm) ? `${tip.wear_mm.toFixed(2)} mm` : "Measured";
 }
@@ -655,7 +1318,8 @@ function boundaryGuide(data, corner = "") {
     if (corner && code !== corner) continue;
     // A hollow diamond marks an unmeasured region at the scan frame. No
     // intersection is invented when the measurement has no coordinates.
-    const pin = h("i", { className: "boundary-pin " + (tip.point ? "measured" : "unknown") });
+    const pin = h("i", { className: "boundary-pin " + (tip.provisional ? "provisional" :
+      tip.point ? "measured" : "unknown") });
     pin.style.left = (tip.point ? (tip.point[0] - x) / width * 100 : code.endsWith("r") ? 100 : 0) + "%";
     pin.style.top = (tip.point ? (tip.point[1] - y) / height * 100 : code.startsWith("b") ? 100 : 0) + "%";
     layer.append(pin);
@@ -663,23 +1327,38 @@ function boundaryGuide(data, corner = "") {
   return layer;
 }
 
+function heldFeedEdge(data) {
+  return data?.cut_edge && !data.scale_warning && data.cut_edge_candidates?.length === 1 &&
+    data.cut_edge_candidates[0] === data.cut_edge && typeof data.feed_review === "string" ? data.feed_review : "";
+}
+
+function tipExplanation(data, tip) {
+  if (tip?.provisional) return "Possible feed edge. Inspect this tip for wear. It does not count toward coverage.";
+  if (tip?.reason === "leading_edge" && heldFeedEdge(data)) return heldFeedEdge(data);
+  return BOUNDARY_REASONS[tip?.reason]?.[1];
+}
+
 function feedEdgeWarning(data) {
+  if (heldFeedEdge(data)) return heldFeedEdge(data);
   if (!data.cut_edge || (data.cut_edge_candidates?.length ?? 0) < 2) return "";
   const sides = new Intl.ListFormat("en", { type: "disjunction" }).format(data.cut_edge_candidates);
-  return `The feed edge is uncertain (${sides}). The grader excluded the ${data.cut_edge} edge. ` +
-    "Check the card in hand or rescan with backing visible on all sides.";
+  return `The feed edge is uncertain (${sides}). Only tips visible for every possible feed edge count. ` +
+    "Check the original image or compare with a photo.";
 }
 
 function boundarySummary(data) {
   const legend = h("div", { className: "boundary-legend" },
     h("span", {}, h("i", { className: "edge-key" }), "Detected edge"),
     h("span", {}, h("i", { className: "boundary-pin measured" }), "Measured"),
+    data.provisional_corners?.length ? h("span", {}, h("i", { className: "boundary-pin provisional" }),
+      "Check tip") : null,
     h("span", {}, h("i", { className: "boundary-pin unknown" }), "Unmeasured"));
   const notes = [];
+  if (data.scale_warning) notes.push(data.scale_warning);
   if (data.cut_edge) {
     const edge = data.cut_edge;
     notes.push(feedEdgeWarning(data) ||
-      `${edge[0].toUpperCase() + edge.slice(1)} edge may be clipped. Rescan with the opposite edge first.`);
+      `${edge[0].toUpperCase() + edge.slice(1)} edge may be clipped. Check the edge against a photo or original file.`);
   }
   if (data.tilt_deg != null) {
     const correction = Math.round(-data.tilt_deg * 100) / 100;
@@ -761,7 +1440,7 @@ async function loadBoundary(card, key) {
   wrap.append(boundaryGuide(data));
   info.replaceChildren(...boundarySummary(data));
   const reviewed = Object.keys(data.review?.labels || {}).length;
-  info.append(h("button", { type: "button", id: "open-defects", className: "small primary",
+  if (!data.scale_warning) info.append(h("button", { type: "button", id: "open-defects", className: "small primary",
     onclick: () => openWorkbench(card, key, data, true) }, "Inspect defects"),
     h("button", { type: "button", id: "open-workbench", className: "small",
     onclick: () => openWorkbench(card, key, data) },
@@ -774,7 +1453,7 @@ async function loadBoundary(card, key) {
 $("inspect-tips").onclick = () => inspectArea("findings", "corners", loupeSide);
 function renderLoupe(card) {
   const panel = $("loupe-panel");
-  panel.hidden = !card[loupeSide + "_file"] || !["review", "inspect"].includes(reviewPanel) ||
+  panel.hidden = !!card.protection || !card[loupeSide + "_file"] || !["review", "inspect"].includes(reviewPanel) ||
     stageMode === "findings" || stageMode === "centering";
   if (panel.hidden) {
     clearTimeout(previewTimer);
@@ -787,11 +1466,11 @@ function renderLoupe(card) {
   const requestKey = boundaryCacheKey(card);
   const key = inspecting ? requestKey : "";
   const data = inspectCache[requestKey];
-  const calibrated = calibratedScan(card);
+  const calibrated = calibratedScan(card) && !data?.scale_warning;
   $("loupe-title").textContent = nice(loupeSide) + " corners";
   $("inspect-tips").hidden = reviewPanel === "inspect";
   $("loupe-meta").textContent = tipCoverage(data, count, calibrated);
-  const targetTip = limitingTip(card);
+  const targetTip = !data?.scale_warning && limitingTip(card);
   const target = targetTip?.side === loupeSide ? targetTip.code : "";
   const loupeKey = [requestKey, inspecting, !!data, calibrated, reviewPanel, target].join("|");
   if (loupeKey === lastLoupeKey) return;
@@ -803,9 +1482,9 @@ function renderLoupe(card) {
   $("loupe-grid").replaceChildren(...CORNERS.map(([code, shortLbl, fullLbl]) => {
     const src = cornerUrl(card, loupeSide, code);
     const tip = data?.corners[code];
-    const reason = tip?.reason && BOUNDARY_REASONS[tip.reason];
+    const reason = tipExplanation(data, tip);
     const reading = tipReading(tip, calibrated);
-    const explanation = reason ? reason[1] : tip?.point && calibrated ? `Measured wear · ${reading}` : reading;
+    const explanation = reason || (tip?.point && calibrated ? `Measured wear · ${reading}` : reading);
     const caption = [nice(card.player) || card.card_id, `${loupeSide} ${fullLbl} corner`, explanation].filter(Boolean).join(" · ");
     const cell = h("button", { type: "button", className: "loupe-cell" + (inspecting ? " inspected" : ""),
       title: explanation || `Click to zoom ${loupeSide} ${fullLbl} corner`,
@@ -825,18 +1504,21 @@ function renderLoupe(card) {
     });
     cell.append(h("span", { className: "loupe-image" }, img, inspecting && data && boundaryGuide(data, code)),
       h("span", { className: "tip-label" }, fullLbl.charAt(0) + fullLbl.slice(1).toLowerCase(),
-        data && h("strong", { className: !tip?.point ? "missing" : "" }, reading)));
+        data && h("strong", { className: !tip?.point || tip?.provisional ? "missing" : "" }, reading)));
     return cell;
   }));
 }
 
 function parseRatio(text) {
-  const m = String(text || "").match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/);
+  const m = String(text || "").trim().match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);
   if (!m) return null;
   const a = parseFloat(m[1]), b = parseFloat(m[2]);
-  if (!Number.isFinite(a) || !Number.isFinite(b) || a + b <= 0) return null;
-  const first = (a / (a + b)) * 100;
-  return { first, second: 100 - first, worst: Math.max(first, 100 - first), label: `${Math.round(first)} / ${Math.round(100 - first)}` };
+  const sum = a + b;
+  if (!Number.isFinite(a) || !Number.isFinite(b) || sum <= 0) return null;
+  if (Math.abs(sum - 100) > 1e-6 && Math.abs(sum - 1) > 1e-6) return null;
+  const first = (a / sum) * 100;
+  const rounded = roundHalfEven(first);
+  return { first, second: 100 - first, worst: Math.max(first, 100 - first), label: `${rounded} / ${100 - rounded}` };
 }
 function psaCenteringBand(worst) {
   if (worst <= 60) return { label: "PSA 10 ok", tone: "emerald", needle: "" };
@@ -847,16 +1529,50 @@ function psaCenteringBand(worst) {
   return { label: "Off-centre", tone: "alert", needle: "alert" };
 }
 
-function renderCenteringBars(card) {
-  const lr = parseRatio(card.centering_left_right);
-  const tb = parseRatio(card.centering_top_bottom);
-  const overall = !lr && !tb ? "No saved ratios" :
+function renderCenteringBars(card, inspectData) {
+  if (!card) return;
+  const cached = inspectData === undefined ? inspectCache[inspectCacheKey(card)] : inspectData;
+  const panel = $("centering-panel");
+  if (card.protection || cached?.protection) {
+    panel.replaceChildren(h("span", {className: "icard-title"}, "Centering paused"),
+      h("p", {className: "muted"}, "Automatic centering measurements are paused for protected cards."));
+    return;
+  }
+  if (card.miscut || cached?.miscut) {
+    panel.replaceChildren(h("span", {className: "icard-title"}, "Centering paused"),
+      h("p", {className: "muted"}, "A miscut can split the printed frame. Check the physical borders on both sides."));
+    return;
+  }
+  const saved = savedCenteringState(card);
+  const { lr, tb, held, provisional } = saved;
+  const frame = cached?.print_frame;
+  const showFrame = !!(frame && (frame.conflict || frame.paths));
+  const disputed = !!(card.centering_conflict || frame?.conflict);
+  const effectiveHeld = held || disputed;
+  // A saved centering ratio can still be useful while other evidence is
+  // incomplete. A grade band on either axis would imply clearance to grade.
+  const paused = aiGradingPaused(card) || card.grade_review?.action === "rescan";
+  const lrProvisional = saved.malformed || saved.inferred === "left" || saved.inferred === "right" ||
+    saved.cropped === "left" || saved.cropped === "right";
+  const tbProvisional = saved.malformed || saved.inferred === "top" || saved.inferred === "bottom" ||
+    saved.cropped === "top" || saved.cropped === "bottom";
+  const overall = disputed ? "Under review" :
+    !lr && !tb ? "No saved ratios" :
+    held ? "Under review" :
+    paused ? "Grading paused" :
+    provisional ? "Provisional · full border not confirmed" :
     card.centring_grade ? `Centering allows ${allows(card.centring_grade)}` : "";
 
-  const makeAxis = (title, ratio) => {
+  const makeAxis = (title, ratio, isProvisional = false) => {
     if (!ratio) return h("div", { className: "balance-item" },
       h("div", { className: "balance-top" }, h("span", { className: "muted" }, title), h("span", { className: "muted" }, "Not measured")),
       h("div", { className: "balance-track" }, h("div", { className: "band-mid" })));
+    if (paused || provisional) {
+      const top = h("div", { className: "balance-top" },
+        h("span", {}, title), h("span", { className: "balance-ratio" }, ratio.label));
+      if (isProvisional) top.append(h("span", { className: "badge warn" }, "Provisional"));
+      return h("div", { className: "balance-item" }, top);
+    }
     const band = psaCenteringBand(ratio.worst);
     // Map 20..80% onto 0..100% track width so PSA 10 (40-60), PSA 9 (35-65), PSA 8 (30-70) read clearly
     const pos = Math.max(2, Math.min(98, ((ratio.first - 20) / 60) * 100));
@@ -874,44 +1590,99 @@ function renderCenteringBars(card) {
       h("div", { className: "balance-legend" }, h("span", {}, "20/80"), h("span", {}, "50/50"), h("span", {}, "80/20")));
   };
 
-  const frame = inspectCache[inspectCacheKey(card)]?.print_frame;
-  const panel = $("centering-panel");
-  if (card.miscut) {
-    panel.replaceChildren(h("span", {className: "icard-title"}, "Centering paused"),
-      h("p", {className: "muted"}, "A miscut can split the printed frame. Check the physical borders on both sides."));
-    return;
-  }
+  const inspected = validatedInspect(cached, card);
   panel.replaceChildren(
     h("div", { className: "icard-head" },
       h("span", { className: "icard-title" }, "Centering"),
       h("span", { className: "muted", style: "font-size:12px" }, overall || "PSA 10 \u226460/40 \u00b7 PSA 9 \u226465/35 \u00b7 PSA 8 \u226470/30")));
-  if (lr || tb) {
-    panel.append(h("div", { className: "balance-grid" }, makeAxis("Left / Right", lr), makeAxis("Top / Bottom", tb)));
-  } else if (!frame) {
+  if (disputed) {
+    panel.append(h("div", { className: "muted", style: "font-size:12.5px" },
+      "Saved centering is disputed. Check the physical borders and orientation before relying on a ratio."));
+  } else if (held && (lr || tb)) {
+    panel.append(h("div", { className: "muted", style: "font-size:12.5px" },
+      "Saved centering is under review. Check the scans and measure again before relying on a ratio."));
+  } else if (lr || tb) {
+    panel.append(h("div", { className: "balance-grid" },
+      makeAxis("Left / Right", lr, lrProvisional),
+      makeAxis("Top / Bottom", tb, tbProvisional)));
+  } else if (!showFrame) {
     panel.append(h("div", { className: "muted", style: "font-size:12.5px" },
       "Centering unavailable. Open the centering overlay to check for a printed frame."));
   }
-  if (frame) panel.append(frameSummary(frame));
+  const inspectNote = inspected && inspectSummary(inspected, card);
+  if (inspectNote) {
+    panel.append(inspectNote);
+  } else if (!effectiveHeld && provisional) {
+    panel.append(h("div", { className: "frame-preview warn", role: "note" },
+      h("strong", {}, saved.cropped ? `Provisional · ${saved.cropped} edge may be clipped` :
+        `Provisional · estimated ${saved.inferred} margin`),
+      h("div", {}, saved.cropped
+        ? `The ${saved.cropped} border may continue past the scan, so the full paper width was not measured.`
+        : `The ${saved.inferred} border width was inferred from the printed design.`),
+      h("div", {}, "Check the physical borders or link an opposite scan before relying on this split.")));
+  }
+  if (showFrame) panel.append(frameSummary(frame));
+}
+
+// A bound is a supported upper limit for the visible areas only. Never
+// promote a generic ceiling from an older response to a paused grade.
+function partialEvidence(card) {
+  const r = card.grade_review, coverage = backingCoverage(card);
+  if (!coverage?.supported || coverage.inconsistent || coverage.conflicts?.length ||
+      card.protection || card.miscut || card.centering_conflict || card.measurement_hold ||
+      card.capture_source === "photo" || hasRimChecks(card) ||
+      !card.front_file || !card.back_file || card.front_file === card.back_file ||
+      r?.ai_paused !== true || r.prediction !== null || r.conflict !== false ||
+      !["rescan","inspect","optional"].includes(r.action) ||
+      !Number.isFinite(r.dpi) || r.dpi <= 0 || Number(card.dpi) !== r.dpi ||
+      !Number.isInteger(r.evidence_limit) || r.evidence_limit < 1 || r.evidence_limit >= 10 ||
+      r.evidence_limit !== r.ceiling || Number(card.scan_grade) !== r.ceiling) return null;
+  const {supported, front, back} = coverage;
+  if ([front, back].some(page => page && (page.issue || page.paired !== true))) return null;
+  for (const field of [card.backing_sites, card.backing_review]) {
+    if (field && field !== "none" && new Set(field.split("|")).size !== field.split("|").length) return null;
+  }
+  for (const side of ["front","back"]) {
+    const count = r[side + "_corners"];
+    if (!Number.isInteger(count) || count < 1 || count > 4 ||
+        supported.filter(site => site.startsWith(side + " ")).length > count) return null;
+  }
+  return {bound:r.evidence_limit, count:supported.length};
 }
 
 function renderGradeReview(card) {
   const panel = $("grade-review"), r = card.grade_review;
-  panel.hidden = !r;
+  $("grade-details").hidden = !!card.protection;
+  panel.hidden = !r || !!card.protection;
   panel.replaceChildren();
-  if (!r) return;
+  if (panel.hidden) return;
   const label = { high: "High", moderate: "Moderate", low: "Low", unrated: "Unrated" }[r.level];
-  const why = r.explanation;
+  const why = Array.isArray(r.explanation?.factors) ? r.explanation : null;
   const action = { verify: "Check the scan pair", rescan: "Rescan recommended", optional: "Rescan optional",
     inspect: "Inspect in hand", measure: "Check saved scans" }[r.action];
   const metric = (name, value) => h("div", {}, h("dt", {}, name), h("dd", {}, value ?? "—"));
   const count = n => n == null ? "—" : n + "/4";
+  if (aiGradingPaused(card)) {
+    const factors = r.action === "verify" ? [] : why?.factors || [];
+    const partial = partialEvidence(card);
+    panel.append(h("h3", {}, "Review scan evidence"), h("p", {}, gradeSummary(card).reason),
+      h("dl", {className:"review-metrics"}, metric("Front tips", count(r.front_corners)),
+        metric("Back tips", count(r.back_corners)), metric("Resolution", r.dpi ? Math.round(r.dpi) + " dpi" : null),
+        partial && metric("Confirmed backing", partial.count + "/8")),
+      ...(partial ? [h("p", {className:"review-warning"}, "At most " + partial.bound +
+        " from visible areas. Unseen damage could lower this limit. Automatic grading is paused.")] : []),
+      h("div", {className:"grade-factors"}, ...factors.map(factor => gradeFactor(card, factor))));
+    const next = gradeActionButton(card, true);
+    if (next) panel.append(next);
+    return;
+  }
   const heading = h("div", { className: "icard-head" },
     h("span", { className: "icard-title" }, r.prediction == null ? "Scan confidence" : "Grade confidence"),
     h("span", { className: "grade-level " + r.level }, label));
   const evidence = h("dl", { className: "review-metrics" },
     metric("AI estimate", r.prediction), metric("Scan limit", r.ceiling),
     metric("Front tips", count(r.front_corners)), metric("Back tips", count(r.back_corners)));
-  const warnings = r.warnings.map(text => h("div", { className: "review-warning" }, text));
+  const warnings = (Array.isArray(r.warnings) ? r.warnings : []).map(text => h("div", { className: "review-warning" }, captureAdvice(text)));
   const range = modelRangeText(card.review_summary?.interval);
   const detail = h("details", { className: "review-detail" },
     h("summary", {}, "How to read this" + (r.dpi ? " · " + Math.round(r.dpi) + " dpi" : "")),
@@ -922,14 +1693,14 @@ function renderGradeReview(card) {
     card.condition_note && (!why || r.dpi) ? h("p", {}, card.condition_note) : null);
   const next = h("div", { className: "review-next" },
     h("div", {}, h("b", {}, why ? "Would another scan help?" : action),
-      h("div", {}, why?.outlook || r.advice),
-      why && (r.action === "rescan" || r.action === "optional") && h("p", {className: "grade-tip"}, r.advice)));
+      h("div", {}, captureAdvice(why?.outlook || r.advice)),
+      why && (r.action === "rescan" || r.action === "optional") && h("p", {className: "grade-tip"}, captureAdvice(r.advice))));
   const button = gradeActionButton(card, true);
   if (button) next.append(button);
   else if (card.front_file) next.append(reviewButton("See findings", () => inspectArea("findings")));
   panel.append(heading, evidence);
   if (why) {
-    panel.append(h("p", {className: "grade-support"}, why.support),
+    panel.append(h("p", {className: "grade-support"}, captureAdvice(why.support)),
       h("p", {className: "grade-basis"}, why.basis),
       h("div", {className: "grade-factors"}, ...[...why.factors]
         .sort((a, b) => Number(b.binding) - Number(a.binding))
@@ -941,8 +1712,7 @@ function renderGradeReview(card) {
 }
 
 function renderAiPanel(card) {
-  const checkPair = card.grade_review?.action === "verify";
-  $("ai-panel").hidden = !!card.miscut || checkPair;
+  $("ai-panel").hidden = aiGradingPaused(card) || hasSharedScan(card) || !!(state.mac_reader_only && !card.ai_grade);
   if ($("ai-panel").hidden) {
     $("ai-panel").replaceChildren();
     return;
@@ -953,7 +1723,7 @@ function renderAiPanel(card) {
     h("div", {},
       h("span", { className: "icard-title" }, "AI estimate"),
       card.ai_model ? h("span", { className: "muted", style: "font-size:11.5px;margin-left:8px" }, card.ai_model) : null),
-    h("button", {
+    !state.mac_reader_only && h("button", {
       id: "aigrade-card",
       className: hasAi ? "small" : "small primary",
       type: "button",
@@ -996,34 +1766,48 @@ function renderAiPanel(card) {
     h("div", { className: "ai-summary" },
       h("div", { className: "exp" }, `Model average ${expVal}`),
       h("div", { className: "muted" },
-        `${Math.round(pModal * 100)}% at grade ${gInt} \u00b7 ${Math.round(Math.min(1, pWithin1) * 100)}% within one grade`)));
+        `${modelPercent(pModal)} at grade ${gInt} \u00b7 ${modelPercent(pWithin1)} within one grade`)));
 
   const bars = h("div", { className: "ai-bars" }, ...pVals.map((p, idx) => {
     const g = idx + 1;
-    const pct = Math.round(p * 100);
     const barH = p > 0 ? Math.max(4, Math.round((p / maxP) * 100)) : 0;
     const cls = "ai-col" + (g === gInt ? " modal" : "");
-    return h("div", { className: cls, title: `PSA ${g}: ${(p * 100).toFixed(1)}%` },
-      h("span", { className: "ai-pct" }, pct > 0 ? `${pct}%` : (p > 0 ? "<1%" : "\u00b7")),
+    const chance = Math.round(p * 10000) / 100;
+    const label = chance > 0 && chance < 100 ? chance + "%" : modelPercent(p);
+    return h("div", { className: cls, title: "PSA " + g + ": " + label },
+      h("span", { className: "ai-pct" }, p > 0 ? modelPercent(p) : "\u00b7"),
       h("div", { className: "ai-track" }, h("div", { className: "ai-fill", style: `height:${barH}%` })),
       h("span", { className: "ai-g" }, String(g)));
   }));
 
-  const ev = card.ai_ev;
-  const evNode = ev && amount(card.price_ungraded) > 0 ? h("div", { className: "ai-ev" },
-    h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, "Expected graded value"),
-      h("div", { className: "v" }, money(ev.expected_value))),
-    h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, `Expected gain after the ${moneyShort(ev.fee)} fee`),
-      h("div", { className: "v " + (ev.expected_net >= 0 ? "pos" : "neg") },
-        `${ev.expected_net >= 0 ? "+" : "-"}${money(Math.abs(ev.expected_net))}`)),
-    h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, "Estimated profit chance / PSA 8 or better"),
-      h("div", { className: "muted" }, `Exact price coverage ${Math.round(ev.p_covered * 100)}%` +
-        (ev.p_covered < .9995 ? ". Missing grades use lower-grade or raw prices." : "")),
-      h("div", { className: "v" }, `${ev.p_covered >= .9995 ? Math.round(ev.p_profitable * 100) + "%" : "Unknown"} / ${Math.round((ev.p_8_plus || 0) * 100)}%`)))
-    : h("div", { className: "muted", style: "font-size:11.5px;margin-top:10px" }, "Add raw and graded prices to estimate the gain after fees.");
+  const model = modelQuote(card);
+  let evNode;
+  if (model?.above) {
+    evNode = h("div", {className:"review-warning"},
+      "The model includes grades above the scan limit. This hypothetical estimate is excluded from submission recommendations.");
+  } else if (model?.complete) {
+    const expected = quotedGrade(card) ? "Expected" : "Hypothetical";
+    evNode = h("div", { className:"ai-ev" },
+      h("div", { className:"ai-ev-item" },
+        h("div", {className:"k"}, "Expected graded value"),
+        h("div", {className:"v"}, money(model.value / 100))),
+      h("div", { className:"ai-ev-item" },
+        h("div", {className:"k"}, expected + " gain vs. " + (model.personal ? "your value" : "raw") +
+          " after the " + moneyShort(model.fee / 100) + " fee"),
+        h("div", {className:"v " + (model.net >= 0 ? "pos" : "neg")},
+          (model.net >= 0 ? "+" : "−") + money(Math.abs(model.net) / 100))),
+      h("div", { className:"ai-ev-item" },
+        h("div", {className:"k"}, "Estimated profit chance / PSA 8 or better"),
+        h("div", {className:"muted"}, "Exact price coverage 100%"),
+        h("div", {className:"v"}, modelPercent(model.profit) + " / " + modelPercent(model.high))));
+  } else {
+    const pct = model?.coverage == null ? null : Math.round(model.coverage * 10000) / 100;
+    evNode = h("div", {className:"muted"}, model
+      ? "Exact price coverage " + (pct == null || pct >= 100 ? "incomplete" : pct + "%") +
+        ". Every grade with a chance of occurring needs its own quote to estimate a gain."
+      : priceUnconfirmed(card) ? "Verify the current prices before estimating a gain." :
+        "Add raw and graded prices to estimate the gain after fees.");
+  }
 
   $("ai-panel").replaceChildren(head, hero, bars, evNode);
 }
@@ -1031,20 +1815,25 @@ function renderAiPanel(card) {
 function renderLadder(card) {
   // Quotes and net amounts come from the server. Its fallback price may be for a lower
   // grade, so label only the actual grade and keep higher sales visible for comparison.
-  const ladder = card.ladder || [];
+  const unconfirmed = priceUnconfirmed(card), ladder = unconfirmed ? [] : card.ladder || [];
   const settings = state.settings || {};
-  const summary = gradeSummary(card);
+  const summary = gradeSummary(card), selectedGrade = quotedGrade(card);
   const maxPrice = Math.max(...ladder.map(rung => amount(rung.price) || 0), 0);
   const rungs = ladder.map(rung => {
-    const price = amount(rung.price), net = amount(rung.net), raw = rung.grade === "raw";
-    const above = rung.ruled_out || (Number(card.scan_grade) > 0 && Number(rung.grade) > Number(card.scan_grade));
+    const raw = rung.grade === "raw", field = raw ? "price_ungraded" : "price_psa" + rung.grade;
+    const price = Object.hasOwn(card, field) ? priceAt(card, rung.grade) : amount(rung.price);
+    const above = !raw && (rung.ruled_out || aboveScanLimit(card, rung.grade));
+    const quote = !raw && !above && quoteCents(rung.net) != null && quoteComparison(card, rung.grade, price);
+    const net = quote && quote.gain != null ? quote.gain / 100 : null;
     const matched = !raw && String(summary.grade) === rung.grade;
-    const upside = !above && !matched && rung.mark === "long";
+    const upside = !above && !matched && rung.mark === "long" && longShot(card) && Number(rung.grade) === quotedGrade(card, true);
     let netText = "\u2014", netCls = "";
     if (raw) netText = price ? "Baseline" : "No raw price";
-    else if (price > 0 && net !== null && amount(card.price_ungraded) > 0) {
+    else if (above && price > 0) netText = "Excluded · hypothetical price";
+    else if (price > 0 && net !== null && rawQuote(card)) {
       netText = (net > 0 ? "+" : net < 0 ? "−" : "") + money(Math.abs(net)) + " net";
-      if (!above) netCls = net >= (settings.min_gain || 0) ? "pos" : net < 0 ? "neg" : "";
+      if (!selectedGrade) netText += " · hypothetical";
+      else netCls = net >= (settings.min_gain || 0) ? "pos" : net < 0 ? "neg" : "";
     }
     const barW = maxPrice > 0 && price ? Math.max(8, Math.round((price / maxPrice) * 100)) : 0;
     return h("div", { className: "rung" + (above ? " out" : matched ? " judged" : upside ? " upside" : ""),
@@ -1073,12 +1862,13 @@ function renderLadder(card) {
   $("ladder-panel").replaceChildren(
     h("div", { className: "icard-head" },
       h("span", { className: "icard-title" }, "Price by grade"),
-      h("span", { className: "muted num", style: "font-size:12px" }, `Net vs raw after ${money(settings.fee || 0)} fee`)),
+      h("span", { className: "muted num", style: "font-size:12px" }, unconfirmed ? "Check the guide match first" :
+        `Net vs raw after ${money(settings.fee || 0)} fee`)),
     h("div", { className: "ladder-grid" + (maxPrice >= 1000 ? " large" : "") }, rungs),
     lookup, reviewButton("Edit prices", () => {
       selectReviewPanel("details");
       $("edit-details").open = true;
-      const field = $("f_price_" + (amount(card.price_ungraded) > 0 ? "psa8" : "ungraded"));
+      const field = $("f_price_" + (rawQuote(card) ? "psa8" : "ungraded"));
       field.scrollIntoView({block: "center"});
       field.focus({preventScroll: true});
     }));
@@ -1088,15 +1878,21 @@ function fillDetail(fields) {
   const card = current();
   if (!card) return;
   $("dcode").textContent = nice(card.player) || "Unidentified card";
-  $("card-grading").hidden = !state.home?.grading_center || isRescan(card);
-  $("card-grading").onclick = () => openGradingCenter(card.card_id);
+  const shared = hasSharedScan(card);
+  $("card-grading").hidden = !state.home?.grading_center || isRescan(card) || !!card.protection || shared;
+  $("remeasure").hidden = !!card.protection || shared;
+  $("change-protection").textContent = card.protection ? "Confirm loose card" : "Mark as protected";
+  $("own-grade-help").textContent = aiGradingPaused(card)
+    ? "Your grade is a personal record. Automatic grading stays paused."
+    : "Your grade takes priority in the value comparison. Clear it to use the estimate again.";
+  $("card-grading").onclick = () => { if (!hasSharedScan(card)) openGradingCenter(card.card_id); };
   $("find-card").hidden = !state.home?.storage || isRescan(card);
   $("find-card").onclick = () => openStorage("card", {cid:card.card_id});
   $("edit-card").replaceChildren(collectionIcon("edit"), h("span", {}, card.card_code ? "Edit" : "Add details"));
   $("edit-card").setAttribute("aria-label", card.card_code ? "Edit card details and prices" : "Add details and prices");
   const set = [card.year, nice(card.brand), card.card_number && "#" + card.card_number].filter(Boolean).join(" ");
   $("did").textContent = [set, nice(card.team)].filter(Boolean).join(" · ");
-  $("location-line").textContent = [card.location?.title || card.batch,
+  $("location-line").textContent = [cardLocation(card),
     !card.location && place(card) && place(card) + " in its stack"].filter(Boolean).join(" · ");
   $("dmeta").textContent = [
     card.card_id, $("location-line").textContent,
@@ -1130,6 +1926,7 @@ function fillDetail(fields) {
 
   const copies = card.card_code ? state.cards.filter(other => other.card_code === card.card_code && !isRescan(other)).length : 0;
   const facts = [
+    card.protection && (card.protection === "detected" ? "Holder detected" : "Protected card"),
     card.card_size && card.card_size !== "standard" && `${card.card_size} card`,
     copies > 1 && (copyName(card) || `${copies} copies in library`),
     card.dpi && `${card.dpi} dpi scan`,
@@ -1142,9 +1939,9 @@ function fillDetail(fields) {
     pairForCard(card.card_id) ? h("div", {className:"notice warn"},
       "The front and back may belong to different cards. ",
       h("button", {type:"button", className:"small", onclick:() => reviewDraft(card.card_id)}, "Review both scans")) : "",
-    card.set_aside ? h("div", { className: "notice alert" }, (card.kept_apart === "yes" ? "Kept apart: " : `Set aside${place(card) ? " (" + place(card) + ")" : ""}: `) + card.set_aside + " ",
+    card.set_aside ? h("div", { className: "notice alert" }, (card.kept_apart === "yes" ? "Kept apart: " : `Set aside${place(card) ? " (" + place(card) + ")" : ""}: `) + setAsideReason(card) + " ",
       h("button", { className: "small", onclick: () => keptApart([card], card.kept_apart === "yes" ? "" : "yes") }, card.kept_apart === "yes" ? "Undo" : "Done")) : "",
-    (card.grade_review || card.own_grade || card.ai_grade) ? "" : (card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
+    (aiGradingPaused(card) || card.grade_review || card.own_grade || card.ai_grade) ? "" : (card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
       (card.centring_grade && card.condition_grade && card.centring_grade !== card.condition_grade
         ? `Lower of centering (${allows(card.centring_grade)}) and corners/border (${allows(card.condition_grade)}). ` : "")
       + "Found: " + scanLimits(card) + (cornersSeen(card) ? " (" + cornersSeen(card) + ")" : "") + ". A scan cannot show surface gloss or fine scratches.")
@@ -1162,7 +1959,7 @@ function fillDetail(fields) {
     !card.review_summary && longShot(card) ? h("div", { className: "notice" }, `Pays only as PSA ${card.long_grade}: about +${money(gain10(card))} after fee`
       + (gain(card) !== null ? ` (vs ${money(gain(card))} as PSA ${card.judged_grade}).` : ".")) : "",
     !card.review_summary && card.grading_note ? h("div", { className: "notice" }, "Grading: nothing is said of what it earns, as " + card.grading_note + ".") : "",
-    closerLook(card) && !card.grade_review ? h("div", { className: "notice warn" }, h("b", {}, "Closer look: "), card.closer_look + ". Scan it once more at 600 dpi as a second look, the opposite edge first"
+    closerLook(card) && !card.grade_review ? h("div", { className: "notice warn" }, h("b", {}, "Closer look: "), card.closer_look + ". Use photos or existing files to check both sides"
       + (place(card) ? ` (${card.batch}, ${place(card)}).` : ".")) : "",
     card.price_note ? h("div", { className: "notice" }, "Prices: " + card.price_note) : "",
     card.same_as && !hasVisualDup ? sameNotice(card) : "");
@@ -1175,50 +1972,110 @@ function fillDetail(fields) {
   fillEditFields(card, fields);
 }
 
+function reviewPossibleCopies() {
+  if (!view.length) return;
+  openDetail(view[0].card_id,view.map(c => c.card_id));
+  selectReviewPanel("details");
+  $("dup-compare").scrollIntoView({block:"start"});
+}
+
 function renderDuplicateCompare(card) {
   const panel = $("dup-compare");
   if (!panel) return false;
+  if (positionConflict(card)) {
+    panel.hidden = false;
+    panel.replaceChildren(h("strong",{},"Check feeder positions"),centerText(card.rescan_blocked),
+      centerButton("Review copies", () => showPositions(card),"primary"));
+    return true;
+  }
   const other = card.same_as && centerCards().get(card.same_as);
-  // (emptied as well as hidden: its buttons decide for the card that is open, whichever card they were made for)
   if (!other) { panel.hidden = true; panel.replaceChildren(); return false; }
   panel.hidden = false;
 
-  const sideBox = (label, item) => h("div", { className: "dup-side" },
-    item.front_file
-      ? h("img", {
-          className: "dup-thumb", alt: label,
-          src: imageUrl(item, "front", 500),
-          title: "Click to inspect full resolution",
-          onclick: () => openLightbox(imageUrl(item, "front"), `${label}: ${nice(item.player) || item.card_id}`)
-        })
-      : h("div", { className: "dup-thumb" }, "No front scan"),
-    h("div", { className: "dup-meta" },
-      h("b", {}, `${label} (${item.card_id})`),
-      [item.batch, item.dpi && `${item.dpi} dpi`, item.ai_grade && `AI ${item.ai_grade}`, item.scanned_at && scannedAt(item)].filter(Boolean).join(" \u00b7 ")));
+  const sideBox = (label, item) => h("div", {className:"dup-side"},
+    h("div", {className:"dup-meta"}, h("b", {}, label), item.card_id),
+    ...["front","back"].map(side => {
+      const title = label + " · " + item.card_id + " · " + nice(side);
+      if (!item[side + "_file"]) return centerText("Missing " + side);
+      return h("button", {type:"button",className:"dup-face",ariaLabel:title,
+        onclick:() => openLightbox(imageUrl(item,side),title)},
+        h("img", {className:"dup-thumb",alt:title,src:imageUrl(item,side,500)}),nice(side));
+    }),
+    h("div", {className:"dup-meta"}, [item.batch, item.dpi && `${item.dpi} dpi`,
+      item.scanned_at && scannedAt(item)].filter(Boolean).join(" · ")));
 
-  const statusText = card.duplicate === "rescan"
-    ? "Marked as rescan (hidden from library)"
-    : card.duplicate === "copy"
-      ? "Marked as 2nd copy (both kept)"
-      : "Possible duplicate — compare scans side-by-side";
-
-  const actions = card.duplicate
-    ? [
-        h("button", { type: "button", className: "small", onclick: () => save({ duplicate: "" }) }, "Undo decision"),
-        h("button", { type: "button", className: "small ghost", onclick: () => openDetail(other.card_id) }, "Open matched card")
-      ]
-    : [
-        h("button", { type: "button", className: "small primary", onclick: () => save({ duplicate: "rescan" }) }, "Same cardboard (rescan)"),
-        h("button", { type: "button", className: "small", onclick: () => save({ duplicate: "copy" }) }, "2nd copy (keep both)"),
-        h("button", { type: "button", className: "small ghost", onclick: () => openDetail(other.card_id) }, "Open matched card")
-      ];
-
-  panel.replaceChildren(
-    h("div", { className: "icard-head", style: "margin-bottom:0" },
-      h("span", { className: "icard-title" }, "Duplicate comparison"),
-      h("span", { className: "muted", style: "font-size:12px" }, statusText)),
-    h("div", { className: "dup-grid" }, sideBox("This card", card), sideBox("Matched card", other)),
-    h("div", { className: "dup-actions" }, ...actions));
+  const status = card.duplicate === "rescan" ? "Linked rescan. Only the original counts." :
+    card.duplicate === "copy" ? "Separate copies. Both count." : "Similar design. Physical copy unconfirmed.";
+  const message = centerText("Compare the front and back for matching wear and print marks. Keep both if unsure.");
+  const actions = h("div", {className:"dup-actions"});
+  const selection = freezeCards([card.card_id]), comparison = freezeCards([other.card_id]);
+  const visible = () => selected === card.card_id && !panel.hidden &&
+    panel.children[panel.children.length-1] === actions && current()?.same_as === other.card_id;
+  const review = reviewCopy(card, other, visible);
+  const ready = () => visible() &&
+    !cardEdits.has(card.card_id) && !cardEdits.has(other.card_id) &&
+    sameSelection(selection,[card.card_id]) && sameSelection(comparison,[other.card_id]);
+  let saving = false, confirm = null, ask = null;
+  async function decide(duplicate, button) {
+    if (saving || secondClick) return;
+    if (!ready()) {
+      message.textContent = "One of these cards changed. Check both again before deciding.";
+      return;
+    }
+    saving = true;
+    button.disabled = true;
+    message.textContent = "Saving…";
+    try {
+      const outcome = duplicate === "rescan" ?
+        await confirmReviewedCopy(card, other, review, () => confirm === button && button.isConnected !== false) :
+        await confirmCards("/api/duplicates/confirm",selection,[card.card_id],
+          {duplicate,comparison:comparison._versions});
+      await refreshAfterSave("Copy decision saved");
+      if (selected === card.card_id && current()) fillDetail(false);
+      offerUndo(outcome.to_confirm ? "Choose the original in Rescan Center." :
+        duplicate === "copy" ? "Kept both copies." : "Rescan linked to " + other.card_id + ".",outcome.activity_id);
+    } catch (error) {
+      await selectionError(error);
+      if (selected === card.card_id && current()) renderDuplicateCompare(current());
+    }
+  }
+  if (card.duplicate) {
+    actions.append(centerButton("Undo decision", () => save({duplicate:""})));
+  } else {
+    if (review.issue) message.textContent = review.issue;
+    else {
+      ask = copyButton("Same card", () => {
+        if (saving || !review.ready()) return;
+        message.textContent = verifyCopy(card, other);
+        const accept = copyButton("Confirm rescan", () => decide("rescan",accept), "primary");
+        confirm = accept;
+        actions.replaceChildren(accept, centerButton("Cancel", () => renderDuplicateCompare(current())));
+      });
+      ask.disabled = true;
+      actions.append(ask);
+    }
+    const keep = copyButton("Separate copy", () => decide("copy",keep));
+    actions.append(keep);
+  }
+  actions.append(centerButton("Open earlier card", () => openDetail(other.card_id),"ghost"));
+  const files = fileComparison(card);
+  if (files && card.same_files_as !== other.card_id) {
+    files.append(" ", h("button", {type:"button",className:"small",
+      onclick:() => openDetail(card.same_files_as)}, "View " + card.same_files_as));
+  }
+  panel.replaceChildren(h("div", {className:"icard-head"},h("span", {className:"icard-title"}, "Compare copies")),
+    centerText(status), ...(files ? [files] : []),
+    h("div", {className:"dup-grid"}, sideBox("This scan",card),sideBox("Earlier card",other)));
+  const placement = h("div",{hidden:true});
+  if (!card.duplicate) panel.append(placement,message);
+  panel.append(actions);
+  if (ask) review.observe(panel,"both",(ok,warning,data) => {
+    if (saving) return;
+    showCopyPlacement(placement,data,card,other);
+    (confirm || ask).disabled = !ok;
+    message.textContent = warning || (confirm ? verifyCopy(card, other) :
+      "Check both faces for matching wear and print marks. Keep separate copies if unsure.");
+  });
   return true;
 }
 
@@ -1229,30 +2086,28 @@ function sameNotice(card) {
     return h("div", { className: "notice" }, "A rescan of ", other, ": hidden from the library. ", decide("Undo", ""));
   if (card.duplicate === "copy")
     return h("div", { className: "notice" }, "Another copy of ", other, ". ", decide("Undo", ""));
-  return h("div", { className: "notice warn" }, "Looks like the same card as ", other, ". ",
-    decide("It is a rescan", "rescan", "The same piece of cardboard, scanned again: hide it"),
-    " ", decide("It is another copy", "copy", "A second copy of the same card: keep both"));
+  return h("div", {className:"notice warn"}, "Similar design to ", other,
+    ". Reload both records to compare them before linking scans.");
 }
 
-function askAll(duplicate) {
+function askKeepCopies() {
   const ids = view.map(card => card.card_id);
   const proposal = freezeCards(ids);
-  const what = duplicate === "rescan" ? "rescans: they are hidden from the library" : "other copies: they stay cards of their own";
-  $("bulk").replaceChildren(`Mark ${ids.length} ${ids.length === 1 ? "card" : "cards"} as ${what}? `,
-    h("button", { className: "primary small", onclick: () => decideAll(proposal, duplicate) }, "Yes, mark them"), " ",
+  $("bulk").replaceChildren("Keep " + cardsOf(ids.length) + " as separate physical copies? ",
+    h("button", { className:"primary small", onclick:() => keepCopies(proposal) }, "Keep separate"), " ",
     h("button", { className: "small", onclick: renderGrid }, "Cancel"));
 }
 
-async function decideAll(proposal, duplicate) {
+async function keepCopies(proposal) {
   try {
-    const answer = await confirmCards("/api/duplicates/confirm", proposal, view.map(c => c.card_id), {duplicate});
-    toast(answer.to_confirm ? answer.to_confirm + " to confirm in Rescan Center" : cardsOf(answer.changed) + " updated");
+    const answer = await confirmCards("/api/duplicates/confirm", proposal, view.map(c => c.card_id), {duplicate:"copy"});
+    offerUndo(cardsOf(answer.changed) + " kept separately.", answer.activity_id);
     await refreshAfterSave();
   } catch (error) { await selectionError(error); }
 }
 
-const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "value", "miscut",
-  "price_ungraded", ...Array.from({length: 10}, (_, i) => "price_psa" + (i + 1))];
+const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "value", "miscut", "protection",
+  ...PRICE_FIELDS];
 // Keep the most recent input visible during background refreshes. Serializing writes per card
 // also keeps a slow earlier edit from overwriting a correction made a moment later.
 const cardEdits = new Map();
@@ -1289,7 +2144,7 @@ function saveInput(input) {
 function editValue(card, field) {
   const edits = cardEdits.get(card.card_id);
   return edits?.pending.findLast(change => field in change)?.[field] ?? edits?.failed[field]?.value ??
-    card[field] ?? (field === "status" ? "ok" : "");
+    (field.startsWith("price_") && priceUnconfirmed(card) ? "" : card[field]) ?? (field === "status" ? "ok" : "");
 }
 const pairForCard = id => identityQueue().items.find(item => item.card_id === id && item.check_pair);
 const needsIdentityCheck = (id, changes) => [...identityFields, "team", "player_position"]
@@ -1438,6 +2293,7 @@ function replaceCard(card) {
   render();
 }
 function clearCardInspectCaches(cardId) {
+  if (overlayInFlight?.cardId === cardId) cancelOverlayLoad();
   for (const key of Object.keys(inspectCache)) {
     if (key.startsWith(cardId + "|")) delete inspectCache[key];
   }
@@ -1467,23 +2323,48 @@ async function rotate(side, degrees) {
     await refresh();
   } catch (error) { toast(error.message); }
 }
+$("change-protection").onclick = () => {
+  const card = current();
+  if (!card) return;
+  const prompt = card.protection
+    ? "Do these saved images show a loose card without plastic? Confirming resumes automatic grading."
+    : "Mark these images as protected? This clears automatic measurements and AI estimates. Your grade, identity and prices stay saved.";
+  if (window.confirm(prompt)) save({protection: card.protection ? "" : "manual"}, card);
+};
+
 async function remeasureCard() {
-  if (!selected || $("remeasure").disabled) return;
+  if (!selected || current()?.protection || hasSharedScan(current()) || $("remeasure").disabled) return;
   await previewMeasurements("card", {card_id: selected});
 }
 async function aiGradeCurrentCard() {
-  const cardId = selected;
-  if (!cardId || aiGradingCard || current()?.miscut) return;
+  const cardId = selected, target = current();
+  if (state.mac_reader_only || !target?.front_file || aiGradingCard || aiGradingPaused(target) ||
+      hasSharedScan(target)) return;
+  // A grade reply is a whole card. An edit, library read or new set of
+  // prices during grading takes precedence, even while a button is held.
+  const request = stateRequest, snapshot = state;
+  const context = () => JSON.stringify([state.library, state.home?.source?.key, state.jobs?.revision,
+    state.settings?.fee, state.settings?.min_gain, centerCards().get(cardId)]);
+  const before = context();
   aiGradingCard = true;
   renderCardReview(current());
   if ($("aigrade-card")) $("aigrade-card").disabled = true;
   try {
     const card = await api(`/api/card/${encodeURIComponent(cardId)}/ai_grade`, {});
+    await new Promise(unlessHeld);
+    const latest = centerCards().get(cardId);
+    if (state !== snapshot || libraryChanged || stateRequest !== request || stateRequest > appliedRequest ||
+        latest !== target || context() !== before || cardEdits.has(cardId) || card?.card_id !== cardId ||
+        aiGradingPaused(latest) || hasSharedScan(latest)) return;
     replaceCard(card);
-    if (selected === cardId) showEditStatus(cardId, "AI estimate " + card.ai_grade);
-    else toast((nice(card.player) || cardId) + " · AI estimate " + card.ai_grade);
+    const result = hasAIGrade(card) ? "AI estimate " + card.ai_grade : gradeSummary(card).reason;
+    if (selected === cardId) showEditStatus(cardId, result);
+    else toast((nice(card.player) || cardId) + " · " + result);
   } catch (error) { toast(error.message); }
   finally {
+    // A lost or superseded reply can still represent a saved grade. Fetch
+    // the authoritative card and queue on the next safe poll, never regrade.
+    refreshPending = true;
     aiGradingCard = false;
     if (current()) fillDetail(false);
   }

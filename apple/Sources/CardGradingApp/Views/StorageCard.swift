@@ -28,15 +28,21 @@ struct StorageCard: View {
                             .font(.note).foregroundStyle(AppColors.muted).textSelection(.enabled)
                     }
                     CatalogPair(card: card, height: 205)
+                    if let issue = store.decisionHoldReason(for: card) {
+                        NoticeBanner(text: FeederReview.displayAdvice(issue), tone: .warn)
+                    }
                     FlowLayout(spacing: 9) {
                         Button("Open card") { presented = .card(card.id, [card.id]) }.buttonStyle(.tonal)
+                        if store.sharedImageIssue(for: card) != nil, card.canRepairScans, store.state.scanRepairs != nil {
+                            Button("Repair scans") { presented = .repairs(cardID: card.id) }.buttonStyle(.tonal(.accent))
+                        }
                         if let item = store.state.home?.inbox?.items.first(where: { $0.id == card.id }) {
                             Button(item.title) {
                                 presented = .inbox(.review(group: item.group, preferred: item.id))
                             }.buttonStyle(.tonal(.accent))
                         }
                         Button("Move card") { move = StorageMove(cards: [card]) }
-                            .buttonStyle(.tonal(.accent)).disabled(!store.connectionStatus.isOnline)
+                            .buttonStyle(.tonal(.accent)).disabled(card.hasPositionConflict || !store.connectionStatus.isOnline)
                         let mine = entry?.kinds.contains("personal") == true
                         Button(mine ? "Remove my pick" : "Add to pull list") {
                             change(mine ? .remove : .add, entry)
@@ -56,7 +62,8 @@ struct StorageCard: View {
                 if let copies = storage.copies.first(where: { $0.cardIDs.contains(card.id) }) {
                     measuredCopies(copies)
                 }
-                Text("Original scan · \(card.id) · \(CardLogic.shortScannedAt(card.scannedAt)) · \(CardLogic.placeText(card))")
+                Text(["Original scan", card.id, store.stackDate(card), CardLogic.placeText(card)]
+                    .filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.note).foregroundStyle(AppColors.muted)
             }.frame(maxWidth: 690).frame(maxWidth: .infinity).padding(16)
         }
@@ -78,27 +85,30 @@ struct StorageCard: View {
     }
 
     private func measuredCopies(_ copies: PhysicalCopies) -> some View {
-        SectionCard {
-            Text("Physical copies · \(copies.cardIDs.count)").font(.heading)
-            if let limit = copies.limit {
-                Text(copies.leaders.count == 1 ? "Best measured copy · \(copies.leaders[0])" :
-                        "\(copies.leaders.count) tied for the highest scan limit")
+        let projection = store.copyComparisonPresentation(for: copies, currentCard: card)
+        return SectionCard {
+            Text("Physical copies · \(projection.totalCount)").font(.heading)
+            if let limit = projection.limit, !projection.leaders.isEmpty {
+                Text(projection.leaders.count == 1 ? "Best measured copy · \(projection.leaders[0])" :
+                        "\(projection.leaders.count) tied for the highest scan limit")
                     .font(.item.bold()).foregroundStyle(AppColors.accent)
                 Text("A scan limit of \(limit) is an upper bound. Check the surface and edges in person before grading.")
                     .font(.reading)
             } else {
                 Text("Measure at least two copies and resolve conflicting scans to compare limits.").font(.reading)
             }
-            Text("\(copies.measured) of \(copies.cardIDs.count) have comparable measurements.")
+            Text("\(projection.measuredCount) of \(projection.totalCount) have comparable measurements.")
                 .font(.note).foregroundStyle(AppColors.muted)
-            ForEach(copies.cardIDs, id: \.self) { id in
-                if let copy = store.card(withId: id) {
-                    let mark = copies.leaders.contains(id) ? (copies.leaders.count > 1 ? "Tied" : "Highest") : ""
-                    let limit = copy.gradeReview?.ceiling.map { "Limit \($0)" } ?? "No limit"
-                    let text = [mark, limit, copy.gradeReview?.limiter ?? "", id].filter { !$0.isEmpty }
-                    if id == card.id {
+            ForEach(projection.entries) { entry in
+                if let copy = store.card(withId: entry.id) {
+                    let mark = entry.isLeader ? (projection.leaders.count > 1 ? "Tied" : "Highest") : ""
+                    let copyHeld = store.hasActiveMeasurementHold(for: copy) || copy.aiGradingPaused
+                    let limit = entry.ceiling.map { "Limit \($0)" } ?? (copyHeld ? "" : "No limit")
+                    let note = store.activeScanLimitReason(for: copy)
+                    let text = [mark, limit, note, entry.id].filter { !$0.isEmpty }
+                    if entry.isCurrent {
                         Text("This copy · \(text.joined(separator: " · "))").font(.item.weight(.medium))
-                    } else { row(id, note: text.joined(separator: " · ")) }
+                    } else { row(entry.id, note: text.joined(separator: " · ")) }
                 }
             }
             Button("Compare side by side") { presented = .rescan(.compareCopies(card.id)) }.buttonStyle(.tonal)
@@ -128,8 +138,9 @@ struct MoveCardsView: View {
     }
 
     private var current: Bool {
-        let ids = Dictionary(uniqueKeysWithValues: store.state.cards.map { ($0.id, $0.editVersion ?? "") })
-        return selection.cards.allSatisfy { ids[$0.id] == $0.editVersion && $0.editVersion != nil }
+        let ids = Dictionary(uniqueKeysWithValues: store.state.cards.filter { !$0.hasPositionConflict }
+            .map { ($0.id, $0.editVersion ?? "") })
+        return selection.cards.allSatisfy { !$0.hasPositionConflict && ids[$0.id] == $0.editVersion && $0.editVersion != nil }
     }
 
     var body: some View {
@@ -217,6 +228,7 @@ struct MoveCardsView: View {
 
     private func move(to destination: StorageDestination?) {
         save.perform(store) { client in
+            guard current else { throw APIError.httpError(409, "Review the selected cards before moving them.") }
             let result = try await client.moveCards(selection.cards, to: destination)
             let message = result.changed == 0 ? "Already at this location." :
                 destination == nil ? "Restored the original locations." : "Location saved."

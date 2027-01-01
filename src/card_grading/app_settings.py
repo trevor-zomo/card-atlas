@@ -12,10 +12,11 @@ import sys
 import threading
 import time
 import urllib.parse
+from decimal import ROUND_HALF_UP, Decimal
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import assess, capture, condition, confidence, duplicates, grader, identify, prices, scans
+from card_grading import assess, capture, condition, confidence, duplicates, grader, identify, prices
 from card_grading.capture import CATALOGUE_FILE
 
 KEPT_APART_COLUMN = "kept_apart"
@@ -121,6 +122,11 @@ def _endpoint_setting(name: str, value: object) -> str:
     return ",".join(servers)
 
 
+def _currency_setting(value: int | float) -> float:
+    """Use one cent amount in the planner, client settings and each submission row."""
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
 def load_settings(library: Path, reader_url: str = identify.DEFAULT_URL,
                   grader_url: str = grader.DEFAULT_GRADER_URL) -> dict:
     """The settings of a library: what its ``settings.json`` says, and the defaults for the rest.
@@ -135,7 +141,8 @@ def load_settings(library: Path, reader_url: str = identify.DEFAULT_URL,
             if isinstance(value, bool):
                 loaded[name] = value
         elif not isinstance(value, bool) and isinstance(value, (int, float)) and 0 <= value < 1e9:
-            loaded[name] = float(value)
+            if (amount := _currency_setting(value)) < 1e9:
+                loaded[name] = amount
     for name, default in ((READER_URL, reader_url), (READER_MODEL, identify.DEFAULT_MODEL), (GRADER_URL, grader_url)):
         loaded[name] = default
         if isinstance(stored.get(name), str):
@@ -167,9 +174,10 @@ def save_settings(library: Path, changes: dict, reader_url: str = identify.DEFAU
         if isinstance(default, bool):
             if not isinstance(value, bool):
                 raise ApiError(f"{name}: true or false")
-        elif isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1e9:
+        elif (isinstance(value, bool) or not isinstance(value, (int, float))
+              or not 0 <= value < 1e9 or _currency_setting(value) >= 1e9):
             raise ApiError(f"{name}: an amount such as 25")
-        settings[name] = type(default)(value)
+        settings[name] = value if isinstance(default, bool) else _currency_setting(value)
     kept = {name: settings[name] for name in DEFAULT_SETTINGS}
     kept |= {name: value for name, value in endpoints.items() if value}
     temporary = library / (SETTINGS_FILE + ".tmp")
@@ -219,21 +227,45 @@ class LibraryLock:
 
 
 
-def list_failed_scans(library: Path) -> list[dict]:
-    """Saved scan folders under ``<library>/failed_scans`` that can be re-imported."""
+def list_failed_scans(library: Path, *, name: str | None = None) -> list[dict]:
+    """Show interrupted transfers too, even when their settings are unreadable."""
     found = []
+    if (library / capture.FAILED_SCANS_DIR).is_symlink():
+        return []
     for path in library.glob(f"{capture.FAILED_SCANS_DIR}/*"):
+        if name is not None and path.name != name:
+            continue
         try:
-            if not capture.is_saved_scan(path):
+            if path.is_symlink() or not path.is_dir() or not capture.is_saved_scan(path):
                 continue
-            pages = [p for p in path.iterdir() if p.is_file() and p.suffix.lower() in scans.SCAN_SUFFIXES]
+            review = False
+            revision = ""
+            try:
+                meta = capture._load_failed_meta(library, path)
+            except (capture.CaptureError, OSError, ValueError):
+                meta, review = {}, True
+            pages, incomplete, unassigned, missing = capture.scanner_evidence.saved_inventory(library, path, meta)
+            if pages and not (incomplete or unassigned or missing or review):
+                try:
+                    revision = capture.scanner_evidence.saved_revision(library, path, meta)
+                except (capture.CaptureError, OSError, ValueError):
+                    review = True
             changed = path.stat().st_mtime
         except (FileNotFoundError, NotADirectoryError):   # removed just now, or a page by itself
             continue
-        if pages:
-            meta = capture._load_failed_meta(library, path)
-            default_batch = capture.failed_batch(path.name)
-            found.append((changed, {"name": path.name, "pages": len(pages), "batch": default_batch,
+        if pages or unassigned or missing or review:
+            default_batch = meta.get("batch") or capture.failed_batch(path.name)
+            pilot = (not revision and meta.get("pilot_cards") and isinstance(meta.get("load_id"), str)
+                     and re.fullmatch("[0-9a-f]{32}", meta["load_id"]))
+            target = meta.get("rescan_target") if revision and meta.get("load_id") and duplicates.pending(meta) else ""
+            found.append((changed, {"name": path.name, "pages": pages, "batch": default_batch,
+                                    **({"rescan_target": target} if isinstance(target, str) and target else {}),
+                                    **({"review_required": True} if review else {}),
+                                    **({"review_load_id": meta["load_id"]} if pilot else {}),
+                                    **({"revision": revision} if revision else {}),
+                                    **({"missing": missing} if missing else {}),
+                                    **({"unassigned": unassigned, "incomplete": incomplete}
+                                       if unassigned or incomplete else {}),
                                     "dpi": meta.get("dpi")}))
     return [scan for _, scan in sorted(found, key=lambda entry: entry[0], reverse=True)]
 
@@ -248,10 +280,11 @@ def known_uploads(library: Path) -> list[dict]:
     return [upload for upload in uploads or [] if isinstance(upload, dict) and isinstance(upload.get("id"), str)]
 
 
-def remember_upload(library: Path, upload_id: str, batch: str, cards: int) -> None:
+def remember_upload(library: Path, upload_id: str, batch: str, cards: int, request_sha256: str = "") -> None:
     """Note that the cards of an upload are in the library, so that it is not added again when it comes again."""
     uploads = [upload for upload in known_uploads(library) if upload["id"] != upload_id]
     uploads.append({"id": upload_id, "batch": batch, "cards": cards,
+                    **({"request_sha256": request_sha256} if request_sha256 else {}),
                     "added_at": datetime.datetime.now().isoformat(timespec="seconds")})
     temporary = library / (UPLOADS_FILE + ".tmp")
     temporary.write_text(json.dumps({"uploads": uploads[-_app_attr('UPLOADS_KEPT', UPLOADS_KEPT):]}, indent=1) + "\n")
@@ -264,12 +297,16 @@ class Job:
     _numbers = itertools.count(1)
 
     def __init__(self, name: str, writes_catalogue: bool, upload_id: str = "", lane: str = WORK_LANE,
-                 kind: str = "tool", automatic: bool = False):
+                 kind: str = "tool", automatic: bool = False, request_id: str = "", *, recovery_id: str = ""):
         self.number = next(self._numbers)
         self.name = name
         self.writes_catalogue = writes_catalogue
         # the name that the phone gave the upload that this job takes in; empty for any other job
         self.upload_id = upload_id
+        # Job numbers restart with the process. Only the caller's confirmation identifies a physical pass.
+        self.request_id = request_id
+        # A saved addition consumes an earlier transfer, never a new feed request.
+        self.recovery_id = recovery_id
         self.card_ids: list[str] = []  # cards saved by this job, even if another stack arrives in the same second
         self.run_id = ""
         self.quality_review: dict | None = None
@@ -333,6 +370,8 @@ class Job:
                 "started_at": self.started_at, "finished_at": self.finished_at,
                 **({"saved_scan": self.saved_scan} if self.saved_scan else {}),
                 **({"run_id": self.run_id} if self.run_id else {}),
+                **({"request_id": self.request_id} if self.request_id else {}),
+                **({"load_id": self.recovery_id} if self.recovery_id else {}),
                 **({"quality_review": self.quality_review} if self.quality_review else {}),
                 **({"card_ids": self.card_ids} if self.card_ids and self.state == "done" else {}),
                 **({"upload_id": self.upload_id} if self.upload_id else {})}

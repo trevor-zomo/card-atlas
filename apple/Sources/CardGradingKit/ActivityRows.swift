@@ -167,7 +167,7 @@ public enum Activity {
         return names.isEmpty ? "a model server" : names.joined(separator: " and ")
     }
 
-    private static let lostConnection = "Lost connection to the server \u{2014} trying again"
+    private static let lostConnection = "Lost connection to the server. Checking job status only."
 
     // MARK: - Scanner
 
@@ -176,10 +176,10 @@ public enum Activity {
     /// `dismissed` are the signatures of the rows that were put away (see `ActivityRow.signature`).
     public static func scannerRow(job: JobStatus?, dismissed: Set<String> = [], disconnected: Bool = false) -> ActivityRow? {
         guard let job else { return nil }
-        let signature = "job \(job.number) \(job.state)"
+        let signature = job.activitySignature
 
         if job.isRunning {
-            let line = plain(job.latestLogLine)
+            let line = plain(job.isFeederJob ? FeederReview.displayAdvice(job.latestLogLine) : job.latestLogLine)
             var title = runningName(job)
             var detail = line
             if let review = job.qualityReview {
@@ -195,26 +195,28 @@ public enum Activity {
             if detail == title { detail = "" }
             return ActivityRow(
                 lane: .scan, tone: .working, systemImage: "scanner", title: title,
-                detail: disconnected ? lostConnection : detail,
+                detail: disconnected ? lostConnection + (job.isFeederJob ? " " + FeederReview.recoveryAdvice : "") : detail,
                 fraction: job.progressFraction,
                 actions: job.cancellable && job.qualityReview == nil ? [.stop] : [], signature: signature
             )
         }
         if dismissed.contains(signature) { return nil }
 
-        let said = parts(job.message)
+        let said = parts(job.isFeederJob ? FeederReview.displayAdvice(job.message) : job.message)
+        let log = job.isFeederJob ? job.log.map(FeederReview.displayAdvice) : job.log
         if job.isFailed {
             return ActivityRow(
                 lane: .scan, tone: .failed, systemImage: "exclamationmark.octagon.fill",
-                title: "\(job.name) failed", detail: sentence(job.message),
-                actions: [.dismiss], log: job.log, signature: signature
+                title: "\(job.name) failed", detail: sentence(job.isFeederJob ? FeederReview.failureAdvice(job.message) : job.message),
+                actions: [.dismiss], log: log, signature: signature
             )
         }
-        if job.finishedWithProblem {
+        if job.finishedWithProblem || (job.isFeederJob && job.step == "stopped") {
             return ActivityRow(
                 lane: .scan, tone: .warn, systemImage: "exclamationmark.triangle.fill",
                 title: sentence(said.first ?? "\(job.name) finished with a problem"),
-                detail: sentence(job.problem), actions: [.dismiss], log: job.log, signature: signature
+                detail: sentence(job.isFeederJob ? FeederReview.failureAdvice(job.problem) : job.problem),
+                actions: [.dismiss], log: log, signature: signature
             )
         }
         return ActivityRow(
@@ -242,7 +244,7 @@ public enum Activity {
         if let job, job.isRunning {
             return runningRow(job, queue: queue, disconnected: disconnected)
         }
-        let finished = job.flatMap { dismissed.contains("job \($0.number) \($0.state)") ? nil : $0 }
+        let finished = job.flatMap { dismissed.contains($0.activitySignature) ? nil : $0 }
 
         if let finished, finished.isFailed {
             let readerFailed = finished.name.hasPrefix("Identify")
@@ -254,7 +256,7 @@ public enum Activity {
             return ActivityRow(
                 lane: .work, tone: .failed, systemImage: "exclamationmark.octagon.fill",
                 title: "\(finished.name) failed", detail: sentence(finished.message),
-                actions: actions, log: finished.log, signature: "job \(finished.number) \(finished.state)"
+                actions: actions, log: finished.log, signature: finished.activitySignature
             )
         }
 
@@ -309,7 +311,7 @@ public enum Activity {
         }
 
         guard let finished else { return nil }
-        let signature = "job \(finished.number) \(finished.state)"
+        let signature = finished.activitySignature
         let said = parts(finished.message)
         if finished.finishedWithProblem {
             return ActivityRow(
@@ -346,7 +348,7 @@ public enum Activity {
             lane: .work, tone: .working, systemImage: "sparkles", title: title,
             detail: disconnected ? lostConnection : facts.joined(separator: " \u{00b7} "),
             fraction: job.progressFraction,
-            actions: job.cancellable ? [.stop] : [], signature: "job \(job.number) \(job.state)"
+            actions: job.cancellable ? [.stop] : [], signature: job.activitySignature
         )
     }
 
@@ -355,6 +357,7 @@ public enum Activity {
         done: Int,
         total: Int,
         identified: Int,
+        reviewed: Int = 0,
         deviceName: String
     ) -> ActivityRow {
         let clampedDone = min(done, total)
@@ -365,10 +368,11 @@ public enum Activity {
         if done == 0 {
             detail = "Using Apple Vision fallback"
         } else {
-            let left = max(0, clampedDone - identified)
-            detail = left > 0
-                ? "\(identified.formatted()) identified \u{00b7} \(left.formatted()) left for server"
-                : "\(identified.formatted()) identified"
+            let left = max(0, clampedDone - identified - reviewed)
+            var counts = ["\(identified.formatted()) identified"]
+            if reviewed > 0 { counts.append("\(reviewed.formatted()) for review") }
+            if left > 0 { counts.append("\(left.formatted()) left for server") }
+            detail = counts.joined(separator: " · ")
         }
         let fraction = total > 0 ? min(1, max(0, Double(clampedDone) / Double(total))) : nil
         return ActivityRow(

@@ -6,6 +6,7 @@ Prepare scans locally with Pillow and NumPy and send them to Spark #2 over LAN.
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import io
 import json
@@ -15,18 +16,22 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from card_grading import duplicates, miscut, prices, rgb
+from card_grading import confidence, edge_review, miscut, prices, protection, rgb, scan_backing, scanner_evidence
 from card_grading.boundary import grading_view
 
 DEFAULT_GRADER_URL = "http://192.168.4.213:8002"
 DEFAULT_GRADER_MODEL = "convnext-v2-large-v2"
-AI_GRADE_COLUMNS = ["ai_grade", "ai_expected", "ai_probs", "ai_model"]
+AI_OUTPUTS = ("ai_grade", "ai_expected", "ai_probs", "ai_model")
+AI_MEDIA = "ai_media_sha256"
+AI_EVIDENCE = "ai_evidence_sha256"
+AI_GRADE_COLUMNS = [*AI_OUTPUTS, AI_MEDIA, AI_EVIDENCE]
 MAX_SEND_SIDE = 1600
 DEFAULT_TIMEOUT = 15.0
 
@@ -39,9 +44,9 @@ class ScanPreparationError(GraderError):
     """A local image failed before a request could reach the model."""
 
 
-def batch_eligible(row: dict) -> bool:
-    """Keep miscuts, unresolved second looks and repeat scans out of standard grading batches."""
-    return bool(row.get("front_file")) and duplicates.original(row) and not miscut.held(row)
+def batch_eligible(row: dict, *, has_photo: bool = False) -> bool:
+    """Only send a measured, intact duplex pair that supports this card on its own."""
+    return not confidence.ai_issue(row, has_photo=has_photo)
 
 
 def _endpoint_url(base_url: str, suffix: str) -> str:
@@ -125,6 +130,150 @@ def image_revision(library: Path, row: dict) -> tuple:
     return row.get("scanned_at"), version("front_file"), version("back_file")
 
 
+def pair_digest(library: Path, row: dict) -> str:
+    """Bind the ordered pair, including older working files without archived crop hashes."""
+    try:
+        root = library.resolve()
+        digests = []
+        for side in ("front", "back"):
+            relative = Path(row.get(side + "_file") or "")
+            path = root / relative
+            if not relative.is_relative_to("images") or ".." in relative.parts or path.resolve() != path:
+                return ""
+            stamp = scanner_evidence.file_stamp(path)
+            if not stamp or not stamp[2] or not (digest := scanner_evidence._digest_at(path, stamp)):
+                return ""
+            digests.append(digest)
+        if digests[0] == digests[1]:
+            return ""
+        return hashlib.sha256("".join(digests).encode()).hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        return ""
+
+
+def archived_pair(row: dict) -> bool:
+    """Original pages and both crop receipts predate the AI-specific checksum in some libraries."""
+    return bool((row.get("source_digest") or row.get("folder_originals"))
+                and row.get("front_crop_sha256") and row.get("back_crop_sha256"))
+
+
+def measurement_source(library: Path, row: dict) -> str:
+    """Track the ordered pair and its calibration before and after measurement."""
+    if not (media := pair_digest(library, row)):
+        return ""
+    parts = [media, *(row.get(k) or "" for k in ("card_id", "front_file", "back_file", "dpi", "image_revision"))]
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+# Linked v1 used cut v2 and stock v9. A change to the physical outline
+# advances all three receipts together. Retain older readings for review.
+# A tied back may require the stricter reading, or show a different
+# print, even when all eight tips were measured under the earlier rules.
+_LINKED_GEOMETRY_VERSION = 11
+
+
+def _measurement_receipts(source: str, row: dict, readings: dict, *,
+                          linked: bool = False) -> tuple[tuple[str, str], ...]:
+    """Current and earlier reviews, each bound to this exact import route, media and readings."""
+    if not source:
+        return (("", ""),)
+    key = scan_backing.assessment_key(row, readings | {scan_backing.MEASURE_MEDIA: ""})
+    if edge_review.newly_checked_pair(row):
+        key = "loose-perimeter-v3:" + key
+    elif row.get("scan_pairing") == "direct":
+        key = "direct-perimeter-v2:" + key
+    from card_grading import capture
+
+    # Older readings can include a tinted surround or an ambiguous
+    # feed edge. Retain the exact historical receipts for review.
+    current = _LINKED_GEOMETRY_VERSION
+    if capture.intake_cut(row):
+        versions = (tuple(f"cut-border-v{n}:" for n in range(current + 1, 0, -1))
+                    + tuple(f"stock-frame-v{n}:" for n in range(9, 4, -1)) + ("",))
+    else:
+        versions = tuple(f"stock-frame-v{n}:" for n in range(current + 8, 4, -1)) + ("",)
+    if linked or "|" in (readings.get(scan_backing.MEASURE_MEDIA) or ""):
+        # A single scan has no proof of cross-pass agreement. Recognize
+        # the previous linked receipt for history, never as a fresh result.
+        linked_versions = tuple(f"linked-frame-v{current - i}:" + v for i, v in enumerate(versions[:current]))
+        versions = (linked_versions[0], versions[0], *linked_versions[1:], *versions[1:])
+    # A single linked release can legitimately use a cut boundary on one
+    # pass and a stock outline on the other. The outer version must agree.
+    return tuple((hashlib.sha256((source + version + key).encode()).hexdigest(), version.partition(":")[0])
+                 for version in versions)
+
+
+def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool = False) -> tuple[str, ...]:
+    return tuple(token for token, _ in _measurement_receipts(source, row, readings, linked=linked))
+
+
+def measurement_seal(source: str, row: dict, readings: dict, *, linked: bool = False) -> str:
+    """Only a completed measurement issues a current receipt."""
+    return _measurement_tokens(source, row, readings, linked=linked)[0]
+
+
+def measurement_receipt(library: Path, row: dict) -> tuple[str, bool, str]:
+    """Return the expected stamp, whether review is due and the algorithm that produced the stamp."""
+    receipt = row.get(scan_backing.MEASURE_MEDIA, "")
+    if not isinstance(receipt, str):
+        return "", True, ""
+    stored = receipt.split("|")
+    if len(stored) > 1 and (not stored[0] or stored != sorted(set(stored))):
+        return "", True, ""
+    (current, version), *earlier = _measurement_receipts(measurement_source(library, row), row, row)
+    for prior, previous_version in earlier:
+        if prior in stored:
+            return prior, True, previous_version
+    # A recheck can veto a disputed ratio, never authenticate a damaged receipt.
+    return current, not current or current not in stored, version
+
+
+def measurement_binding(library: Path, row: dict) -> tuple[str, bool]:
+    """Return the expected stamp and whether the images still need a local review."""
+    key, legacy, _ = measurement_receipt(library, row)
+    return key, legacy
+
+
+def measurement_key(library: Path, row: dict) -> str:
+    return measurement_binding(library, row)[0]
+
+
+def _evidence(row: dict, *, result: bool = False) -> str:
+    """Prices and owner edits do not change the evidence for a model estimate."""
+    keys = ("scanned_at", "image_revision", "front_file", "back_file", "capture_source", "card_size",
+            "source_digest", "folder_originals", "scan_pairing", "front_original", "back_original",
+            "front_backing", "back_backing", scan_backing.ASSESSMENT)
+    if result:
+        keys += (*AI_OUTPUTS, AI_MEDIA)
+    parts = [scan_backing.assessment_key(row, row), *(row.get(k) or "" for k in keys)]
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def grade_revision(library: Path, row: dict) -> tuple:
+    """Compare the same input images and measurements before dispatch and publication."""
+    return image_revision(library, row), _evidence(row), pair_digest(library, row)
+
+
+def current_estimate(row: dict) -> bool:
+    """An old crop receipt cannot make a contradictory estimate usable."""
+    if not _consistent_prediction(row):
+        return False
+    if row.get(AI_EVIDENCE):
+        return row[AI_EVIDENCE] == _evidence(row, result=True)
+    return not row.get(AI_MEDIA) and archived_pair(row)
+
+
+def completed(row: dict) -> bool:
+    """An estimate for earlier measurements remains in history, but the current pair is waiting."""
+    return bool(row.get("ai_grade") and row.get("ai_probs") and current_estimate(row))
+
+
+def bind_legacy_estimate(row: dict) -> None:
+    """Pin an older estimate to the pre-edit readings so undo can restore it without regrading."""
+    if not row.get(AI_EVIDENCE) and row.get("ai_grade") and current_estimate(row):
+        row[AI_EVIDENCE] = _evidence(row, result=True)
+
+
 def _release_jpeg(pixels: np.ndarray) -> str:
     ok, image = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 93])
     if not ok:
@@ -184,7 +333,9 @@ def prepare_grade_images(front_path: Path, back_path: Path | None = None, *, rel
     if not front_path.is_file():
         raise ScanPreparationError(f"Front scan missing: {front_path}")
     paths = {"front": front_path}
-    if back_path is not None and back_path.is_file():
+    if back_path is not None:
+        if not back_path.is_file():
+            raise ScanPreparationError(f"Back scan missing: {back_path}")
         paths["back"] = back_path
 
     def render(side: str, raw: Image.Image) -> dict:
@@ -270,13 +421,40 @@ def _validated_prediction(data: object, *, has_back: bool) -> dict:
     }
 
 
+def _consistent_prediction(row: dict) -> bool:
+    values = parse_probs(row.get("ai_probs"))
+    if not values:
+        return False
+    mean = sum(g * p for g, p in values.items())
+    raw = row.get("ai_expected")
+    try:
+        if isinstance(row.get("ai_grade"), bool) or isinstance(raw, bool):
+            return False
+        grade = float(row.get("ai_grade"))
+        expected = float(raw) if raw not in (None, "") else mean
+    except (TypeError, ValueError, OverflowError):
+        return False
+    # The service supplies thousandths, the CSV stores hundredths and the probabilities
+    # are rounded to four decimals. Some older files supply only the distribution.
+    return (grade.is_integer() and 1 <= grade <= 10 and 1 <= expected <= 10
+            and abs(grade - expected) <= 0.5005 and abs(grade - mean) <= 0.5038
+            and abs(expected - mean) <= 0.0083)
+
+
+def _unique_probabilities(pairs: list[tuple]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate probability")
+    return obj
+
+
 def parse_probs(raw: str | dict | None) -> dict[int, float]:
     """Parse stored `ai_probs` CSV JSON string into `{1: p1, ..., 10: p10}`, or `{}` when absent/invalid."""
     if not raw:
         return {}
     try:
-        parsed = json.loads(raw) if isinstance(raw, str) else raw
-    except (ValueError, TypeError):
+        parsed = json.loads(raw, object_pairs_hook=_unique_probabilities) if isinstance(raw, str) else raw
+    except (ValueError, TypeError, RecursionError):
         return {}
     if not isinstance(parsed, dict) or len(parsed) != 10:
         return {}
@@ -291,22 +469,25 @@ def parse_probs(raw: str | dict | None) -> dict[int, float]:
             return {}
         if not math.isfinite(fval) or not 0 <= fval <= 1 or isinstance(val, bool):
             return {}
-        out[g] = round(fval, 4)
+        # Keep every reported outcome. A tiny unpriced tail still needs a quote.
+        out[g] = fval
     return out if len(out) == 10 and abs(sum(out.values()) - 1) <= 0.000501 else {}
 
 
 def format_probs(probs: dict[int | str, float]) -> str:
     """Serialize calibrated PSA 1-10 probs as compact JSON string for CSV storage."""
-    clean = {str(g): round(float(probs.get(str(g), probs.get(g, 0.0))), 4) for g in range(1, 11)}
+    clean = {str(g): float(probs.get(str(g), probs.get(g, 0.0))) for g in range(1, 11)}
     return json.dumps(clean, separators=(",", ":"))
 
 
-def apply_grade_to_row(row: dict, result: dict) -> None:
+def apply_grade_to_row(row: dict, result: dict, *, media: str = "") -> None:
     """Write AI grader fields onto a catalogue row dictionary."""
     row["ai_grade"] = str(int(result["grade"]))
     row["ai_expected"] = f"{float(result['expected_grade']):.2f}"
     row["ai_probs"] = format_probs(result["probs"])
     row["ai_model"] = str(result.get("model") or DEFAULT_GRADER_MODEL)
+    row[AI_MEDIA] = media
+    row[AI_EVIDENCE] = _evidence(row, result=True)
 
 
 def clear_grade_from_row(row: dict) -> None:
@@ -321,8 +502,14 @@ def expected_grading_ev(probs: dict[int, float], row: dict, fee: float = 25.0) -
     A missing lower grade falls back to raw for this projection only. Recommendations
     check coverage separately and individual grade comparisons never use fallbacks.
     """
-    if not probs:
+    if not probs or protection.held(row) or miscut.held(row) or confidence.capture_issue(row):
         return None
+    if confidence.scan_record(row) and confidence.projection_issue(row):
+        return None
+    # Do not fund a submission with impossible grades or silently redistribute
+    # their probabilities. The unmodified model distribution stays in the review.
+    limit = prices.scan_grade(row) if confidence.scan_record(row) else None
+    above = limit is not None and any(g > limit and p > 0 for g, p in probs.items())
     graded_prices = {g: prices._price(row, col) for g, col in prices.GRADED_FIELDS.items()}
     if not any(price > 0 for price in graded_prices.values()):
         return None
@@ -330,37 +517,52 @@ def expected_grading_ev(probs: dict[int, float], row: dict, fee: float = 25.0) -
     raw_val = prices._price(row, "price_ungraded")
     own_val = prices._price(row, "value")
     baseline = own_val if own_val > 0 else raw_val
+    if not raw_val:
+        return None
 
-    # Build monotonic conservative fallback downward: if PSA 8 exists and PSA 6 doesn't, keep <= known price
-    ev_graded = 0.0
-    p_covered = p_profitable = 0.0
-    for g in range(1, 11):
-        p = float(probs.get(g, 0.0))
-        if p <= 0:
-            continue
+    # A rounded distribution may sum just above or below one. Normalize the
+    # entire distribution, never the priced subset. A price at grade 9 is
+    # not a sale at 10 even if the unpriced outcome has probability 0.0001.
+    if any(type(g) is not int or not 1 <= g <= 10 or isinstance(p, bool)
+           or not isinstance(p, (int, float)) or not 0 <= p <= 1 for g, p in probs.items()):
+        return None
+    weights = {g: Decimal(str(p)) for g, p in probs.items() if p > 0}
+    mass = sum(weights.values(), Decimal(0))
+    if abs(mass - 1) > Decimal("0.000501"):
+        return None
+    cent = Decimal("0.01")
+    charge = Decimal(str(fee)).quantize(cent, rounding=ROUND_HALF_UP)
+    basis = Decimal(str(baseline)).quantize(cent, rounding=ROUND_HALF_UP)
+    weighted = covered = profitable = Decimal(0)
+    fully_quoted = True
+    for g, p in weights.items():
         if graded_prices[g] > 0:
             val_g = graded_prices[g]
-            p_covered += p
-        elif g < 6:
-            val_g = raw_val
+            covered += p
         else:
-            # Interpolate/bound conservatively from nearest lower known grade price or raw_val
+            fully_quoted = False
+            # This optional comparison is never a price for a submission.
             lower = [graded_prices[k] for k in range(6, g) if graded_prices.get(k, 0) > 0]
             val_g = lower[-1] if lower else raw_val
-        ev_graded += p * val_g
-        if val_g > fee + baseline:
-            p_profitable += p
+        quoted = Decimal(str(val_g))
+        weighted += p * quoted
+        if quoted > charge + basis:
+            profitable += p
 
-    net_vs_raw = ev_graded - fee - baseline
-    p_8_plus = sum(float(probs.get(g, 0.0)) for g in (8, 9, 10))
-    p_9_plus = sum(float(probs.get(g, 0.0)) for g in (9, 10))
+    sale = (weighted / mass).quantize(cent, rounding=ROUND_HALF_UP)
+
+    def at_least(grade):
+        return round(float(sum((p for g, p in weights.items() if g >= grade), Decimal(0)) / mass), 4)
+
     return {
-        "expected_value": round(ev_graded, 2),
-        "expected_net": round(net_vs_raw, 2),
-        "raw_value": round(baseline, 2),
-        "fee": round(float(fee), 2),
-        "p_profitable": round(p_profitable, 4),
-        "p_8_plus": round(p_8_plus, 4),
-        "p_9_plus": round(p_9_plus, 4),
-        "p_covered": round(p_covered, 4),
+        "expected_value": float(sale),
+        "expected_net": float(sale - charge - basis),
+        "raw_value": float(basis),
+        "fee": float(charge),
+        "p_profitable": round(float(profitable / mass), 4),
+        "p_8_plus": at_least(8),
+        "p_9_plus": at_least(9),
+        "p_covered": float(covered / mass),
+        "fully_quoted": fully_quoted,
+        "above_limit": above,
     }

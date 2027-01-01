@@ -126,7 +126,10 @@ def test_a_side_that_is_missing_by_its_name_is_not_a_page_that_the_feeder_lost(t
     folder, library = tmp_path / "scans", tmp_path / "library"
     # (the third lay the other way up, as every card does from a lost page on)
     for number, name in enumerate(("front1", "front2", "back3", "front3", "back1")):
-        save(photo_card(number) if name in ("front1", "front2", "back3") else print_card(), folder / f"{name}.png")
+        image = photo_card(number) if name in ("front1", "front2", "back3") else print_card()
+        if name == "front3":
+            image.paste((64, 64, 64), (80, 80, 210, 85))  # Distinct backs, as in separate captures.
+        save(image, folder / f"{name}.png")
     rows = capture.import_folder(folder, library, "named")
     assert [(bool(row["back_file"]), row["status"], row["note"]) for row in rows] == [
         (True, "ok", ""), (False, "needs_review", "no back image"), (True, "ok", "")]
@@ -211,6 +214,8 @@ def test_what_a_photo_says_of_its_print_does_not_say_how_large_the_card_is(tmp_p
     folder, library = tmp_path / "photos", tmp_path / "library"
     folder.mkdir()
     for number in (1, 2):
+        if number == 2:
+            photo.paste((40, 160, 60), (800, 1100, 1900, 3060))  # A different face on the same table.
         photo.save(folder / f"DSC_{number}.jpg", dpi=(300, 300), exif=exif)
     (row,) = capture.import_folder(folder, library, "photos")
     assert (row["status"], row["note"], row["dpi"]) == ("ok", "", "")
@@ -227,7 +232,11 @@ def test_photos_that_are_sent_from_a_phone_are_cropped_to_their_cards(tmp_path, 
     data = io.BytesIO()                                     # (no note of a camera: only that it is 14 inches wide)
     on_table(make_card((200, 40, 40), size=(1700, 2380)), (2800, 4200), (500, 900)).save(data, "JPEG", dpi=(200, 200))
     side = base64.b64encode(data.getvalue()).decode()
-    api.upload_cards({"cards": [{"front": side, "back": side}], "batch": "phone"})
+    reverse = io.BytesIO()
+    back_image = on_table(make_card((40, 160, 60), size=(1700, 2380)), (2800, 4200), (500, 900))
+    back_image.save(reverse, "JPEG", dpi=(200, 200))
+    back = base64.b64encode(reverse.getvalue()).decode()
+    api.upload_cards({"cards": [{"front": side, "back": back}], "batch": "phone"})
     (row,) = app.read_catalogue(tmp_path)[1]
     assert (row["status"], row["note"], row["dpi"]) == ("ok", "", "")
     for file in (row["front_file"], row["back_file"]):
@@ -300,7 +309,7 @@ def test_a_card_has_a_resolution_in_the_catalogue_when_both_of_its_sides_state_i
 def test_a_folder_with_pictures_that_cannot_be_read_adds_nothing(tmp_path):
     folder, library = tmp_path / "photos", tmp_path / "library"
     for number in range(4):
-        save(photo_card(number) if number % 2 == 0 else print_card(), folder / f"IMG_{number + 1}.jpg")
+        save(photo_card(number) if number % 2 == 0 else print_card(number), folder / f"IMG_{number + 1}.jpg")
     # what a Mac leaves beside every file on a disk of another system is no picture
     (folder / "._IMG_1.jpg").write_bytes(b"\0\5\x16\7")
     (folder / "IMG_2.jpg").rename(folder / "IMG_2.HEIC")
@@ -384,7 +393,7 @@ def test_fronts_of_fed_cards_are_turned_the_right_way_up(tmp_path, monkeypatch):
         library = tmp_path / ("flipped" if arguments else "plain")
         run, _ = fake_scanimage([front, back])
         monkeypatch.setattr(capture.subprocess, "run", run)
-        capture.main(["--library", str(library), "--batch", "box06", *arguments])
+        capture.main(["--confirm-loose", "--library", str(library), "--batch", "box06", *arguments])
         (row,) = read_catalogue(library)
         assert row["status"] == "ok"
         tops = []
@@ -395,7 +404,8 @@ def test_fronts_of_fed_cards_are_turned_the_right_way_up(tmp_path, monkeypatch):
         assert tuple(tops) == expected_tops
 
 
-def fake_scanimage(pages, stderr="scanimage: sane_start: Document feeder out of documents", devices=(),
+def fake_scanimage(pages, stderr="scanimage: sane_start: Document feeder out of documents",
+                   devices=("epsonds:libusb:001:004",),
                    page_dpi=300):
     """Stands in for scanimage: writes the given pages to the --batch pattern and records the scan command.
 
@@ -411,7 +421,10 @@ def fake_scanimage(pages, stderr="scanimage: sane_start: Document feeder out of 
             Result.returncode, Result.stdout, Result.stderr = 0, "".join(f"{name}\n" for name in devices), ""
             return Result()
         calls.append(command)
-        pattern = next(option for option in command if option.startswith("--batch=")).split("=", 1)[1]
+        if "card_grading.sane_client" in command:
+            pattern = str(Path(command[command.index("--output-dir") + 1]) / "page_%04d.tif")
+        else:
+            pattern = next(option for option in command if option.startswith("--batch=")).split("=", 1)[1]
         for number, page in enumerate(pages, start=1):
             page.save(pattern % number, **({"dpi": (page_dpi, page_dpi)} if page_dpi else {}))
         Result.stderr = stderr
@@ -425,7 +438,8 @@ def test_scanning_the_feeder_fills_the_library(tmp_path, monkeypatch):
     run, calls = fake_scanimage([front, back, front, back])
     monkeypatch.setattr(capture.subprocess, "run", run)
 
-    capture.main(["--library", str(tmp_path), "--batch", "box02", "--device", "epsonds:libusb:001:004",
+    capture.main(["--confirm-loose", "--library", str(tmp_path),
+                  "--batch", "box02", "--device", "epsonds:libusb:001:004",
                   "--scanimage_option=--depth=8"])
 
     (command,) = calls
@@ -448,9 +462,11 @@ def test_scanimage_calibration_caps_the_pair_and_leaves_stack_commands_alone(tmp
     run, commands = fake_scanimage([card, card])
     monkeypatch.setattr(capture.subprocess, "run", run)
     device = "epsonds:libusb:001:004"
-    capture.scan_pages(tmp_path, device=device, calibration=True, scan_area_mm=None, resolution=600)
-    capture.scan_pages(tmp_path, device=device)
+    capture.scan_pages(tmp_path, operator_confirmed=True,
+                       device=device, calibration=True, scan_area_mm=None, resolution=600)
+    capture.scan_pages(tmp_path, operator_confirmed=True, device=device)
     test, ordinary = commands
+    assert "card_grading.sane_client" in test and "--calibration" in test
     assert "--batch-count=2" in test and "ADF Duplex" in test and "600" in test
     assert "-x" not in test and "-y" not in test and "--adf-crp=yes" not in test
     assert not any(flag.startswith("--batch-count") for flag in ordinary)
@@ -471,9 +487,10 @@ def test_ten_card_calibration_is_explicit_and_capped_even_on_scanimage(tmp_path,
         capture.scan_pages(tmp_path, device=device, calibration_cards=10)
     with pytest.raises(capture.CaptureError):
         capture.scan_pages(tmp_path, calibration=True, calibration_cards=10)
-    capture.scan_pages(tmp_path, device=device, calibration=True, calibration_cards=10)
+    capture.scan_pages(tmp_path, operator_confirmed=True, device=device, calibration=True, calibration_cards=10)
     command, = commands
     assert "--batch-count=20" in command and "ADF Duplex" in command
+    assert "card_grading.sane_client" in command and command[command.index("--calibration-cards") + 1] == "10"
 
 
 def test_wifi_fallback_checks_a_new_address_after_the_quick_probe(monkeypatch):
@@ -497,7 +514,8 @@ def test_wifi_fallback_checks_a_new_address_after_the_quick_probe(monkeypatch):
 def test_fronts_only_full_area_and_driver_crop(tmp_path, monkeypatch):
     run, calls = fake_scanimage([make_card((200, 40, 40), size=(1500, 2100))] * 3, page_dpi=600)
     monkeypatch.setattr(capture.subprocess, "run", run)
-    capture.main(["--library", str(tmp_path), "--batch", "box03", "--single_sided", "--resolution", "600",
+    capture.main(["--confirm-loose", "--library", str(tmp_path),
+                  "--batch", "box03", "--single_sided", "--resolution", "600",
                   "--full_area", "--driver_crop"])
     rows = read_catalogue(tmp_path)
     assert len(rows) == 3 and all(row["note"] == "no back image" for row in rows)
@@ -512,21 +530,23 @@ def test_the_card_scanner_is_preferred_over_other_scanners(tmp_path, monkeypatch
     card = make_card((200, 40, 40), size=(750, 1050))
     run, calls = fake_scanimage([card, card], devices=["pixma:MF741C_192.168.4.32", "epsonds:libusb:000:014"])
     monkeypatch.setattr(capture.subprocess, "run", run)
-    capture.main(["--library", str(tmp_path), "--batch", "box04"])
+    capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box04"])
     assert calls[0][:3] == ["scanimage", "--device-name", "epsonds:libusb:000:014"]
 
-    # without an Epson document scanner the choice is left to scanimage
+    # Without a card scanner the feeder must never default to an unrelated printer.
     run, calls = fake_scanimage([card, card], devices=["pixma:MF741C_192.168.4.32"])
     monkeypatch.setattr(capture.subprocess, "run", run)
-    capture.main(["--library", str(tmp_path), "--batch", "box04"])
-    assert "--device-name" not in calls[0]
+    with pytest.raises(SystemExit, match="scanner was not found"):
+        capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box04"])
+    assert calls == []
+    assert len(read_catalogue(tmp_path)) == 1
 
 
 def test_pages_that_state_no_resolution_get_the_scan_resolution(tmp_path, monkeypatch):
     card = make_card((200, 40, 40), size=(750, 1050))
-    run, _ = fake_scanimage([card, card], page_dpi=None)
+    run, _ = fake_scanimage([card, print_card()], page_dpi=None)
     monkeypatch.setattr(capture.subprocess, "run", run)
-    capture.main(["--library", str(tmp_path), "--batch", "box05"])
+    capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box05"])
     assert [(row["status"], row["dpi"]) for row in read_catalogue(tmp_path)] == [("ok", "300")]
 
 
@@ -536,15 +556,15 @@ def test_problems_are_reported_plainly(tmp_path, monkeypatch):
 
     monkeypatch.setattr(capture.subprocess, "run", missing)
     with pytest.raises(SystemExit, match="--from_folder"):
-        capture.main(["--library", str(tmp_path), "--batch", "box01"])
+        capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box01"])
 
     run, _ = fake_scanimage([], stderr="scanimage: no SANE devices found")
     monkeypatch.setattr(capture.subprocess, "run", run)
     with pytest.raises(SystemExit, match="no SANE devices found"):
-        capture.main(["--library", str(tmp_path), "--batch", "box01"])
+        capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box01"])
 
     with pytest.raises(SystemExit, match="600 dpi"):
-        capture.main(["--library", str(tmp_path), "--batch", "box01", "--resolution", "1200"])
+        capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box01", "--resolution", "1200"])
     with pytest.raises(SystemExit, match="batch name"):
         capture.main(["--library", str(tmp_path), "--batch", "../elsewhere", "--from_folder", str(tmp_path)])
     assert not (tmp_path / capture.CATALOGUE_FILE).exists()
@@ -554,7 +574,7 @@ def test_batch_name_is_checked_before_the_scanner_runs(tmp_path, monkeypatch):
     run, calls = fake_scanimage([make_card((200, 40, 40))])
     monkeypatch.setattr(capture.subprocess, "run", run)
     with pytest.raises(SystemExit, match="batch name"):
-        capture.main(["--library", str(tmp_path), "--batch", "my box"])
+        capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "my box"])
     assert calls == []
 
 
@@ -578,11 +598,13 @@ def photo_card(seed):
     return card
 
 
-def print_card():
+def print_card(index=0):
     """A card whose inside is lines of small print in one ink, as a back is."""
     card = make_card((215, 190, 60))
     for top in range(60, 990, 12):
         card.paste((30, 30, 30), (70, top, 680, top + 5))
+    if index:
+        card.paste((30, 30, 30), (80, 80, 120 + index * 30, 84))
     return card
 
 
@@ -590,7 +612,7 @@ def test_cards_that_were_loaded_face_down_get_their_sides_the_right_way(tmp_path
     folder, library = tmp_path / "pages", tmp_path / "library"
     one_ink = make_card((215, 190, 60))
     for number in range(3):                                                     # back first, then front
-        save(print_card(), folder / f"page_{2 * number + 1:03d}.png")
+        save(print_card(number), folder / f"page_{2 * number + 1:03d}.png")
         save(photo_card(number), folder / f"page_{2 * number + 2:03d}.png")
     # a card with as little to see on one side as on the other is taken to lie as the others of the load do
     save(one_ink, folder / "page_007.png")
@@ -627,11 +649,14 @@ def test_cards_from_before_the_sides_were_told_apart_are_put_right(tmp_path):
     for number in range(2):
         save(photo_card(number), folder / f"page_{2 * number + 1:03d}.png")
         save(print_card(), folder / f"page_{2 * number + 2:03d}.png")
-    capture.import_folder(folder, library, "old01")
+    # The older library had neither side markers nor a digest of its current crop.
+    capture.import_cards(capture.pair_scans(list(folder.iterdir())), library, "old01")
     rows = read_catalogue(library)
     # as the first card was saved before: its back as its front, and no word about its sides
     for row in rows:
         row["sides"] = ""
+        for side in ("front", "back"):
+            assert row.pop(side + "_crop_sha256")
     front, back = (library / rows[0][side] for side in ("front_file", "back_file"))
     front.rename(front.with_suffix(".tmp"))
     back.rename(front)
@@ -735,9 +760,15 @@ def test_pages_are_kept_when_they_cannot_be_added_to_the_library(tmp_path, monke
 
     monkeypatch.setattr(capture, "write_catalogue", full_disk)
     with pytest.raises(capture.CaptureError, match="No space left on device.*were kept in"):
-        capture.scan_into_library(tmp_path, "box01")
+        capture.scan_into_library(tmp_path, "box01", operator_confirmed=True)
     (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
-    assert sorted(page.name for page in kept.iterdir()) == ["page_0001.tif", "page_0002.tif"]
+    assert sorted(page.name for page in kept.iterdir()) == [
+        ".spool.json", "acquisition.json", "page_0001.tif", "page_0002.tif"]
+    receipts = capture.scanner_evidence
+    meta = capture._load_failed_meta(tmp_path, kept)
+    received = receipts.read_object(receipts.intent_path(tmp_path, meta["load_id"]))["received"]
+    assert received["files"][".spool.json"] == receipts.digest(kept / ".spool.json")
+    assert received["page_count"] == 2
 
 
 def feeder(monkeypatch, pages, error=""):
@@ -752,10 +783,10 @@ def feeder(monkeypatch, pages, error=""):
 
 
 def test_a_page_that_the_feeder_lost_is_noticed_in_the_scan_itself(tmp_path, monkeypatch):
-    pages = [side for number in range(4) for side in (photo_card(number).rotate(180), print_card())]
+    pages = [side for number in range(4) for side in (photo_card(number).rotate(180), print_card(number))]
     del pages[3]                                                                # the back of the second card
     feeder(monkeypatch, pages)
-    rows = capture.scan_into_library(tmp_path, "gap01")
+    rows = capture.scan_into_library(tmp_path, "gap01", operator_confirmed=True)
     assert [row["status"] for row in rows] == ["ok", "needs_review", "needs_review", "needs_review"]
     for row in rows[1:]:
         assert '"pair"' in row["capture_checks"] and "same card" in row["identify_note"]
@@ -764,7 +795,7 @@ def test_a_page_that_the_feeder_lost_is_noticed_in_the_scan_itself(tmp_path, mon
 def test_the_pages_before_a_jam_are_kept_and_can_be_imported(tmp_path, monkeypatch):
     feeder(monkeypatch, [photo_card(1), print_card(), photo_card(2)], error="Paper jam")
     with pytest.raises(capture.CaptureError, match=r"Paper jam.*3 page\(s\) scanned so far were kept"):
-        capture.scan_into_library(tmp_path, "jam01")
+        capture.scan_into_library(tmp_path, "jam01", operator_confirmed=True)
     (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
     assert len(capture.import_folder(kept, tmp_path, "jam01")) == 2
 
@@ -775,7 +806,7 @@ def test_the_pages_before_a_jam_are_kept_and_can_be_imported(tmp_path, monkeypat
 def test_a_retried_load_gives_the_cards_that_the_scan_would_have_given(tmp_path, monkeypatch, options):
     feeder(monkeypatch, [page.resize((1500, 2100)) for page in (photo_card(1), print_card())])
     done, failed = tmp_path / "done", tmp_path / "failed"
-    straight = capture.scan_into_library(done, "box02", resolution=600, **options)
+    straight = capture.scan_into_library(done, "box02", operator_confirmed=True, resolution=600, **options)
 
     def full_disk(*args, **kwargs):
         raise OSError(28, "No space left on device")
@@ -783,7 +814,7 @@ def test_a_retried_load_gives_the_cards_that_the_scan_would_have_given(tmp_path,
     with monkeypatch.context() as patch:
         patch.setattr(capture, "write_catalogue", full_disk)
         with pytest.raises(capture.CaptureError, match="kept in"):
-            capture.scan_into_library(failed, "box02", resolution=600, **options)
+            capture.scan_into_library(failed, "box02", operator_confirmed=True, resolution=600, **options)
     (kept,) = (failed / capture.FAILED_SCANS_DIR).iterdir()
     for path in (failed / "images").rglob("*.jpg"):
         path.unlink()
@@ -797,14 +828,15 @@ def test_a_retried_load_gives_the_cards_that_the_scan_would_have_given(tmp_path,
 
 def test_two_cards_for_one_rescan_are_held(tmp_path, monkeypatch):
     feeder(monkeypatch, [photo_card(1), print_card(), photo_card(2), print_card()])
-    rows = capture.scan_into_library(tmp_path, "box02", rescan={"second_look": "yes", "rescan_target": "box01-0001"})
+    rows = capture.scan_into_library(tmp_path, "box02", operator_confirmed=True,
+                                     rescan={"second_look": "yes", "rescan_target": "box01-0001"})
     assert [row["second_look"] for row in rows] == ["review", "review"]
     assert "Several scans" in rows[0]["rescan_reason"]
 
 
 def test_a_page_that_is_missing_in_the_middle_of_a_load_is_noticed(tmp_path):
     folder, library = tmp_path / "pages", tmp_path / "library"
-    pages = [side for number in range(4) for side in (photo_card(number), print_card())]
+    pages = [side for number in range(4) for side in (photo_card(number), print_card(number))]
     del pages[3]                                                                # the back of the second card
     for number, page in enumerate(pages, start=1):
         save(page, folder / f"page_{number:03d}.png")
@@ -888,7 +920,7 @@ def test_remote_folder_checks_odd_sequences_before_and_after_queuing(tmp_path, m
     monkeypatch.setattr(api, "_go_on", lambda: None)
     monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("unexpected scanner call"))
     pages = [base64.b64encode(capture_quality.jpeg(side, dpi=(300, 300))).decode()
-             for number in range(4) for side in (photo_card(number), print_card())]
+             for number in range(4) for side in (photo_card(number), print_card(number))]
     del pages[3]
     cards = [{"front": p[0], "back": p[1] if len(p) > 1 else None}
              for p in (pages[i:i + 2] for i in range(0, len(pages), 2))]
@@ -956,7 +988,11 @@ def test_swapped_sides_take_their_originals_with_them(tmp_path):
 
 def test_a_copy_that_was_cut_short_is_not_kept_as_the_original(tmp_path, monkeypatch):
     library = tmp_path / "library"
-    (row,) = add_cards(tmp_path, library, "box01")
+    source = tmp_path / "legacy.png"
+    save(photo_card(0), source)
+    (row,) = capture.import_cards([capture.CardScan(source, None)], library, "box01")
+    archived = library / row["front_original"]
+    assert archived.read_bytes() == source.read_bytes()
 
     def cut_short(source, target):
         Path(target).write_bytes(b"half")
@@ -966,7 +1002,8 @@ def test_a_copy_that_was_cut_short_is_not_kept_as_the_original(tmp_path, monkeyp
         patched.setattr(capture.shutil, "copy2", cut_short)
         with pytest.raises(OSError):
             capture.keep_original(library, row["front_file"])
-    assert not [path for path in (library / capture.ORIGINALS_DIR).rglob("*") if path.is_file()]
+    assert [path for path in (library / capture.ORIGINALS_DIR).rglob("*") if path.is_file()] == [archived]
+    assert archived.read_bytes() == source.read_bytes()
     capture.keep_original(library, row["front_file"])
     kept = library / capture.ORIGINALS_DIR / "box01" / "box01-0001_front.jpg"
     assert kept.read_bytes() == (library / row["front_file"]).read_bytes()
@@ -1064,7 +1101,7 @@ def test_a_card_of_the_mini_size_is_a_card(tmp_path):
     # ... its size is in its row, and so is that of a mini that went in short edge first, of which a part is seen
     folder, library = tmp_path / "pages", tmp_path / "library"
     pages = [as_fed(mini(photo_card(1))), as_fed(mini(print_card())), as_fed(photo_card(2)), as_fed(print_card()),
-             as_fed(mini(photo_card(3))), as_fed(mini(print_card())),
+             as_fed(mini(photo_card(3))), as_fed(mini(print_card(3))),
              fed_short_edge_first(mini(photo_card(4)), lost=20), fed_short_edge_first(mini(print_card()), lost=20)]
     for number, page in enumerate(pages, start=1):
         save(page, folder / f"page_{number:03d}.png")
@@ -1084,14 +1121,16 @@ def test_a_card_of_the_mini_size_is_a_card(tmp_path):
         assert abs(seen.width - 675) <= 12 and 938 - 20 - 12 <= end <= 938
 
 
-def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reuse_back", [False, True])
+def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(tmp_path, monkeypatch, reuse_back):
     # a whole load of them: they are cropped to what there is, their sides are told apart, and they are no
     # cards to look at (they are read and priced like any other)
+    # Distinct passes of similarly printed backs must not reuse an exact scanner page.
     run, _ = fake_scanimage([fed_short_edge_first(photo_card(1)), fed_short_edge_first(print_card()),
-                             fed_short_edge_first(print_card()), fed_short_edge_first(photo_card(2))])
+                             fed_short_edge_first(print_card(), angle=1.4), fed_short_edge_first(photo_card(2))])
     monkeypatch.setattr(capture.subprocess, "run", run)
     library = tmp_path / "library"
-    rows = capture.scan_into_library(library, "box01")
+    rows = capture.scan_into_library(library, "box01", operator_confirmed=True)
     assert [(row["status"], row["note"]) for row in rows] == [("ok", capture.NOTE_CUT_OFF)] * 2
     assert all(capture.is_cut_off(row) for row in rows) and not (library / capture.FAILED_SCANS_DIR).exists()
     for row in rows:
@@ -1101,12 +1140,23 @@ def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(
 
     # among whole cards such a card is added like them, with its note
     folder = tmp_path / "pages"
-    pages = [fed_short_edge_first(photo_card(3)), fed_short_edge_first(print_card()),
-             as_fed(photo_card(5)), as_fed(print_card()), as_fed(photo_card(6)), as_fed(print_card())]
+    # Retain the original TIFF-to-PNG repeat as an adverse control. A separate
+    # orientation models a new transport of a similarly printed back.
+    pages = [fed_short_edge_first(photo_card(3)), fed_short_edge_first(print_card(), angle=1.5 if reuse_back else 1.3),
+             as_fed(photo_card(5)), as_fed(print_card(5)), as_fed(photo_card(6)), as_fed(print_card(6))]
     for number, page in enumerate(pages, start=1):
         save(page, folder / f"page_{number:03d}.png")
     rows = capture.import_folder(folder, library, "box01")
-    assert [row["status"] for row in rows] == ["ok", "ok", "ok"]
+    if reuse_back:
+        from card_grading import app, evidence_checks
+        assert [row["status"] for row in rows] == ["needs_review", "ok", "ok"]
+        assert capture.REUSED_PAGE in rows[0]["note"]
+        stored = app.read_catalogue(library)[1]
+        assert [capture.pair_flagged(row) for row in stored] == [False, False, True, False, False]
+        assert evidence_checks.problem(library, stored, rows[0]["card_id"], grading=True) == "pair"
+        assert evidence_checks.problem(library, stored, stored[0]["card_id"], grading=True) != "pair"
+    else:
+        assert [row["status"] for row in rows] == ["ok", "ok", "ok"]
     assert [capture.is_cut_off(row) for row in rows] == [True, False, False]
 
 
@@ -1192,7 +1242,7 @@ def test_list_scanners_handles_spaces_and_scan_pages_detects_jams_and_cancel(tmp
     jam_run, _ = fake_scanimage([make_card((200, 40, 40))], stderr="scanimage: sane_read: Document feeder jammed")
     monkeypatch.setattr(capture.subprocess, "run", jam_run)
     with pytest.raises(capture.CaptureError, match="jammed"):
-        capture.scan_pages(tmp_path, device="epsonds:libusb:001:004")
+        capture.scan_pages(tmp_path, operator_confirmed=True, device="epsonds:libusb:001:004")
 
     # Cooperative cancellation via Popen + stop_event terminates the process cleanly
     terminated = []
@@ -1212,13 +1262,22 @@ def test_list_scanners_handles_spaces_and_scan_pages_detects_jams_and_cancel(tmp
         def communicate(self):
             return "", ""
 
-    monkeypatch.setattr(capture.subprocess, "Popen", lambda *a, **kw: FakeProc())
     stop = threading.Event()
-    stop.set()
     seen_procs = []
+
+    def started(*args, **kwargs):
+        stop.set()  # Cancel an active process. A previously set stop must never reach Popen.
+        return FakeProc()
+
+    monkeypatch.setattr(capture.subprocess, "Popen", started)
     with pytest.raises(capture.CaptureError, match="stopped"):
-        capture.scan_pages(tmp_path, device="epsonds:libusb:001:004", on_process=seen_procs.append, stop_event=stop)
+        capture.scan_pages(tmp_path, operator_confirmed=True,
+                           device="epsonds:libusb:001:004", on_process=seen_procs.append, stop_event=stop)
     assert terminated == [True] and seen_procs[-1] is None
+    with pytest.raises(capture.CaptureError, match="before starting"):
+        capture.scan_pages(tmp_path, operator_confirmed=True, device="epsonds:libusb:001:004",
+                           on_process=seen_procs.append, stop_event=stop)
+    assert terminated == [True] and len(seen_procs) == 2
 
 
 def test_failed_scan_metadata_restored_on_reimport_and_blank_speck_rejected(tmp_path, monkeypatch):
@@ -1237,7 +1296,7 @@ def test_failed_scan_metadata_restored_on_reimport_and_blank_speck_rejected(tmp_
     monkeypatch.setattr(capture, "write_catalogue", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")))
     saved = []
     with pytest.raises(capture.CaptureError, match="kept in"):
-        capture.scan_into_library(tmp_path, "retry01", resolution=600, on_saved=saved.append)
+        capture.scan_into_library(tmp_path, "retry01", resolution=600, on_saved=saved.append, operator_confirmed=True)
     monkeypatch.setattr(capture, "write_catalogue", orig_write)
     (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
     assert saved == [kept.name] and capture.failed_batch(kept.name) == "retry01"
@@ -1245,7 +1304,7 @@ def test_failed_scan_metadata_restored_on_reimport_and_blank_speck_rejected(tmp_
     assert len(rows) == 1 and str(rows[0]["dpi"]) == "600"
 
 
-def test_a_page_that_the_disk_has_no_room_for_is_no_page_of_the_scan(tmp_path, monkeypatch):
+def test_a_page_that_the_disk_has_no_room_for_is_no_page_of_the_scan(tmp_path, monkeypatch, sane_profile):
     from types import SimpleNamespace
 
     from card_grading import sane_client
@@ -1263,8 +1322,6 @@ def test_a_page_that_the_disk_has_no_room_for_is_no_page_of_the_scan(tmp_path, m
     monkeypatch.setattr(sane_client, "_load_libsane", lambda *_: SimpleNamespace(
         sane_init=good, sane_open=good, sane_start=good, sane_get_parameters=parameters, sane_read=lines,
         sane_cancel=good, sane_close=good, sane_exit=good, sane_strstatus=lambda _: b""))
-    monkeypatch.setattr(sane_client, "_read_options", lambda *_: {})
-    monkeypatch.setattr(sane_client, "_set_option", lambda lib, handle, options, *_, **__: options)
     whole = Image.Image.save
 
     def save(image, path, **options):
@@ -1274,7 +1331,8 @@ def test_a_page_that_the_disk_has_no_room_for_is_no_page_of_the_scan(tmp_path, m
         whole(image, path, **options)
 
     monkeypatch.setattr(Image.Image, "save", save)
-    assert sane_client.main(["scan", "--device", "epsonds:net:192.0.2.1", "--output-dir", str(tmp_path)]) != 0
+    assert sane_client.main(["scan", "--confirm-loose", "--device", "epsonds:net:192.0.2.1",
+                             "--output-dir", str(tmp_path)]) != 0
     assert [page.name for page in tmp_path.glob("*.tif")] == ["page_0001.tif"]
     with Image.open(tmp_path / "page_0001.tif") as page:
         assert page.size == (2, 3)

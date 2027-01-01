@@ -42,7 +42,7 @@ function activityRow(entry, open) {
 }
 
 const activityDialog = $("activity-history"), activityBody = $("activity-body");
-const historyState = {version:0, card:"", deleted:false, writing:false, scroll:0};
+const historyState = {version:0, card:"", deleted:false, writing:false, scroll:0, panel:null};
 function collectionNote(id, message = "") {
   $(id).hidden = !message;
   $(id).textContent = message;
@@ -71,12 +71,13 @@ async function activityList(before = 0) {
   const loading = centerText("Loading changes…");
   if (before) activityBody.append(loading);
   else {
+    historyState.panel = null;
     activityBody.replaceChildren(tabs);
     const row = card && centerCards().get(card);
     if (row?.specimen_id) {
       const host = h("section", {className:"change-group psa-panel"}, centerText("Loading grading history…"));
       activityBody.append(host);
-      gradingPanel(host, row, version);
+      gradingPanel(host, row);
     }
     activityBody.append(loading);
   }
@@ -116,6 +117,7 @@ function changeValue(item, key) {
 }
 
 async function showChange(id) {
+  historyState.panel = null;
   const version = ++historyState.version;
   collectionNote("history-note");
   const back = centerButton("Back to list", () => activityList());
@@ -213,49 +215,112 @@ $("tool-activity").onclick = () => openActivity();
 $("card-activity").onclick = () => openActivity(selected);
 $("activity-close").onclick = () => activityDialog.close();
 activityDialog.oncancel = event => { if (historyState.writing) event.preventDefault(); };
-activityDialog.onclose = () => { ++historyState.version; };
+activityDialog.onclose = () => { ++historyState.version; historyState.panel = null; };
+
+function historyKey(card) {
+  if (!card) return "";
+  return JSON.stringify([state.home?.source?.key,card.card_id,card.edit_version,card.image_revision,
+    card.specimen_id,card.capture_id,card.grading_status,card.grading_conflict,card.review_summary?.reason]);
+}
+
+// A repair from another window may leave a certificate visible in an already open dialog.
+function refreshGradingHistory() {
+  const panel = historyState.panel;
+  if (!panel || !activityDialog.open || historyState.writing) return;
+  if (panel.key !== historyKey(centerCards().get(historyState.card))) {
+    historyState.panel = null;
+    panel.host.replaceChildren(centerText("The card or its grading record changed."),
+      centerButton("Reload grading history", () => activityList()));
+  }
+}
+
+function submittedCopy(item) {
+  const title = [nice(item.player),item.year,nice(item.brand),item.card_number && "#" + item.card_number]
+    .filter(Boolean).join(" ");
+  return [title || "Identity unavailable",item.card_id].filter(Boolean).join(" · ");
+}
 
 // This copy's confirmed submissions are separate from its shortlist and editable personal grade.
-async function gradingPanel(host, card, version) {
-  const fresh = () => activityDialog.open && version === historyState.version;
+function matchingGradingHistory(info,card) {
+  if (!info || !info.version || !info.capture_id || info.capture_id !== card.capture_id ||
+      !info.specimen_id || !info.card_id || info.card_id !== card.card_id ||
+      !Array.isArray(info.captures) || !Array.isArray(info.records)) return false;
+  const ids = new Set();
+  for (const record of info.records) {
+    if (!record?.id || !record.card_id || ids.has(record.id) ||
+        !["submitted","returned","voided"].includes(record.status)) return false;
+    ids.add(record.id);
+  }
+  // An older capture can retain its own blocked ledger after being linked to a different specimen.
+  if (info.specimen_id !== card.specimen_id)
+    return !!info.blocked && !info.captures.length && info.records.length > 0 &&
+      info.records.every(r => r.card_id === card.card_id);
+  const matches = info.captures.filter(c => c?.card_id === card.card_id || c?.capture_id === info.capture_id);
+  return matches.length === 1 && matches[0].card_id === card.card_id && matches[0].capture_id === info.capture_id;
+}
+
+async function gradingPanel(host, card) {
+  const panel = {host, key:historyKey(card)};
+  historyState.panel = panel;
+  const fresh = () => activityDialog.open && historyState.panel === panel && historyState.card === card.card_id;
   const retry = error => host.replaceChildren(centerText(error.message),
     centerButton("Reload grading history", () => activityList()));
   let info;
   try { info = await api("/api/grading?card_id=" + encodeURIComponent(card.card_id)); }
   catch (error) { if (fresh()) retry(error); return; }
   if (!fresh()) return;
+  if (!matchingGradingHistory(info,card) || panel.key !== historyKey(centerCards().get(card.card_id)))
+    return retry(new Error("The card changed. Check the current copy before using its grading history."));
   const latest = info.records.find(item => item.status !== "voided");
   const waiting = latest?.status === "submitted";
+  const stale = (latest?.status || "") !== (card.grading_status || "") ||
+    (latest && latest.card_id !== card.card_id);
+  const conflict = info.blocked || card.grading_conflict ||
+    (disputedReturn(card) && "Check the physical copy against its original PSA submission.");
+  const blocked = conflict || (stale && "The PSA record changed. Reload the collection before editing it.");
   const subject = [card.year, nice(card.brand), card.card_number && "#" + card.card_number].filter(Boolean).join(" ");
   const heading = h("div", {className:"psa-heading"},
     h("h3", {}, nice(card.player) || "Professional grading"), centerText(subject || card.card_id),
-    centerText("Copy " + info.specimen_id.slice(0,8) + " · " + info.captures.length +
+    centerText(info.specimen_id !== card.specimen_id ? "Separate history for this scan" :
+      "Copy " + info.specimen_id.slice(0,8) + " · " + info.captures.length +
       (info.captures.length === 1 ? " scan" : " scans")));
   const actions = h("div", {className:"psa-actions"});
-  host.replaceChildren(heading, actions);
+  host.replaceChildren(heading);
+  if (blocked) host.append(h("div", {className:"notice warn", role:"status"}, blocked));
+  else host.append(actions);
   for (const item of info.records) {
-    const score = item.grade ? "PSA " + item.grade : "At PSA";
-    const label = item.status === "voided" ? "Voided submission" : score;
-    const prediction = item.ai_grade ? "AI estimate " + item.ai_grade +
+    const active = item === latest && !blocked && item.status === card.grading_status;
+    const label = item.status === "voided" ? "Voided submission" :
+      !active ? "Earlier submission" : item.grade ? "PSA " + item.grade : "At PSA";
+    const prediction = item.ai_grade ? "AI estimate at submission " + item.ai_grade +
       (item.difference ? " · Difference " + item.difference : "") : "No AI estimate at submission";
-    const record = h("div", {className:"psa-record"}, h("strong", {}, label),
-      centerText(["Submitted " + item.submitted, item.reference].filter(Boolean).join(" · ")),
-      item.grade && centerText("Cert. " + item.certificate + " · " + item.evidence + " · " + item.verified_date),
-      centerText(prediction));
+    const record = h("div", {className:"psa-record"}, h(active ? "strong" : "b", {}, label),
+      centerText(submittedCopy(item)),
+      centerText(["Submitted " + item.submitted, item.reference].filter(Boolean).join(" · ")));
+    const certificate = item.grade && centerText("Cert. " + item.certificate + " · " + item.evidence + " · " + item.verified_date);
+    if (active) {
+      if (certificate) record.append(certificate);
+      record.append(centerText(prediction));
+    } else {
+      const past = h("details", {}, h("summary", {}, "View historical record"));
+      if (certificate) past.append(centerText("Recorded return for that submission · PSA " + item.grade),certificate);
+      past.append(centerText(prediction));
+      record.append(past);
+    }
     host.append(record);
   }
+  if (blocked) host.append(actions);
   function buttons() {
     actions.replaceChildren();
-    if (info.blocked) actions.append(centerText(info.blocked));
     if (info.original_card_id !== card.card_id)
       actions.append(centerButton("Original card history", () => openActivity(info.original_card_id)));
-    if (waiting && latest.card_id === card.card_id && !info.blocked)
+    if (waiting && latest.card_id === card.card_id && !blocked)
       actions.append(centerButton("Record returned grade", () => edit("return"), "primary"));
-    else if (!waiting && !info.blocked)
+    else if (!waiting && !blocked)
       actions.append(centerButton(latest ? "Record another submission" : "Record PSA submission",
         () => edit("submit"), "primary"));
-    if (latest?.card_id === card.card_id)
-      actions.append(centerButton("Void record", () => edit("void")));
+    if (latest?.card_id === card.card_id && (!stale || conflict))
+      actions.append(centerButton(blocked ? "Review voiding this submission" : "Void record", () => edit("void")));
   }
   function edit(action) {
     const form = h("form", {className:"psa-form"});
@@ -281,6 +346,12 @@ async function gradingPanel(host, card, version) {
       add("evidence", "Checked against", choices(["PSA holder", "PSA grade report"]));
     }
     if (action !== "submit") {
+      if (action === "void" && blocked) {
+        const advice = info.specimen_id !== card.specimen_id ? "Check the rescan link first." :
+          "Correct a scan mix-up in Scan repair.";
+        form.append(centerText("Check the submission for " + submittedCopy(latest) +
+          ". Only void a record entered in error. " + advice));
+      }
       fields.confirmed = h("input", {type:"checkbox", required:true});
       form.append(h("label", {className:"psa-confirm"}, fields.confirmed, h("span", {},
         action === "return" ? "I checked this exact copy, certificate and grade." :
@@ -291,6 +362,7 @@ async function gradingPanel(host, card, version) {
     form.append(h("div", {className:"psa-actions"}, save, centerButton("Cancel", buttons)));
     form.onsubmit = async event => {
       event.preventDefault();
+      refreshGradingHistory();
       if (!fresh() || historyState.writing) return;
       const body = {card_id:info.card_id, version:info.version, action, submission_id:latest?.id};
       for (const [key, element] of Object.entries(fields))

@@ -3,6 +3,19 @@ import SwiftUI
 
 #if os(macOS)
 import AppKit
+
+@MainActor
+final class CardAtlasAppDelegate: NSObject, NSApplicationDelegate {
+    var server: LocalServerManager?
+    var store: AppStore?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let server, let store else { return .terminateNow }
+        return server.requestQuit(store: store) { approved in
+            sender.reply(toApplicationShouldTerminate: approved)
+        }
+    }
+}
 #else
 import UIKit
 #endif
@@ -11,13 +24,21 @@ import UIKit
 struct CardGradingApp: App {
     @StateObject private var store: AppStore
     #if os(macOS)
-    @StateObject private var server = LocalServerManager()
+    @StateObject private var server: LocalServerManager
+    @NSApplicationDelegateAdaptor(CardAtlasAppDelegate.self) private var appDelegate
     #else
     @Environment(\.scenePhase) private var scenePhase
     #endif
 
     init() {
+        #if os(macOS)
+        let setup = CommandLine.arguments.dropFirst().contains("--setup-mac-reader")
+        let manager = LocalServerManager(setupMacReader: setup)
+        _server = StateObject(wrappedValue: manager)
+        _store = StateObject(wrappedValue: AppStore(startDisconnected: manager.backendMode == .local && manager.macReaderOnly))
+        #else
         _store = StateObject(wrappedValue: AppStore(defaultServerURL: AppStore.defaultNASServerURL))
+        #endif
     }
 
     var body: some Scene {
@@ -32,6 +53,8 @@ struct CardGradingApp: App {
                 .onChange(of: store.appearance) { _, mode in Self.applyAppearance(mode) }
                 .task {
                     #if os(macOS)
+                    appDelegate.server = server
+                    appDelegate.store = store
                     await server.ensureRunning(store: store)
                     #endif
                     await store.bootstrap()
@@ -48,6 +71,13 @@ struct CardGradingApp: App {
         #if os(macOS)
         .defaultSize(width: 1220, height: 840)
         .commands {
+            CommandGroup(replacing: .appTermination) {
+                Button("Quit CardAtlas") {
+                    NSApplication.shared.terminate(nil)
+                }
+                .keyboardShortcut("q", modifiers: .command)
+                .disabled(server.changingServerWouldInterruptJobs(store: store))
+            }
             CommandMenu("View") {
                 Button("Discover") { store.selectedTab = .home }
                     .keyboardShortcut("1", modifiers: .command)
@@ -60,7 +90,7 @@ struct CardGradingApp: App {
                 Button("Tools") { store.selectedTab = .tools }
                     .keyboardShortcut("5", modifiers: .command)
                 Divider()
-                Button("Scan feeder now") { Task { await store.startScan() } }
+                Button("Review feeder pass…") { confirmFeederFromMenu(store) }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                     .disabled(!store.canScan)
                 Button("Refresh the library") { Task { await store.refresh() } }

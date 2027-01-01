@@ -6,53 +6,178 @@ private func quote(_ value: String) -> String {
     return CardLogic.formatMoney(amount)
 }
 
+struct BackingInspectionNotice: View {
+    @EnvironmentObject private var store: AppStore
+    let inspection: BackingInspection
+    @State private var original: BackingInspection.Original?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("Saved across \(inspection.passes) linked scans · 8 corners measured · \(inspection.supported) backed")
+                .fontWeight(.semibold)
+            Text("Check in hand · \(inspection.held.joined(separator: ", "))")
+                .foregroundStyle(AppColors.warn)
+            Text("Positions follow the first scan (\(inspection.primary)). Match the artwork before checking the extra JPEG rows.")
+                .foregroundStyle(AppColors.muted)
+            if inspection.originals.isEmpty {
+                Text("No matching original with extra rows is available.").foregroundStyle(AppColors.muted)
+            } else {
+                ForEach(inspection.originals) { page in
+                    Button("Original \(page.side) · \(page.scanID) · \(page.extra) unverified \(page.extra == 1 ? "row" : "rows")") {
+                        original = page
+                    }
+                    .buttonStyle(.tonal).controlSize(.small)
+                }
+            }
+        }
+        .font(.note).fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .sheet(item: $original) { page in
+            ZoomableImageSheet(relativePath: page.id, title: "Original \(page.side) · \(page.scanID)",
+                               version: store.imageVersions[page.scanID] ?? 0, geometry: nil, initialShowOverlay: false)
+        }
+    }
+}
+
+struct RimReviewNotice: View {
+    @EnvironmentObject private var store: AppStore
+    let card: Card
+    var report: ScanEvidence?
+    @State private var original: Original?
+
+    private struct Original: Identifiable {
+        let scanID, side: String
+        var id: String { "original/\(scanID)/\(side)" }
+    }
+
+    var body: some View {
+        if !store.hasActiveMeasurementHold(for: card), let inspection = BackingInspection(card, in: store.state.cards) {
+            BackingInspectionNotice(inspection: inspection)
+        }
+        let review = RimReview(card: card, report: report)
+        if !review.isEmpty && !card.isProtected && !store.hasDecisionHold(for: card) {
+            VStack(alignment: .leading, spacing: 7) {
+                Label("Check in hand before grading", systemImage: "exclamationmark.triangle")
+                    .font(.item.weight(.semibold)).foregroundStyle(AppColors.warn)
+                locations(review.saved, orientation: "First scan orientation · \(card.firstScanID)")
+                locations(review.current, orientation: "Current scan orientation · \(card.cardId)")
+                Text("Match each original to the card by its artwork. Positions are approximate. Print or shadows can look like damage.")
+                    .foregroundStyle(AppColors.muted)
+                FlowLayout(spacing: 8) {
+                    ForEach(review.sides, id: \.self) { side in
+                        let scans = card.originals(for: side, in: store.state.cards).filter {
+                            !store.hasDecisionHold(for: $0)
+                        }
+                        if scans.count > 1 {
+                            Menu("Original \(side)") {
+                                ForEach(scans) { scan in
+                                    Button(scan.cardId) { original = Original(scanID: scan.cardId, side: side) }
+                                }
+                            }
+                        } else if let scan = scans.first {
+                            Button("Original \(side) · \(scan.cardId)") {
+                                original = Original(scanID: scan.cardId, side: side)
+                            }
+                            .buttonStyle(.tonal)
+                        } else {
+                            Text("Original \(side) unavailable").foregroundStyle(AppColors.muted)
+                        }
+                    }
+                }
+                .controlSize(.small)
+            }
+            .font(.note).fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12).background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 12))
+            .sheet(item: $original) { page in
+                ZoomableImageSheet(relativePath: page.id, title: "Original \(page.side) · \(page.scanID)",
+                                   version: store.imageVersions[page.scanID] ?? 0, geometry: nil, initialShowOverlay: false)
+            }
+        }
+    }
+
+    @ViewBuilder private func locations(_ sites: [String], orientation: String) -> some View {
+        if !sites.isEmpty {
+            Text(orientation).fontWeight(.semibold)
+            ForEach(sites, id: \.self) { site in Text("• \(site)") }
+        }
+    }
+}
+
 struct CardReviewOverview: View {
+    @EnvironmentObject private var store: AppStore
     let card: Card
     let explain: () -> Void
     let showPrices: () -> Void
     let setCut: (String) -> Void
     let savingCut: Bool
 
-    private var explanation: String {
+    private var positionIssue: String? { store.activePositionConflictIssue(for: card) }
+    private var gradingIssue: String? { store.activeGradingConflictIssue(for: card) }
+    private var ownershipHeld: Bool { store.isOwnershipOrPairHeld(for: card) }
+    private var decisionHeld: Bool { ownershipHeld || gradingIssue != nil }
+    private var paused: Bool { card.aiGradingPaused || store.hasActiveMeasurementHold(for: card) }
+
+    private func explanation(for summary: CardReviewSummary, activeComparison: CardReviewSummary.Comparison?) -> String {
+        if positionIssue != nil { return "Review feeder positions before relying on a grade." }
+        if gradingIssue != nil { return "Check PSA history before relying on a grade." }
+        if ownershipHeld { return "Review both images before relying on a grade." }
+        if card.isProtected { return card.ownGrade.isEmpty ? "Sleeve or holder" : "Your own grade" }
         if card.hasCutFlag { return "Standard grading and guide prices are paused for this copy." }
-        return switch card.review.source {
-        case .owner: "Used for the price comparison."
-        case .ai: card.review.interval?.label ?? "Grade probabilities unavailable."
+        if card.standaloneOwnerQuote { return "Your grade and prices. AI grading is paused." }
+        if paused { return "Review both images before relying on a grade." }
+        return switch summary.source {
+        case .owner: activeComparison == nil ? "Your recorded grade." : "Used for the price comparison."
+        case .ai: summary.interval?.label ?? "Grade probabilities unavailable."
         case .scan: "Highest grade the scan supports."
         case .none: "Start with a condition check."
         }
     }
 
-    private var comparison: CardReviewSummary.Comparison? {
-        guard !card.hasCutFlag, card.gradeReview?.action != "verify" else { return nil }
-        return card.review.comparison
+    private func activeComparison(for summary: CardReviewSummary) -> CardReviewSummary.Comparison? {
+        guard !decisionHeld else { return nil }
+        if let scenario = card.personalGradeScenario { return scenario }
+        guard !card.hasUnconfirmedPrice, !paused || card.standaloneOwnerQuote else { return nil }
+        return summary.comparison
     }
 
     private func amounts(_ quote: CardReviewSummary.Comparison) -> [(String, String)] {
         var facts = [("Raw", gradeCash(quote.raw))]
         if let grade = quote.grade { facts.append(("If grade \(grade)", gradeCash(quote.price))) }
         facts.append(("Grading fee", gradeCash(quote.fee)))
-        if quote.grade != nil {
-            facts.append(("After fee", gradeCash(quote.net)))
+        if quote.grade != nil && !quote.aboveLimit {
+            if quote.net != nil { facts.append(("After fee", gradeCash(quote.net))) }
             facts.append(("Gain vs. raw", gradeCash(quote.gain, signed: true)))
         }
         facts.append(("Break-even sale", gradeCash(quote.breakEven)))
         return facts
     }
 
-    private func priceNote(hasQuotes: Bool, missing: Bool) -> String {
+    private func priceNote(hasComparison: Bool, hasQuotes: Bool, missing: Bool) -> String {
+        if ownershipHeld {
+            let manualValue = (CardLogic.amount(card.value) ?? 0) > 0 ? "Manual value \(quote(card.value))" : ""
+            let manualPrices = card.hasManualPrices && !card.hasUnconfirmedPrice && hasQuotes ? "Manual prices only" : ""
+            let holdText = positionIssue != nil
+                ? "Confirm feeder positions before pricing"
+                : "Confirm both faces before pricing"
+            return [manualValue, manualPrices, holdText]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+        }
         let personal = (CardLogic.amount(card.value) ?? 0) > 0 ? "Your value \(quote(card.value))" : ""
-        if comparison != nil {
+        if card.hasUnconfirmedPrice {
+            return [personal, "Confirm identity before using the guide"].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        if hasComparison {
             return [personal, "Before shipping and selling fees"].filter { !$0.isEmpty }.joined(separator: " · ")
         }
-        if card.gradeReview?.action == "verify" { return "Confirm both faces before pricing" }
         if !personal.isEmpty { return personal }
         if card.hasCutFlag { return hasQuotes ? "Your prices" : "Check sales of similar miscuts" }
         return missing ? "— Price unavailable" : "Guide prices"
     }
 
-    private var reference: String {
-        let source = card.review.source
+    private func reference(for summary: CardReviewSummary) -> String {
+        guard !paused else { return "" }
+        let source = summary.source
         return [
             source == .owner && !card.aiGrade.isEmpty ? "AI estimate \(card.aiGrade)" : nil,
             source != .scan && !card.scanGrade.isEmpty ? "Scan limit \(card.scanGrade)" : nil
@@ -60,7 +185,9 @@ struct CardReviewOverview: View {
     }
 
     var body: some View {
-        let summary = card.review
+        let summary = store.cardReview(for: card)
+        let comparison = activeComparison(for: summary)
+        let referenceText = reference(for: summary)
         SectionCard(padding: 16, spacing: 13) {
             HStack(spacing: 12) {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -75,24 +202,27 @@ struct CardReviewOverview: View {
                 .background(summary.grade == nil ? AppColors.raisedBackground : AppColors.accentSoft,
                             in: RoundedRectangle(cornerRadius: 14))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(card.hasCutFlag && summary.grade == nil ? "Cut review" : summary.source.title).font(.heading)
-                    Text(explanation).font(.note).foregroundStyle(AppColors.muted)
-                    if !reference.isEmpty {
-                        Text(reference).font(.note.weight(.medium))
+                    Text(summary.grade == nil && card.isProtected ? "Protected card" :
+                         card.hasCutFlag && summary.grade == nil ? "Cut review" : summary.source.title).font(.heading)
+                    Text(explanation(for: summary, activeComparison: comparison)).font(.note).foregroundStyle(AppColors.muted)
+                    if !referenceText.isEmpty {
+                        Text(referenceText).font(.note.weight(.medium))
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Button("Why?", action: explain)
-                    .buttonStyle(.plain).font(.note.weight(.semibold))
-                    .foregroundStyle(AppColors.accent)
-                    .accessibilityLabel("Explain the grade")
+                if !card.isProtected {
+                    Button("Why?", action: explain)
+                        .buttonStyle(.plain).font(.note.weight(.semibold))
+                        .foregroundStyle(AppColors.accent)
+                        .accessibilityLabel("Explain the grade")
+                }
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(summary.recommendation).font(.item.weight(.semibold))
-                Text(summary.reason).font(.note).foregroundStyle(AppColors.muted)
+                Text(FeederReview.displayAdvice(card.currentEvidenceNote(summary.reason))).font(.note).foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
-                if card.hasCutFlag && card.gradeReview?.action != "verify" {
+                if card.hasCutFlag && !decisionHeld {
                     FlowLayout(spacing: 8) {
                         if card.miscut == "review" {
                             Button("Mark as miscut") { setCut("marked") }.buttonStyle(.primary)
@@ -106,13 +236,35 @@ struct CardReviewOverview: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 12))
+            RimReviewNotice(card: card)
             let values = [card.priceUngraded, card.pricePsa8, card.pricePsa9, card.pricePsa10].map(quote)
             let labels = ["Raw", "PSA 8", "PSA 9", "PSA 10"]
             let columns = values.contains(where: { $0.count > 7 }) ? 2 : 4
             let hasQuotes = values.contains { $0 != "—" }
             if let comparison {
+                if card.personalGradeScenario != nil || card.guideScenarioOnly {
+                    Text("Hypothetical comparison only. Excluded from submission estimates.")
+                        .font(.note.weight(.semibold)).foregroundStyle(AppColors.muted)
+                }
                 GradeFacts(amounts(comparison))
-            } else if card.gradeReview?.action != "verify" && (!card.hasCutFlag || hasQuotes) {
+            } else if ownershipHeld && card.hasManualPrices && !card.hasUnconfirmedPrice && hasQuotes {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Manual prices only")
+                        .font(.fine.weight(.semibold))
+                        .foregroundStyle(AppColors.muted)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .leading), count: columns), spacing: 10) {
+                        ForEach(values.indices, id: \.self) { i in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(labels[i]).font(.fine.weight(.medium)).foregroundStyle(AppColors.muted)
+                                Text(values[i]).font(.item.weight(.semibold)).monospacedDigit()
+                                    .lineLimit(1).minimumScaleFactor(0.75)
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(labels[i] + ", manual only, " + (values[i] == "—" ? "price unavailable" : values[i]))
+                        }
+                    }
+                }
+            } else if !ownershipHeld && !card.hasUnconfirmedPrice && (!card.hasCutFlag || hasQuotes) {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .leading), count: columns), spacing: 10) {
                     ForEach(values.indices, id: \.self) { i in
                         VStack(alignment: .leading, spacing: 3) {
@@ -126,7 +278,7 @@ struct CardReviewOverview: View {
                 }
             }
             HStack {
-                Text(priceNote(hasQuotes: hasQuotes, missing: values.contains("—")))
+                Text(priceNote(hasComparison: comparison != nil, hasQuotes: hasQuotes, missing: values.contains("—")))
                     .font(.fine).foregroundStyle(AppColors.muted)
                 Spacer()
                 Button("All prices", action: showPrices)
@@ -148,49 +300,35 @@ struct ConditionOverview: View {
     let ownGrade: () -> Void
 
     private var hasScan: Bool { !card.frontFile.isEmpty || !card.backFile.isEmpty }
-    private var tips: String {
-        guard !card.cornersSeen.isEmpty else { return "Check tips" }
-        let canSize = !card.hasCutFlag && (card.gradeReview?.explanation == nil || card.gradeReview?.dpi != nil)
-        return "\(card.cornersSeen)/4 front" + (card.cornerWear.isEmpty || !canSize ? "" : " · \(card.cornerWear) mm max")
-    }
-    private var reason: String {
-        if let review = card.gradeReview { return review.action == "verify" ? review.advice : review.limiter }
-        return card.conditionNote.isEmpty ? "Measure both scans to check the corners, edges and centering." : card.conditionNote
-    }
-
-    private var ratios: String {
-        let label = [card.centeringLeftRight, card.centeringTopBottom].filter { !$0.isEmpty }.joined(separator: " · ")
-        return label.isEmpty ? "Check borders" : label
-    }
 
     var body: some View {
-        let confidence = card.gradeReview?.level ?? "unrated"
+        let presentation = store.conditionPresentation(for: card)
         SectionCard(padding: 16, spacing: 9) {
             HStack {
                 Text("Condition").font(.heading)
                 Spacer()
-                Button(confidence == "unrated" ? "Not rated ›" : "\(confidence.capitalized) confidence ›", action: explain)
+                Button(presentation.confidence == "unrated" ? "Not rated ›" : "\(presentation.confidence.capitalized) confidence ›", action: explain)
                     .buttonStyle(.plain).font(.note.weight(.medium)).foregroundStyle(AppColors.accent)
             }
-            Text(reason)
+            Text(presentation.reason)
                 .font(.reading).fixedSize(horizontal: false, vertical: true)
-            if card.gradeReview?.conflict == true && card.review.source == .owner {
+            if presentation.showConflictWarning {
                 Text("The AI estimate exceeds the scan limit.").font(.note).foregroundStyle(AppColors.warn)
             }
             VStack(spacing: 0) {
-                area("Centering", card.hasCutFlag ? "Paused" : ratios, action: centering)
+                area("Centering", presentation.centering, action: centering)
                     .disabled(card.frontFile.isEmpty || card.hasCutFlag)
-                area("Corners", tips) { inspect(.corners) }
-                area("Edges", card.borderShare.map { "\($0) max border marks" } ?? "Check edges") { inspect(.edges) }
+                rimArea(card.hasLinkedScans(in: store.state.cards) ? "Saved corners" : "Corners", presentation.corners, .corners)
+                rimArea("Edges", presentation.edges, .edges)
                 area("Surface", "Check under light") { inspect(.surface) }
             }
             HStack(spacing: 8) {
-                if card.gradeReview?.action == "verify" { secondaryAction }
+                if presentation.held { secondaryAction(paused: presentation.paused) }
                 if hasScan {
                     Button { inspect(.all) } label: { Text("See findings").frame(maxWidth: .infinity) }
-                        .buttonStyle(card.gradeReview?.action == "verify" ? AppButtonStyle.tonal : .primary)
+                        .buttonStyle(presentation.held ? AppButtonStyle.tonal : .primary)
                 }
-                if card.gradeReview?.action != "verify" { secondaryAction }
+                if !presentation.held { secondaryAction(paused: presentation.paused) }
             }
             .controlSize(.small)
             if !store.connectionStatus.isOnline {
@@ -200,21 +338,27 @@ struct ConditionOverview: View {
         }
     }
 
-    @ViewBuilder private var secondaryAction: some View {
+    @ViewBuilder private func secondaryAction(paused: Bool) -> some View {
         let canMeasure = !card.frontFile.isEmpty && store.connectionStatus.isOnline
-        if let action = card.gradeAction(expanded: false) {
+        if let action = store.gradeAction(for: card, expanded: false) {
             GradeActionButton(action: action, isMeasuring: isMeasuring, perform: perform)
-        } else if canMeasure && !card.hasCutFlag && card.aiGrade.isEmpty &&
+        } else if !store.macReaderOnly && canMeasure && store.canRequestAIGrade(for: card) && !card.hasAIGrade &&
                     store.state.grader != nil && store.state.grader?.reachable != false {
             let grading = store.aiGradingCardIds.contains(card.cardId)
             Button { Task { await store.aiGradeCard(card.cardId) } } label: {
                 Text(grading ? "Grading…" : "Get AI grade").frame(maxWidth: .infinity)
             }
             .buttonStyle(.tonal).disabled(grading)
-        } else {
+        } else if !paused {
             Button(action: ownGrade) { Text("Set my grade").frame(maxWidth: .infinity) }
                 .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
         }
+    }
+
+    private func rimArea(_ name: String, _ detail: String, _ category: FindingCategory) -> some View {
+        let side = card.rimSide(for: category) ?? ""
+        let missing = !side.isEmpty && !card.hasImage(on: side)
+        return area(name, missing ? "No \(side) scan" : detail) { inspect(category) }.disabled(missing)
     }
 
     private func area(_ name: String, _ detail: String, action: @escaping () -> Void) -> some View {
@@ -258,7 +402,8 @@ struct CompareCardsSheet: View {
                         .textFieldStyle(.roundedBorder)
                         .accessibilityLabel("Find a card to compare")
                     let options = matches
-                    if let other = options.first(where: { $0.cardId == otherID }) ?? options.first {
+                    if let card = store.card(withId: card.cardId),
+                       let other = options.first(where: { $0.cardId == otherID }) ?? options.first {
                         Picker("Compare with", selection: Binding(get: { other.cardId }, set: { otherID = $0 })) {
                             ForEach(options.prefix(100)) { c in
                                 Text("\(CardLogic.displayTitle(c)) · \(CardLogic.displaySubtitle(c)) · \(c.cardId)")
@@ -290,18 +435,24 @@ struct CompareCardsSheet: View {
                         .onChange(of: [fronts, backs], initial: true) { _, _ in
                             if !fronts || !backs { back = backs }
                         }
+                        let first = store.compareCardPresentation(for: card)
+                        let second = store.compareCardPresentation(for: other)
                         SectionCard(padding: 14, spacing: 9) {
                             comparison("Card", card.cardId, other.cardId)
-                            comparison("Your grade", card.ownGrade, other.ownGrade)
-                            comparison("AI estimate", card.aiGrade, other.aiGrade)
-                            comparison("Scan limit", card.scanGrade, other.scanGrade)
-                            comparison("Left / right", card.centeringLeftRight, other.centeringLeftRight)
-                            comparison("Top / bottom", card.centeringTopBottom, other.centeringTopBottom)
-                            comparison("Wear (mm)", card.cornerWear, other.cornerWear)
-                            comparison("Raw", quote(card.priceUngraded), quote(other.priceUngraded))
-                            comparison("PSA 8", quote(card.pricePsa8), quote(other.pricePsa8))
-                            comparison("PSA 9", quote(card.pricePsa9), quote(other.pricePsa9))
-                            comparison("PSA 10", quote(card.pricePsa10), quote(other.pricePsa10))
+                            comparison("Your grade", first.ownGrade, second.ownGrade)
+                            comparison("AI estimate", first.aiEstimate, second.aiEstimate)
+                            comparison("Scan limit", first.scanLimit, second.scanLimit)
+                            comparison("Front left / right", first.leftRight, second.leftRight)
+                            comparison("Front top / bottom", first.topBottom, second.topBottom)
+                            comparison("Wear (mm)", first.cornerWear, second.cornerWear)
+                            if !first.measurementsAvailable || !second.measurementsAvailable {
+                                Text("A dash means the current scan doesn’t establish that measurement.")
+                                    .font(.note).foregroundStyle(AppColors.muted)
+                            }
+                            comparison("Raw", first.rawPrice, second.rawPrice)
+                            comparison("PSA 8", first.psa8Price, second.psa8Price)
+                            comparison("PSA 9", first.psa9Price, second.psa9Price)
+                            comparison("PSA 10", first.psa10Price, second.psa10Price)
                         }
                     } else {
                         ContentUnavailableView("No other cards match", systemImage: "rectangle.on.rectangle",

@@ -2,7 +2,9 @@
 
 **Scan. Grade. Organize. Collect.**
 
-CardAtlas is a local-first sports card collection manager for the **web**, **macOS**, **iPhone**, and **iPad**. Photograph a single card, import folders of scans, or feed full stacks through a duplex scanner such as the Epson FastFoto FF-680W. Automatically extract and straighten every card, identify players and sets, measure centring and corner condition, track offline prices and physical storage locations, and plan PSA grading submissions—without cloud lock-in or paid pricing APIs.
+CardAtlas is a local-first sports card collection manager for the **web**, **macOS**, **iPhone**, and **iPad**. Photograph a card or import existing scans, review suggested identities, inspect visible wear, and track guide prices and physical storage locations. Plan grading submissions without paid pricing APIs. Automated condition estimates depend on the available evidence and cannot certify a professional grade.
+
+> **Before using a feeder**, read [Controlled intake](docs/controlled-intake.md) and [Epson handling limits](docs/scanning-and-hardware.md#before-any-feeder-pass). Only inexpensive, flat, undamaged, loose cards of plain, uncoated paper are candidates. Keep all plastic, sleeves, holders, thick stock, coated cards, valuables and questionable media out of the rollers. Use **Photos** or **Folder** instead. Each physical pass needs fresh operator confirmation and continuous supervision.
 
 [Try the Demo](#1-try-the-live-demo-30-seconds-no-hardware) · [Setup](#setup) · [What You Need](#what-you-need-and-whats-optional) · [Architecture](#architecture) · [Documentation](#documentation) · [FAQ](#faq--troubleshooting)
 
@@ -43,17 +45,17 @@ You do **not** need GPUs, AI servers, or a dedicated scanner to use CardAtlas. S
 
 | Setup Tier | Hardware / Services | What Works |
 | --- | --- | --- |
-| **1. Laptop + photos** *(minimum)* | Python 3.10+ and any browser | Perspective cropping, front/back centring & corner wear (`scan_grade`), manual entry, set checklists, offline pricing, storage & pull lists, Grading Center, Boundaries & Defect inspector, undoable Activity history |
+| **1. Laptop + photos** *(minimum)* | Python 3.10+ and any browser | Photo cropping, manual entry, set checklists, offline pricing, storage & pull lists, Grading Center, Boundaries & Defect inspector and undoable Activity history. Physical measurements require suitable scale and visible edges. |
 | **2. + Mac, iPhone or iPad** *(optional)* | macOS 14+ / iOS 17+ | Native SwiftUI apps, guided front/back camera capture with glare/blur checks, Bonjour discovery, and offline **Card Show Mode** (Apple Vision OCR + cached set lists) |
-| **3. + Duplex scanner** *(optional)* | SANE-compatible feeder (e.g. Epson FastFoto FF-680W) | High-speed duplex stack scanning (~0.5 s/card at 300 dpi), calibrated borders, standard vs. vintage mini detection, and A/B calibration |
-| **4. + Local AI servers** *(optional)* | OpenAI-compatible VLM (`vLLM` + `Qwen2.5-VL`) and/or self-trained ordinal grader | Hands-free batch identification in the background and PSA 1–10 probability distributions *(note: pretrained grader weights are private and not distributed in this repo)* |
+| **3. + Duplex scanner** *(optional)* | SANE-compatible feeder, with a current private driver for the FF-680W pilot | Supervised intake, original page retention, checks for missing evidence and separate A/B calibration. The [600 dpi pilot](docs/controlled-intake.md) limits one load to 1, 3, 4, 5 or 10 eligible cards. |
+| **4. + Local AI servers** *(optional)* | OpenAI-compatible VLM (`vLLM` + `Qwen2.5-VL`) and/or self-trained ordinal grader | Background suggestions for identification and grade probabilities on eligible scans. Pretrained grader weights are private and are not distributed in this repo. |
 
 ---
 
 ## Highlights
 
-- **Two-lane background pipeline:** Scanning never waits on AI models. Intake crops and saves cards immediately in the **Scanner lane** while the **Label & score lane** measures condition, identifies cards, looks up local prices, and runs AI grading in the background with automatic retries.
-- **Explainable condition & grading:** Measures front/back centring (including 1975 Topps Mini two-tone and 1971 Topps black borders), corner wear in millimetres, and border marks to compute a deterministic `scan_grade` ceiling, backed by an interactive **Boundaries & Defect** inspector.
+- The **Scanner lane** imports images. The **Label & score lane** runs measurements, identification, local price lookup and eligible AI estimates in the background. A model retry never starts the feeder. Check each physical load before moving to the next one.
+- The **Boundaries & Defect** inspector shows the evidence behind centring, corner wear and border marks. Check which faces and corners were measured before relying on any `scan_grade` ceiling. A clipped or hidden tip remains unknown.
 - **Offline pricing & Grading Center:** Local SQLite pricing (`prices.db`) synced with CSV checklists and guides, outlier protection, expected-value profit ladders, in-hand inspection checklists, postage-splitting submission drafts, and frozen PSA submission/return tracking.
 - **Physical organization & safe recovery:** Track every physical copy across boxes, rows, dividers, and binders; walk pull and return lists; batch-confirm clean matches in **Quick Review**; repair swapped backs; and undo edits, repairs, or bulk deletions from **Activity** history backed by `cards.db`.
 
@@ -147,9 +149,13 @@ card-grading-app --library ./my_cards --lan --no_browser --token "your-secret"
 
 Open `http://localhost:8765`. An empty library opens directly on **Add cards**:
 1. Keep box **`box01`** (or enter a name like `1981-Fleer`).
-2. Choose **Photos** (up to 40 cards / 37 MB per upload), **Folder**, or **Scanner**.
+2. Choose **Photos** (up to 40 cards / 37 MB per upload). Attach the matching back if available. For files on the library computer, use **Folder**. Choose **Loose paper only** if you can verify every card was uncovered when photographed. Otherwise choose **Protected or unsure**.
 3. Select **Add 1 card → Review import** and then the card's picture to inspect corners and enter or confirm details. Browse in **Cards** (use `#58` for exact numbers or `Ryan #58`).
 4. When you are ready for automatic set matching and offline valuations, populate your first set checklist and price guide—see [Populating Checklists & Prices on Day 1](docs/grading-and-pricing.md#populating-checklists--prices-on-day-1).
+
+For [cards in sleeves or holders](docs/user-guide.md#cards-in-sleeves-or-holders), choose **Photos** or **Folder** and select **Protected or unsure** to keep the supplied images and pause automatic grading. Identification and available guide prices can still be reviewed.
+
+**Scanner** offers a supervised **Standard** pass and, on supported systems, a separate [**FF-680W pilot**](docs/controlled-intake.md). A Standard load can continue until the feeder is empty. Use the pilot for a counted trial. If the pilot is unavailable, use existing images or resolve the setup issue before any feed. A successful duplex pass can still miss leading corners. See [how to check both faces and recover saved files](docs/user-guide.md#check-a-duplex-batch).
 
 See the [Collector's User Guide](docs/user-guide.md) for all five views (**Home**, **Add cards**, **Cards**, **Sets**, **Tools**), Quick Review, pull lists, Guided cleanup, scan repair, and undo/recovery.
 
@@ -167,7 +173,7 @@ See the [Mac, iPhone & iPad Guide](docs/apple-apps.md) and [`apple/README.md`](a
 
 ### 4. Self-Hosted Docker Server
 
-Run CardAtlas as an always-on container with SANE bundled (`network_mode: host` lets the container discover Wi-Fi feeders so **Scan feeder** works from any device):
+The container includes SANE. Host networking can expose Wi-Fi scanner discovery to the server. Discovery alone cannot verify the private FF-680W driver or an approved load. Only an operator present at the scanner should confirm a pass.
 
 ```bash
 CARD_LIBRARY_DIR="$PWD/my_cards" \
@@ -188,7 +194,7 @@ Run any command with `--help` for all flags.
 | Command | Purpose |
 | --- | --- |
 | `card-grading-app` | Launch the local HTTP server & web UI (`--library`, `--lan`, `--token`, `--url`, `--grader-url`) |
-| `card-grading-scan` | Scan from a SANE duplex feeder or import `--from_folder` into a library |
+| `card-grading-scan` | Import `--from_folder` images, adding `--protected` for plastic. [Standard feeder use](docs/scanning-and-hardware.md#duplex-feeder-scanning--card-extraction) requires a fresh `--confirm-loose` for one supervised pass. |
 | `card-grading-identify` | Identify cards and orient scans using an OpenAI-compatible VLM server |
 | `card-grading-sets` | Inspect set completion, missing cards, and add sets to `checklist.csv` / `price_guide.csv` |
 | `card-grading-prices` | Apply local `prices.db` / `price_guide.csv`, import SportsCardsPro CSVs, or sync via optional PriceCharting token |
@@ -208,7 +214,8 @@ Browse the full [Documentation Index](docs/README.md) or jump directly to a guid
 | --- | --- |
 | **[Collector's User Guide](docs/user-guide.md)** | First-card walkthrough, two-lane pipeline, Web UI views & shortcuts, Review inbox, Import summaries, Quick Review, storage & pull lists, Guided cleanup, Scan repair, Activity & undo |
 | **[Mac, iPhone & iPad Apps](docs/apple-apps.md)** | Building `CardAtlas.app` & Xcode iOS app, guided camera capture, offline Card Show Mode, upload queue, and 1,047-card Apple Vision benchmark |
-| **[Scanning & Hardware](docs/scanning-and-hardware.md)** | Duplex feeder setup (FF-680W), folder import, sleeve extraction, `Calibrate Scanner.command` A/B calibration, and experimental FF-680W driver ([`drivers/ff680w/`](drivers/ff680w/README.md)) |
+| **[Scanning & Hardware](docs/scanning-and-hardware.md)** | Suitable media, protected imports, original files, saved-load recovery, separate A/B calibration and the [private driver](drivers/ff680w/README.md) |
+| **[Controlled intake](docs/controlled-intake.md)** | Supervised FF-680W pilot, per-pass confirmation, physical counts and selective rescans |
 | **[Identification, Grading & Pricing](docs/grading-and-pricing.md)** | Day-1 checklists & prices, VLM reader (`vLLM` / `Qwen2.5-VL`), AI grader notes, `scan_grade` & centring rules, confidence, Rescan Center, Grading Center & PSA returns, `settings.json`, and `cards.csv` schema |
 | **[Inspection & Diagnostics Workbench](docs/inspection-and-diagnostics.md)** | Outline view, Corner workbench & straightening, Defect overlays, and offline audit CLIs (sensitivity, edge recovery, print frame, severity, black borders, lines, texture, shading, consistency, calibration) |
 | **[Development, Testing & Deployment](docs/development.md)** | Backend/web/Swift architecture, `scripts/check.py`, browser harness & Chromium screenshot tests, Swift contract checks, Docker deployment, and CI jobs |

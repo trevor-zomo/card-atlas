@@ -80,9 +80,6 @@ struct RootNavigationView: View {
                         initialCardId: card.cardId,
                         cardIds: ids.contains(card.cardId) ? ids : [card.cardId]
                     )
-                },
-                onUploadNewCard: { front, back in
-                    await store.keepCardShowPhoto(front: front, back: back)
                 }
             )
             .navigationTitle("Card Show Mode")
@@ -161,15 +158,16 @@ struct RootNavigationView: View {
                     Button {
                         showSubmissionQueue = true
                     } label: {
+                        let queue = store.submissionSummary
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.seal")
                                 .foregroundStyle(AppColors.accent)
                                 .frame(width: 20)
                             Text("To send to PSA")
                             Spacer()
-                            Text("\(store.submissionCount)")
-                                .font(.fine.monospacedDigit().weight(store.submissionCount > 0 ? .semibold : .regular))
-                                .foregroundStyle(store.submissionCount > 0 ? AppColors.accent : AppColors.muted)
+                            Text("\(queue.cardCount)")
+                                .font(.fine.monospacedDigit().weight(queue.cardCount > 0 ? .semibold : .regular))
+                                .foregroundStyle(queue.cardCount > 0 ? AppColors.accent : (queue.status == .reviewRequired ? AppColors.warn : AppColors.muted))
                         }
                     }
                     .buttonStyle(.plain)
@@ -226,7 +224,7 @@ struct RootNavigationView: View {
             .navigationSplitViewColumnWidth(min: 215, ideal: 240, max: 290)
         } detail: {
             VStack(spacing: 0) {
-                if !store.connectionStatus.isOnline {
+                if !store.connectionStatus.isOnline || store.offlineCopyUnavailable {
                     offlineBanner
                 }
                 ActivityStripView(horizontalPadding: 16, openCard: openAddedCard)
@@ -251,11 +249,12 @@ struct RootNavigationView: View {
                     Button {
                         showSubmissionQueue = true
                     } label: {
+                        let queue = store.submissionSummary
                         PillBadge(
-                            text: store.submissionCount > 0
-                                ? "PSA queue (\(store.submissionCount))"
-                                : "PSA queue",
-                            tone: store.submissionCount > 0 ? .accent : .neutral,
+                            text: queue.cardCount > 0
+                                ? "PSA queue (\(queue.cardCount))"
+                                : (queue.status == .reviewRequired ? "Review PSA queue" : "PSA queue"),
+                            tone: queue.cardCount > 0 ? .accent : (queue.status == .reviewRequired ? .warn : .neutral),
                             systemImage: "checkmark.seal"
                         )
                     }
@@ -364,7 +363,7 @@ struct RootNavigationView: View {
     private func iosTabWrap<Content: View>(_ tab: AppTab, @ViewBuilder content: () -> Content) -> some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if !store.connectionStatus.isOnline {
+                if !store.connectionStatus.isOnline || store.offlineCopyUnavailable {
                     offlineBanner
                 }
                 ActivityStripView(horizontalPadding: 12, openCard: openAddedCard)
@@ -389,19 +388,20 @@ struct RootNavigationView: View {
                     .accessibilityLabel(store.connectionStatus.isOnline ? "Connected to the server" : "Offline")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    let queue = store.submissionSummary
                     Button {
                         showSubmissionQueue = true
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: store.submissionCount > 0 ? "checkmark.seal.fill" : "checkmark.seal")
-                            if store.submissionCount > 0 {
-                                Text("\(store.submissionCount)")
+                            Image(systemName: queue.cardCount > 0 ? "checkmark.seal.fill" : "checkmark.seal")
+                            if queue.cardCount > 0 {
+                                Text("\(queue.cardCount)")
                                     .font(.fine.weight(.bold).monospacedDigit())
                             }
                         }
-                        .foregroundStyle(store.submissionCount > 0 ? AppColors.accent : .primary)
+                        .foregroundStyle(queue.cardCount > 0 ? AppColors.accent : (queue.status == .reviewRequired ? AppColors.warn : .primary))
                     }
-                    .tint(store.submissionCount > 0 ? AppColors.accent : .primary)
+                    .tint(queue.cardCount > 0 ? AppColors.accent : (queue.status == .reviewRequired ? AppColors.warn : .primary))
                     .accessibilityLabel("PSA submission queue")
 
                     Button {
@@ -445,13 +445,19 @@ struct RootNavigationView: View {
 
     private var offlineBanner: some View {
         HStack(spacing: 8) {
-            Image(systemName: "wifi.slash")
+            Image(systemName: store.offlineCopyUnavailable ? "exclamationmark.triangle" : "wifi.slash")
                 .foregroundStyle(AppColors.warn)
             VStack(alignment: .leading, spacing: 1) {
-                Text(store.connectionStatus == .connecting ? "Connecting to your library…"
-                    : (store.lastSyncedAt == nil ? "Connect to load your library" : "Offline · Showing your saved library"))
-                    .font(.note.weight(.semibold))
-                if let synced = store.lastSyncedAt {
+                if store.offlineCopyUnavailable {
+                    Text(store.connectionStatus.isOnline ? "Offline copy unavailable" : "Offline · Saved copy unavailable")
+                        .font(.note.weight(.semibold))
+                    Text(store.offlineCopyAdvice).font(.fine).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(store.connectionStatus == .connecting ? "Connecting to your library…"
+                        : (store.lastSyncedAt == nil ? "Connect to load your library" : "Offline · Showing your saved library"))
+                        .font(.note.weight(.semibold))
+                }
+                if let synced = store.lastSyncedAt, !store.offlineCopyUnavailable {
                     Text("Fetched \(synced.formatted(date: .abbreviated, time: .shortened))")
                         .font(.fine)
                         .foregroundStyle(AppColors.muted)

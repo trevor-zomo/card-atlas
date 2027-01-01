@@ -4,7 +4,360 @@ import UniformTypeIdentifiers
 
 #if os(macOS)
 import AppKit
+
+/// A menu command may run without an open Add cards window. Cancel is the default response.
+@MainActor
+func confirmFeederFromMenu(_ store: AppStore) {
+    guard let review = store.reviewFeeder() else { return }
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = review.title
+    alert.informativeText = review.message
+    alert.addButton(withTitle: "Cancel")
+    alert.addButton(withTitle: "I confirm, scan once").keyEquivalent = ""
+    guard alert.runModal() == .alertSecondButtonReturn else { return }
+    Task { await store.startScan(confirmed: review) }
+}
 #endif
+
+/// The only positive button submits the frozen pass. Cancel and dismissal discard it.
+struct FeederButton<Label: View>: View {
+    @EnvironmentObject private var store: AppStore
+    @State private var review: FeederReview?
+    let purpose: FeederPurpose
+    let submit: (FeederReview) -> Void
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        Button { review = store.reviewFeeder(purpose) } label: { label() }
+            .disabled(!store.canReviewFeeder(purpose))
+            .confirmationDialog(review?.title ?? "Confirm this feeder pass", isPresented: Binding(
+                get: { review != nil }, set: { if !$0 { review = nil } }
+            ), titleVisibility: .visible, presenting: review) { pass in
+                Button("I confirm, scan once", role: .destructive) { submit(pass) }
+                Button("Cancel", role: .cancel) {}
+            } message: { pass in
+                Text(pass.message)
+            }
+    }
+}
+
+/// Discovery contacts hardware only when the operator presses the button. Both Add cards
+/// and guided rescans use the same device and capability checks.
+struct ScannerSelection: View {
+    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Feeder profile", selection: $store.feederProfile) {
+                Text("Standard").tag(FeederProfile.standard)
+                Text("FF-680W pilot").tag(FeederProfile.ff680w)
+            }
+            .pickerStyle(.segmented)
+            .disabled(store.isLoadingScanners || store.isSubmittingFeeder)
+            HStack {
+                Text(store.isLoadingScanners ? "Checking scanners…" :
+                    store.scannersLoaded ? "Scanner selection" : "Find scanners connected to \(store.serverName).")
+                Spacer()
+                Button(store.scannersLoaded ? "Find again" : "Find scanners") {
+                    Task { await store.loadScanners(notify: true) }
+                }
+                .buttonStyle(.tonal)
+                .controlSize(.small)
+                .disabled(!store.canFindScanners)
+            }
+            if !store.scannerNotice.isEmpty {
+                Text(store.scannerNotice).foregroundStyle(AppColors.warn)
+            } else if store.scannersLoaded && !store.isLoadingScanners {
+                if store.feederProfile == .ff680w {
+                    pilotScanner
+                } else if store.scanners.isEmpty {
+                    Text("No scanner found. Check the USB or network connection.").foregroundStyle(AppColors.muted)
+                } else {
+                    standardScanner
+                }
+            }
+        }
+        .font(.note)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var standardScanner: some View {
+        let preferred = store.scanners.filter(\.preferred)
+        let missing = !store.selectedDevice.isEmpty && !store.scanners.contains { $0.device == store.selectedDevice }
+        Picker("Scanner", selection: $store.selectedDevice) {
+            Text(preferred.count == 1 ? "Default · \(preferred[0].label)" : "Choose a scanner…").tag("")
+            if missing { Text("Unavailable · \(store.selectedDevice)").tag(store.selectedDevice) }
+            ForEach(store.scanners) { scanner in
+                Text("\(scanner.label) · \(scanner.device)").tag(scanner.device)
+            }
+        }.pickerStyle(.menu)
+        if missing {
+            Text("The selected scanner is missing. Choose a listed device.").foregroundStyle(AppColors.warn)
+        }
+    }
+
+    @ViewBuilder private var pilotScanner: some View {
+        if store.pilotScanners.isEmpty {
+            Text("No compatible Epson device found. Check the USB or network connection.")
+        } else if !store.ff680wPilotAvailable {
+            Text("Pilot support could not be verified on this server. This pass is blocked.")
+                .foregroundStyle(AppColors.warn)
+        } else {
+            Picker("Pilot scanner", selection: $store.pilotDevice) {
+                Text("Choose a device…").tag("")
+                ForEach(store.pilotScanners) { scanner in
+                    Text("\(scanner.label) · \(scanner.device)").tag(scanner.device)
+                }
+            }.pickerStyle(.menu)
+        }
+    }
+}
+
+/// Both summaries include every saved load, even if an interrupted one falls below the preview.
+struct SavedLoadSummary: View {
+    let scans: [FailedScan]
+
+    var body: some View {
+        Text(scans.count == 1 ? "1 saved load" : "\(scans.count) saved loads").font(.item.bold())
+        if scans.count > 1 {
+            Text(FailedScan.pageSummary(for: scans)).font(.note)
+        }
+        ForEach(scans.prefix(3)) { item in
+            Text("\(item.name) · \(item.pageSummary)").font(.note)
+        }
+        if scans.count > 3 {
+            Text("See all saved files in Add cards → Saved scans.").font(.note)
+        }
+        let held = scans.first(where: { $0.reviewRequired == true }) ?? scans.first(where: { !$0.canProcessFiles })
+        if let warning = held?.transferWarning {
+            Text(warning).font(.note).foregroundStyle(AppColors.warn)
+        }
+    }
+}
+
+struct FeederCheckPanel: View {
+    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        SectionCard(tone: .warn) {
+            Text("Check the last feeder pass").font(.heading)
+            Text("The scanner may have taken cards. \(FeederReview.recoveryAdvice)").font(.note)
+            if store.feederCheckComplete {
+                if let job = store.jobs.scan, let row = Activity.scannerRow(job: job) {
+                    Text("Job \(job.number) · \(row.title)").font(.note.weight(.medium))
+                    if !row.detail.isEmpty { Text(row.detail).font(.note) }
+                } else {
+                    Text("No scanner job reported.").font(.note)
+                }
+                SavedLoadSummary(scans: store.state.failedScans)
+                Text("Check the library for cards already added.").font(.note)
+                Button("I checked jobs and saved scans") { store.acknowledgeFeederCheck() }
+                    .buttonStyle(.tonal)
+                    .disabled(!store.connectionStatus.isOnline || store.isScanLaneBusy || store.pollDisconnected)
+            } else if store.isScanLaneBusy {
+                Text("The scanner job is still open. Check its status before continuing.").font(.note)
+            }
+            Button(store.isCheckingFeeder ? "Checking…" : "Check jobs and saved scans") {
+                Task {
+                    if !store.connectionStatus.isOnline { await store.refresh() }
+                    await store.checkFeederStatus()
+                }
+            }
+            .buttonStyle(.tonal)
+            .disabled(store.isCheckingFeeder)
+        }
+    }
+}
+
+private struct SavedPilotReportView: View {
+    @EnvironmentObject private var store: AppStore
+    let report: SavedPilotInspection
+    @State private var comparison: SavedPilotComparison?
+    @State private var comparing = false
+    @State private var failed = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            CollectionHeader(title: comparison == nil ? "FF-680W positions" : "Compare cards")
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    Text(report.name).font(.heading)
+                    if let draft = Binding($comparison) {
+                        SavedPilotCards(report: report, draft: draft)
+                    } else {
+                        positionCheck
+                    }
+                }
+                .font(.reading).frame(maxWidth: 680).frame(maxWidth: .infinity).padding(16)
+            }
+        }
+        .background(AppColors.pageBackground)
+        .onDisappear { store.endSavedPilotReview(report) }
+        #if os(macOS)
+        .frame(minWidth: 460, idealWidth: 560, minHeight: 460, idealHeight: 650)
+        #endif
+    }
+
+    @ViewBuilder private var positionCheck: some View {
+        Text("Verified file pairs · \(report.verifiedPositions.count) of \(report.expectedPositions)")
+            .font(.item.weight(.semibold))
+        Text("\(report.unassigned) unassigned \(report.unassigned == 1 ? "fragment" : "fragments")")
+            .font(.note).foregroundStyle(AppColors.muted)
+        if let reason = report.recoveryIssue {
+            NoticeBanner(text: "Addition blocked. \(FeederReview.displayAdvice(reason)) Keep the cards in order.", tone: .warn)
+        } else {
+            Text("This check only verifies files and receipts. Keep the cards in order and compare both sides by hand.")
+        }
+        Text("Keep the original files and receipt together. Don’t feed these cards again.")
+            .foregroundStyle(AppColors.warn)
+        if comparing {
+            ProgressView("Checking saved images…")
+        } else if failed {
+            NoticeBanner(text: "Couldn’t verify the images. Close this check and review Saved scans.", tone: .warn)
+        } else if store.canCompareSavedPilot(report) {
+            Button("Compare cards") {
+                comparing = true
+                Task {
+                    comparison = await store.compareSavedPilot(report)
+                    failed = comparison == nil
+                    comparing = false
+                }
+            }
+            .buttonStyle(.tonal(.accent))
+        }
+        if let issue = report.issue {
+            SectionCard(tone: .warn) {
+                Text("Receipt issue").font(.item.bold())
+                Text(FeederReview.displayAdvice(issue)).font(.note)
+            }
+        }
+        ForEach(report.positions, id: \.position) { pair in
+            SectionCard(padding: 14) {
+                FlowLayout(spacing: 8) {
+                    Text("Position \(pair.position)").font(.heading)
+                    if pair.verified { PillBadge(text: "Verified file pair", tone: .accent) }
+                }
+                ForEach(pair.pages, id: \.page) { page in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Page \(page.page) · \(page.status.rawValue.capitalized)")
+                            .font(.item.weight(.medium))
+                            .foregroundStyle(pair.verified ? AppColors.ink : AppColors.warn)
+                        if page.status == .failed || page.status == .blocked,
+                           let reason = page.reason, reason != report.issue {
+                            Text(FeederReview.displayAdvice(reason)).font(.note).foregroundStyle(AppColors.muted)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct SavedPilotCards: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    let report: SavedPilotInspection
+    @Binding var draft: SavedPilotComparison
+    @State private var adding = false
+
+    private var outside: String {
+        let count = report.expectedPositions - report.verifiedPrefix
+        return "\(count) \(count == 1 ? "position stays" : "positions stay") outside the library."
+    }
+
+    var body: some View {
+        if !adding && !store.isCurrentComparison(draft, for: report) {
+            NoticeBanner(text: "This review is out of date. Close it and check positions again.", tone: .warn)
+        } else if let ids = draft.addedIDs {
+            NoticeBanner(text: "Already added \(Activity.cards(ids.count)). \(outside)", tone: .accent)
+            Text(ids.joined(separator: " · ")).textSelection(.enabled)
+        } else {
+            Text("Count the cards by hand and check the original order against Import history. Stop if the count differs, a card is protected or you’re unsure. Don’t feed these cards again.")
+                .foregroundStyle(AppColors.warn)
+            Text("Match both pages by hand. Tap an image to enlarge it, choose the front and turn each side upright.")
+            ForEach(draft.positions, id: \.position) { slot in
+                SectionCard(padding: 14) {
+                    Text("Position \(slot.position) of \(report.expectedPositions)").font(.heading)
+                    if slot.status == .pair {
+                        HStack(alignment: .top, spacing: 10) {
+                            ForEach(slot.pages, id: \.page) { page in
+                                pageControls(page, in: slot)
+                            }
+                        }
+                    } else {
+                        Text(slot.status == .missing ? "No pages saved. Keep this card separate." :
+                            "Incomplete pair. Keep this card separate.").foregroundStyle(AppColors.muted)
+                    }
+                    Toggle(isOn: Binding(get: { slot.confirmed }, set: { draft.confirm($0, at: slot.position) })) {
+                        Text(slot.status == .pair
+                             ? "I have this loose card in hand. Both pages match it, the front is correct, both sides are upright and this card has no prior library association."
+                             : "I have this loose card in hand and checked it has no prior library association.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .tint(AppColors.accentFill).disabled(!slot.canConfirm)
+                }
+                .disabled(adding)
+            }
+            Text("\(draft.positions.filter(\.confirmed).count) of \(report.expectedPositions) checked. \(outside)")
+            Button(adding ? "Adding…" : "Add \(Activity.cards(report.verifiedPrefix))") {
+                guard !adding, store.canAddSavedPairs(draft, for: report) else { return }
+                adding = true
+                let confirmed = draft
+                Task {
+                    await store.addSavedPairs(confirmed, for: report)
+                    dismiss()
+                }
+            }
+            .buttonStyle(.primary)
+            .disabled(adding || !store.canAddSavedPairs(draft, for: report))
+        }
+    }
+
+    private func pageControls(_ page: SavedPilotComparison.Page, in slot: SavedPilotComparison.Position) -> some View {
+        let front = slot.frontPage == page.page
+        let role = slot.frontPage == nil ? "" : (front ? " · Front" : " · Back")
+        return VStack(spacing: 8) {
+            Text("Page \(page.page)\(role)").font(.item.bold())
+            SavedPilotImage(page: page)
+            Button(front ? "Front" : "Set front") { draft.setFront(page.page, at: slot.position) }
+                .accessibilityLabel("Set page \(page.page) as front")
+                .disabled(front)
+            Button("90°", systemImage: "rotate.right") { draft.rotate(page.page, at: slot.position) }
+                .accessibilityLabel("Rotate page \(page.page) clockwise by 90 degrees")
+                .accessibilityValue("\(page.rotation) degrees")
+        }
+        .buttonStyle(.tonal)
+    }
+}
+
+private struct SavedPilotImage: View {
+    let page: SavedPilotComparison.Page
+    @State private var enlarged = false
+
+    private var image: some View {
+        Image(decorative: page.image, scale: 1).resizable().scaledToFit()
+            .rotationEffect(.degrees(Double(page.rotation)))
+    }
+
+    var body: some View {
+        Button { enlarged = true } label: {
+            Color.clear.aspectRatio(1, contentMode: .fit).overlay { image }
+                .background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Enlarge page \(page.page)")
+        .sheet(isPresented: $enlarged) {
+            VStack {
+                CollectionHeader(title: "Page \(page.page)")
+                Color.clear.aspectRatio(1, contentMode: .fit).overlay { image }
+            }
+            #if os(macOS)
+            .frame(minWidth: 500, idealWidth: 680, minHeight: 580, idealHeight: 760)
+            #endif
+        }
+    }
+}
 
 struct ScanView: View {
     @EnvironmentObject private var store: AppStore
@@ -15,26 +368,31 @@ struct ScanView: View {
     @State private var optionsExpanded: Bool = false
     @State private var collectionPage: CollectionPage?
     @StateObject private var reviewer = PhotoCheckController()
+    @State private var enteredFolder: FolderSelection?
+    @State private var importingFolder = false
     #if os(macOS)
     @State private var isDropTargeted = false
-    @State private var chosenFolder: URL?
+    @State private var chosenFolder: FolderSelection?
     @State private var dropError: String?
     #endif
-    @State private var confirmingDiscardId: String?
+    @State private var confirmingDiscard: (scan: FailedScan, source: String)?
+    @State private var inspection: SavedPilotInspection?
     @State private var isMarkingAside: Bool = false
     @State private var closerLookExpanded: Bool = false
     @State private var asideExpanded = false
     private static let stackPreview = 6
     #if os(iOS)
-    @State private var showCaptureSheet: Bool = false
+    @State private var photoDraft: CaptureDraft?
     #endif
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if store.needsFeederCheck { FeederCheckPanel() }
+                if !store.state.failedScans.isEmpty { failedScansCard }
+                if !store.state.setAsideScans.isEmpty { retainedScansCard }
                 if !store.waitingCaptures.isEmpty { waitingCapturesCard }
                 scanControlCard
-                if !store.state.failedScans.isEmpty { failedScansCard }
                 let recent = store.lastLoadCards
                 if let newest = recent.first { lastLoadCard(recent, newest: newest) }
                 if store.state.rescanCenter?.isEmpty == false || store.state.rescanSession != nil { RescanCenterLink() }
@@ -49,18 +407,34 @@ struct ScanView: View {
         }
         .background(AppColors.pageBackground)
         .photoChecks(reviewer)
+        .onChange(of: store.protectedFolder) {
+            // Another selection or window may invalidate, but never supply, an answer here.
+            if enteredFolder?.handling?.protects != store.protectedFolder { enteredFolder?.handling = nil }
+            #if os(macOS)
+            if chosenFolder?.handling?.protects != store.protectedFolder { chosenFolder?.handling = nil }
+            #endif
+        }
+        .onChange(of: store.state.failedScans) {
+            confirmingDiscard = nil
+            inspection = nil
+        }
+        .onChange(of: store.collectionSource) {
+            confirmingDiscard = nil
+            inspection = nil
+        }
+        .onChange(of: store.connectionStatus.isOnline) { if !store.connectionStatus.isOnline { inspection = nil } }
+        .onChange(of: store.pollDisconnected) { if store.pollDisconnected { inspection = nil } }
+        .onChange(of: store.isScanLaneBusy) { if store.isScanLaneBusy { inspection = nil } }
+        .sheet(item: $inspection) { SavedPilotReportView(report: $0) }
         .sheet(item: $collectionPage) { $0 }
         .onAppear {
             // A first-time user can save a photo even while the initial connection is pending.
             if store.scanBatch.isEmpty { store.scanBatch = store.batches.last ?? "box01" }
         }
-        .refreshable {
-            await store.refresh()
-            await store.loadScanners(notify: false)
-        }
+        .refreshable { await store.refresh() }
         #if os(iOS)
-        .sheet(isPresented: $showCaptureSheet) {
-            CardCaptureSheet()
+        .sheet(item: $photoDraft) { draft in
+            CardCaptureSheet(draft: draft)
                 .tint(AppColors.accent)
         }
         #endif
@@ -156,22 +530,28 @@ struct ScanView: View {
             BoxNameHelp(name: $store.scanBatch)
 
             if let id = store.preparedRescanID {
+                let selected = store.card(withId: id)
+                let blockedReason = selected.flatMap { store.rescanBlockReason(for: $0) }
                 HStack {
-                    let selected = store.card(withId: id)
-                    let name = [selected.map(CardLogic.displayTitle) ?? "", selected?.copyLabel ?? "", id]
-                        .filter { !$0.isEmpty }.joined(separator: " · ")
-                    Text("Rescan \(name). Include both sides of this card only. Feed the opposite edge first if using a scanner.")
-                        .font(.note).fixedSize(horizontal: false, vertical: true)
+                    if let blockedReason {
+                        Text(blockedReason)
+                            .font(.note).foregroundStyle(AppColors.warn).fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        let name = [selected.map(CardLogic.displayTitle) ?? "", selected?.copyLabel ?? "", id]
+                            .filter { !$0.isEmpty }.joined(separator: " · ")
+                        Text("Rescan \(name). Include both sides of this card only. Use photos or files for valuable cards.")
+                            .font(.note).fixedSize(horizontal: false, vertical: true)
+                    }
                     Spacer()
                     Button("Cancel") { store.scanSecondLook = false }.buttonStyle(.tonal)
                 }
                 .padding(12)
-                .background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+                .background(blockedReason == nil ? AppColors.accentSoft : AppColors.warnSoft, in: RoundedRectangle(cornerRadius: 12))
             }
 
             #if os(iOS)
             Button {
-                showCaptureSheet = true
+                photoDraft = store.captureDraft(secondLook: store.scanSecondLook)
             } label: {
                 Label("Camera or Photos", systemImage: "camera.viewfinder")
                     .frame(maxWidth: .infinity)
@@ -185,11 +565,14 @@ struct ScanView: View {
             }
             #endif
 
+            if store.connectionStatus.isOnline && store.state.scanner {
+                feederOptions
+            }
             if store.connectionStatus.isOnline && store.scannerAvailable {
-                Button {
-                    Task { await store.startScan() }
+                FeederButton(purpose: .stack) { pass in
+                    Task { await store.startScan(confirmed: pass) }
                 } label: {
-                    Label(store.isScanLaneBusy ? "Scanning…" : "Scan feeder", systemImage: "scanner")
+                    Label(store.isScanLaneBusy ? "Scanning…" : "Review feeder pass…", systemImage: "scanner")
                         .frame(maxWidth: .infinity)
                 }
                 #if os(iOS)
@@ -198,9 +581,6 @@ struct ScanView: View {
                 .buttonStyle(.primary)
                 #endif
                 .controlSize(.large)
-                .disabled(!store.canScan || store.isLoadingScanners)
-
-                nextStackLine
                 #if os(macOS)
                 cardShowButton
                 #endif
@@ -210,31 +590,18 @@ struct ScanView: View {
             if store.connectionStatus.isOnline { macDropZone }
             #endif
 
-            if store.connectionStatus.isOnline && store.state.scanner && !store.scannerAvailable {
-                HStack {
-                    Text(store.isLoadingScanners ? "Checking for a scanner…" :
-                        (store.scanners.isEmpty ? "No scanner found. Connect the feeder and try again."
-                            : "Select a scanner in Scan options below."))
-                        .font(.note)
-                        .foregroundStyle(AppColors.muted)
-                    Spacer()
-                    Button(store.isLoadingScanners ? "Looking…" : "Find scanner") {
-                        Task { await store.loadScanners(notify: true) }
-                    }
-                    .buttonStyle(.tonal)
-                    .controlSize(.small)
-                    .disabled(store.isLoadingScanners)
-                }
-            }
-
             // What the next scan goes by, in a word each
             FlowLayout(spacing: 6) {
-                if store.connectionStatus.isOnline && store.scannerAvailable && !store.selectedDevice.isEmpty {
-                    PillBadge(text: store.selectedDevice, tone: .neutral, systemImage: "scanner", compact: true)
-                } else if store.connectionStatus.isOnline && store.scannersLoaded && store.scannerAvailable {
-                    PillBadge(text: "Card scanner ready", tone: .good, systemImage: "checkmark.circle.fill", compact: true)
+                if store.feederProfile == .ff680w {
+                    if store.connectionStatus.isOnline && !store.pilotDevice.isEmpty {
+                        PillBadge(text: store.pilotDevice, tone: .neutral, systemImage: "scanner", compact: true)
+                    }
+                } else if store.connectionStatus.isOnline && store.scannerAvailable, let device = store.standardScanner?.device {
+                    PillBadge(text: device, tone: .neutral, systemImage: "scanner", compact: true)
                 }
-                if store.connectionStatus.isOnline {
+                if store.connectionStatus.isOnline && store.macReaderOnly {
+                    PillBadge(text: "Mac reader only", tone: .neutral, systemImage: "desktopcomputer", compact: true)
+                } else if store.connectionStatus.isOnline {
                     PillBadge(
                         text: store.state.settings.auto ? "Automatic identification and grading on" : "Automatic identification and grading off",
                         tone: .neutral,
@@ -251,10 +618,10 @@ struct ScanView: View {
                 if store.scanSecondLook {
                     PillBadge(text: "Second look", tone: .warn, systemImage: "arrow.triangle.2.circlepath", compact: true)
                 }
-                if store.scanFullArea {
+                if store.feederProfile == .standard && store.scanFullArea {
                     PillBadge(text: "Full scan area", tone: .neutral, compact: true)
                 }
-                if store.scanSingleSided {
+                if store.feederProfile == .standard && store.scanSingleSided {
                     PillBadge(text: "Fronts only", tone: .neutral, compact: true)
                 }
                 if store.scanFlip {
@@ -268,61 +635,31 @@ struct ScanView: View {
 
             DisclosureGroup(isExpanded: $optionsExpanded) {
                 VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Resolution")
-                            .font(.note.weight(.semibold))
-                            .foregroundStyle(AppColors.muted)
-                        if store.preparedRescanID != nil {
-                            Text("600 dpi for this scan. Your usual resolution is \(store.scanResolution) dpi.")
-                                .font(.note)
-                        } else {
-                            Picker("Resolution", selection: $store.scanResolution) {
-                                Text("300 dpi \u{2014} fast").tag(300)
-                                Text("600 dpi \u{2014} sharp corners").tag(600)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                        }
+                    if store.feederProfile == .standard {
+                        standardOptions
+                        Divider()
                     }
-
-                    HStack(alignment: .bottom, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Scanner")
-                                .font(.note.weight(.semibold))
-                                .foregroundStyle(AppColors.muted)
-                            Picker("Scanner", selection: $store.selectedDevice) {
-                                Text("The card scanner (found by itself)").tag("")
-                                ForEach(store.scanners) { scanner in
-                                    Text(scanner.label + (scanner.preferred ? " (card scanner)" : ""))
-                                        .tag(scanner.device)
-                                }
-                            }
-                            .labelsHidden()
-                        }
-                        Spacer(minLength: 0)
-                        Button(store.isLoadingScanners ? "Looking\u{2026}" : "Look again") {
-                            Task { await store.loadScanners(notify: true) }
-                        }
-                        .buttonStyle(.tonal)
-                        .controlSize(.small)
-                        .disabled(store.isLoadingScanners || !store.connectionStatus.isOnline || !store.state.scanner)
-                    }
-
-                    Divider()
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("After a scan")
                             .font(.note.weight(.semibold))
                             .foregroundStyle(AppColors.muted)
-                        optionToggle(
-                            "Label and score new cards automatically",
-                            note: "New cards are measured, read, priced and AI graded behind the scenes, and the ones to set aside are listed. Off, they are only measured until you run it from Tools.",
-                            isOn: Binding(
-                                get: { store.state.settings.auto },
-                                set: { newValue in Task { await store.updateSetting("auto", value: newValue) } }
+                        if !store.macReaderOnly {
+                            optionToggle(
+                                "Label and score new cards automatically",
+                                note: "New cards are measured, read, priced and AI graded behind the scenes, and the ones to set aside are listed. Off, they are only measured until you run it from Tools.",
+                                isOn: Binding(
+                                    get: { store.state.settings.auto },
+                                    set: { newValue in Task { await store.updateSetting("auto", value: newValue) } }
+                                )
                             )
-                        )
-                        .disabled(!store.connectionStatus.isOnline)
+                            .disabled(!store.connectionStatus.isOnline)
+                        } else {
+                            Text("Mac reader only. Eligible cards are measured after import. Choose Identify cards in Tools to read saved pairs and check prices.")
+                                .font(.note)
+                                .foregroundStyle(AppColors.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         optionToggle(
                             "Notify when cards should be set aside",
                             note: "A notification on the Mac that runs the server. A server on a NAS shows none.",
@@ -340,14 +677,19 @@ struct ScanView: View {
                         Text("This scan")
                             .font(.note.weight(.semibold))
                             .foregroundStyle(AppColors.muted)
-                        optionToggle("Full scan area", note: "For sleeved or oversized cards.", isOn: $store.scanFullArea)
+                        if store.feederProfile == .standard {
+                            optionToggle("Full scan area", note: "For oversized paper cards. Use saved images for protected cards.", isOn: $store.scanFullArea)
+                        }
                         optionToggle("Flip fronts", note: "When the fronts come out upside down.", isOn: $store.scanFlip)
                         optionToggle(
                             "Second look",
                             note: "Match these scans to existing cards. Check uncertain matches in Rescan Center.",
-                            isOn: $store.scanSecondLook
+                            isOn: folderSetting($store.scanSecondLook, option: \.secondLook)
                         )
-                        optionToggle("Fronts only", note: "Scan one side of each card.", isOn: $store.scanSingleSided)
+                        .disabled(store.protectedFolder && !store.scanSecondLook)
+                        optionToggle(store.feederProfile == .ff680w ? "Folder imports · fronts only" : "Fronts only",
+                                     note: store.feederProfile == .ff680w ? "Pilot passes always scan both sides." : "Use one side of each card.",
+                                     isOn: $store.scanSingleSided)
                             .disabled(store.preparedRescanID != nil)
                     }
 
@@ -358,7 +700,14 @@ struct ScanView: View {
                             .font(.note.weight(.semibold))
                             .foregroundStyle(AppColors.muted)
                         HStack(spacing: 8) {
-                            TextField("~/Pictures/FastFoto", text: $store.importFolder)
+                            TextField("~/Pictures/FastFoto", text: Binding(
+                                get: { enteredFolder?.path ?? store.importFolder },
+                                set: { path in
+                                    guard !folderBusy else { return }
+                                    let draft = enteredFolder.flatMap { $0.path.isEmpty ? nil : $0.draft } ?? store.folderDraft
+                                    enteredFolder = FolderSelection(path: path, draft: draft)
+                                }
+                            ))
                                 .fieldSurface()
                                 #if os(iOS)
                                 .textInputAutocapitalization(.never)
@@ -366,25 +715,28 @@ struct ScanView: View {
                                 #endif
                             #if os(macOS)
                             Button("Choose\u{2026}") {
+                                let draft = store.folderDraft
                                 if let chosen = pickFolderMac(title: "Choose a folder of card scans") {
-                                    store.importFolder = chosen
+                                    enteredFolder = FolderSelection(path: chosen, draft: draft)
                                 }
                             }
                             .buttonStyle(.tonal)
                             #endif
                         }
+                        .disabled(folderBusy)
                         Text(importFolderNote)
                             .font(.fine)
                             .foregroundStyle(AppColors.muted)
                             .fixedSize(horizontal: false, vertical: true)
+                        folderHandling($enteredFolder, path: enteredFolder?.path ?? store.importFolder)
                         Button {
-                            Task { await importFolder() }
+                            importFolder($enteredFolder)
                         } label: {
-                            Label("Import into \(store.scanBatch.isEmpty ? "box01" : store.scanBatch)", systemImage: "folder.badge.plus")
+                            Label(importTitle, systemImage: "folder.badge.plus")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.tonal)
-                        .disabled(!store.canTakeCardsIn || CardLogic.boxNameError(store.scanBatch) != nil)
+                        .disabled(!canImport(enteredFolder))
                     }
                 }
                 .padding(.top, 10)
@@ -400,9 +752,80 @@ struct ScanView: View {
         }
     }
 
-    private func importFolder(_ path: String? = nil) async {
-        await store.startImportFolder(path) { cards, second, target in
-            await reviewer.review(cards, store: store, secondLook: second, target: target)
+    // Only a switch operated in this window may change a pending selection.
+    // A conflicting shared setting from another window fails validation on import.
+    private func folderSetting(_ setting: Binding<Bool>, option: WritableKeyPath<CaptureDraft, Bool>) -> Binding<Bool> {
+        Binding(get: { setting.wrappedValue }, set: { value in
+            setting.wrappedValue = value
+            enteredFolder?.draft[keyPath: option] = value
+            #if os(macOS)
+            chosenFolder?.draft[keyPath: option] = value
+            #endif
+        })
+    }
+
+    private var folderBusy: Bool {
+        importingFolder || store.isPreparingFolder || store.isSubmittingFeeder
+    }
+
+    @ViewBuilder private func folderHandling(_ selected: Binding<FolderSelection?>, path: String) -> some View {
+        let blank = path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !blank {
+            ImageHandlingPicker(selection: Binding(
+                get: {
+                    let answer = selected.wrappedValue?.handling
+                    return answer?.protects == store.protectedFolder ? answer : nil
+                },
+                set: { answer in
+                    guard let answer, !folderBusy else { return }
+                    // Bind even a remembered path to a new local draft on the first explicit choice.
+                    var group = selected.wrappedValue ?? FolderSelection(path: path, draft: store.folderDraft)
+                    guard group.path == path else { return }
+                    group.handling = answer
+                    selected.wrappedValue = group
+                    store.protectedFolder = answer.protects
+                }
+            ), group: true, secondLook: store.scanSecondLook || store.preparedTarget != nil)
+            .disabled(folderBusy)
+        }
+        if store.protectedFolder {
+            Text("Protected folder mode keeps the feeder off until you turn it off. Check each new folder separately.")
+                .font(.note).foregroundStyle(AppColors.warn)
+            Button("Finish protected folder mode") { store.protectedFolder = false }
+                .buttonStyle(.tonal).disabled(folderBusy)
+        }
+    }
+
+    private func canImport(_ selected: FolderSelection?) -> Bool {
+        !folderBusy && store.canImportFolder && selected?.approved(protectedFolder: store.protectedFolder) != nil
+    }
+
+    private var importTitle: String {
+        if let target = store.preparedTarget { return "Import rescan for \(target.cardID)" }
+        return store.scanSecondLook ? "Import as second looks" : "Import into \(store.scanBatch)"
+    }
+
+    private func importFolder(_ selection: Binding<FolderSelection?>) {
+        guard let selected = selection.wrappedValue, canImport(selected), let handling = selected.handling,
+              var draft = selected.approved(protectedFolder: store.protectedFolder) else { return }
+        if draft.target == nil { draft.batch = store.scanBatch }
+        if let problem = store.captureConflict(draft) {
+            store.showToast("\(problem) Choose the folder again if needed.")
+            return
+        }
+        let singleSided = store.scanSingleSided
+        // The folder contents can change between attempts, even at the same path.
+        // Only the frozen declaration travels with this attempt.
+        selection.wrappedValue?.handling = nil
+        importingFolder = true
+        Task { [draft] in
+            defer { importingFolder = false }
+            do {
+                let kept = try await store.startImportFolder(selected.path, draft: draft, singleSided: singleSided) { cards, second, target in
+                    await reviewer.review(cards, store: store, handling: handling, secondLook: second, target: target)
+                }
+                if kept, selection.wrappedValue?.id == selected.id { selection.wrappedValue = nil }
+            } catch { store.showToast(error.localizedDescription) }
         }
     }
 
@@ -437,37 +860,73 @@ struct ScanView: View {
         }
         #if os(macOS)
         .buttonStyle(store.connectionStatus.isOnline && store.scannerAvailable ? AppButtonStyle.tonal : AppButtonStyle.primary)
-        .help("Choose a photo in Card Show Mode, check the result and select Add to Library.")
+        .help("Choose a photo in Card Show Mode, check the result and select loose or protected before Add to Library.")
         #else
         .buttonStyle(.tonal)
         #endif
         .disabled(CardLogic.boxNameError(store.scanBatch) != nil)
     }
 
-    /// Scanning does not wait for the cards of the last stack: this says so, right under the button.
-    private var nextStackLine: some View {
-        let labelling = store.connectionStatus.isOnline && !store.isScanLaneBusy
-            && (store.isWorkLaneBusy || store.queue?.state == .queued || store.queue?.state == .running)
-        let text: String
-        if store.isScanLaneBusy {
-            text = "Load the next stack as soon as the feeder is empty. Its cards are labelled and scored behind the scenes."
-        } else if labelling {
-            text = "The last stack is still being labelled and scored. The next one can go in now."
-        } else {
-            text = "Start with standard cards vertical, short edge first. Set the guides so they just touch the stack."
+    private var feederOptions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if store.protectedFolder {
+                Text("Protected folder selected. The feeder is off. Review this setting in Scan options and folder import.")
+                    .foregroundStyle(AppColors.warn)
+            } else if let id = store.preparedRescanID,
+                      store.card(withId: id).map(store.requiresNonFeederCapture) != false {
+                Text("Keep this card out of the feeder. Use photos or existing files.")
+                    .foregroundStyle(AppColors.warn)
+            } else {
+                if !store.needsFeederCheck {
+                    ScannerSelection()
+                    if store.feederProfile == .ff680w { pilotOptions }
+                }
+                Text("Only loose, flat, undamaged, inexpensive cards on plain, uncoated paper. \(FeederReview.safetyNote)")
+                    .foregroundStyle(AppColors.muted)
+            }
         }
-        return Label(text, systemImage: labelling ? "checkmark.circle.fill" : "square.stack.3d.up")
-            .font(.note)
-            .foregroundStyle(labelling ? AnyShapeStyle(AppColors.good) : AnyShapeStyle(AppColors.muted))
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
+        .font(.note)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var pilotOptions: some View {
+        Text(FeederReview.pilotProfileSummary).fontWeight(.medium)
+        Text(FeederReview.pilotWarning)
+            .foregroundStyle(AppColors.warn)
+        if store.ff680wPilotAvailable {
+            if store.preparedTarget != nil || store.scanSecondLook {
+                Text("One card only for this rescan.")
+            } else {
+                Picker("Cards in this pass", selection: $store.pilotCards) {
+                    ForEach(FeederProfile.pilotCounts, id: \.self) { count in
+                        Text(Activity.cards(count)).tag(count)
+                    }
+                }.pickerStyle(.menu)
+                Text(FeederReview.pilotStackNote)
+                    .foregroundStyle(AppColors.muted)
+            }
+        }
+    }
+
+    @ViewBuilder private var standardOptions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Resolution").font(.note.weight(.semibold)).foregroundStyle(AppColors.muted)
+            if store.preparedRescanID != nil {
+                Text("600 dpi for this scan. Your usual resolution is \(store.scanResolution) dpi.").font(.note)
+            } else {
+                Picker("Resolution", selection: $store.scanResolution) {
+                    Text("300 dpi — fast").tag(300)
+                    Text("600 dpi — sharp corners").tag(600)
+                }.pickerStyle(.segmented).labelsHidden()
+            }
+        }
     }
 
     /// Where the folder to import is looked for.
     private var importFolderNote: String {
         #if os(macOS)
         return store.isRemoteServer
-            ? "A folder on this Mac is uploaded to the server. Any other path is looked for on the server."
+            ? "A folder on this Mac is uploaded to the server. Other paths are checked on the server. " + ScanFolder.copyNotice
             : "A folder on this Mac."
         #else
         return "A folder on the server, by its path there."
@@ -482,7 +941,7 @@ struct ScanView: View {
                     .font(.title2)
                     .foregroundStyle(AppColors.accent)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(chosenFolder?.lastPathComponent ?? "Drop a folder of scans here")
+                    Text(chosenFolder.map { URL(fileURLWithPath: $0.path).lastPathComponent } ?? "Drop a folder of scans here")
                         .font(.item.weight(.medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -494,8 +953,9 @@ struct ScanView: View {
                 }
                 Spacer()
                 Button(chosenFolder == nil ? "Choose folder…" : "Change…") {
+                    let draft = store.folderDraft
                     if let path = pickFolderMac(title: "Choose a folder of card scans") {
-                        selectFolder([URL(fileURLWithPath: path)])
+                        selectFolder([URL(fileURLWithPath: path)], draft: draft)
                     }
                 }
                 .buttonStyle(.tonal)
@@ -506,32 +966,38 @@ struct ScanView: View {
                 Text(dropError).font(.note).foregroundStyle(AppColors.alert)
             }
             if let folder = chosenFolder {
+                if store.isRemoteServer {
+                    Text(ScanFolder.copyNotice).font(.note).foregroundStyle(AppColors.muted)
+                }
+                folderHandling($chosenFolder, path: folder.path)
                 Picker("Files", selection: $store.scanSingleSided) {
                     Text("Front then back").tag(false)
                     Text("Fronts only").tag(true)
                 }
                 .pickerStyle(.segmented)
+                .disabled(store.preparedTarget != nil)
                 Text(store.scanSingleSided
                     ? "Each image starts a card. FastFoto backs and enhanced copies are skipped."
                     : "FastFoto backs are matched by name. Other scans are paired in filename order, front then back.")
                     .font(.note)
                     .foregroundStyle(AppColors.muted)
                 HStack {
-                    Button(store.scanSecondLook ? "Import as second looks" : "Import into \(store.scanBatch)") {
-                        guard ScanFolder.droppedFolder(folder) != nil else {
+                    Button(importTitle) {
+                        guard chosenFolder?.id == folder.id,
+                              ScanFolder.droppedFolder(URL(fileURLWithPath: folder.path)) != nil else {
                             dropError = "This folder isn’t available. Choose it again."
                             return
                         }
-                        chosenFolder = nil
-                        Task { await importFolder(folder.path) }
+                        importFolder($chosenFolder)
                     }
                     .buttonStyle(.primary)
-                    .disabled(!store.canTakeCardsIn || CardLogic.boxNameError(store.scanBatch) != nil)
+                    .disabled(!canImport(folder))
                     Button("Cancel") { chosenFolder = nil; dropError = nil }
                         .buttonStyle(.tonal)
                 }
             }
         }
+        .disabled(folderBusy)
         .padding(12)
         .background(isDropTargeted ? AppColors.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 13))
         .overlay {
@@ -540,18 +1006,19 @@ struct ScanView: View {
                               style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
         }
         .dropDestination(for: URL.self) { urls, _ in
-            selectFolder(urls)
+            guard !folderBusy else { return false }
+            selectFolder(urls, draft: store.folderDraft)
             return chosenFolder != nil
         } isTargeted: { isDropTargeted = $0 }
     }
 
-    private func selectFolder(_ urls: [URL]) {
+    private func selectFolder(_ urls: [URL], draft: CaptureDraft) {
         guard urls.count == 1, let url = urls.first, let folder = ScanFolder.droppedFolder(url) else {
             chosenFolder = nil
             dropError = "Drop one folder here. For a single image, choose Add from a card photo."
             return
         }
-        chosenFolder = folder
+        chosenFolder = FolderSelection(path: folder.path, draft: draft)
         dropError = nil
     }
     #endif
@@ -630,7 +1097,7 @@ struct ScanView: View {
     /// is a pill among the others.
     @ViewBuilder
     private var modelServerNotices: some View {
-        if store.connectionStatus.isOnline {
+        if store.connectionStatus.isOnline && !store.macReaderOnly {
             if let reader = store.state.reader, reader.reachable == false {
                 modelServerNotice(
                     title: "Card reader offline",
@@ -733,53 +1200,125 @@ struct ScanView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.clockwise.circle.fill")
                         .foregroundStyle(AppColors.warn)
-                    Text("Saved scans to try again")
+                    Text("Saved scans")
                         .font(.heading)
                 }
                 Spacer()
                 PillBadge(text: "\(store.state.failedScans.count) saved", tone: .warn, compact: true)
             }
-            Text("These pages went through the feeder but could not be made into cards. Try them again without feeding them once more.")
-                .font(.note)
-                .foregroundStyle(AppColors.muted)
+            Text("Check which cards are already in the library. Keep sleeves and holders out of the feeder. Use photos or existing files for protected cards.")
+                .font(.note).foregroundStyle(AppColors.muted)
+            if store.state.failedScans.contains(where: \.canProcessFiles) {
+                Text("Processing saved files never starts the feeder. Choose Protected to pause automatic grading.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            }
 
             ForEach(store.state.failedScans) { item in
+                let source = store.collectionSource
                 Divider()
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.name).font(.item.weight(.semibold))
-                        let meta = [
-                            "\(item.pages) \(item.pages == 1 ? "page" : "pages")",
-                            item.dpi.map { "\($0) dpi" },
-                            item.batch.isEmpty ? nil : "box \(item.batch)",
-                        ].compactMap { $0 }.joined(separator: " \u{00b7} ")
-                        Text(meta).font(.note).foregroundStyle(AppColors.muted)
-                    }
-                    Spacer()
-                    Button("Retry") {
-                        Task { await store.retryFailedScan(item) }
-                    }
-                    .buttonStyle(.primary)
-                    .controlSize(.small)
-                    .disabled(!store.canTakeCardsIn)
-
-                    if confirmingDiscardId == item.id {
-                        Button("Confirm", role: .destructive) {
-                            confirmingDiscardId = nil
-                            Task { await store.deleteFailedScan(item) }
-                        }
-                        .buttonStyle(.primary(.alert))
-                        .controlSize(.small)
-                        .disabled(!store.canTakeCardsIn)
-                    } else {
-                        Button("Discard", role: .destructive) {
-                            confirmingDiscardId = item.id
-                        }
-                        .buttonStyle(.tonal)
-                        .controlSize(.small)
-                        .disabled(!store.canTakeCardsIn)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.name).font(.item.weight(.semibold))
+                    let meta = [
+                        item.pageSummary,
+                        item.dpi.map { "\($0) dpi" },
+                        item.batch.isEmpty ? nil : "box \(item.batch)",
+                    ].compactMap { $0 }.joined(separator: " \u{00b7} ")
+                    Text(meta).font(.note).foregroundStyle(AppColors.muted)
+                    if let warning = item.transferWarning {
+                        Text(warning).font(.note).foregroundStyle(AppColors.warn)
+                    } else if let hint = item.duplexHint {
+                        Text(hint).font(.note)
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                if item.canCheckPositions {
+                    Button(store.inspectingScanID == item.reviewLoadID ? "Checking positions…" : "Check positions") {
+                        Task {
+                            guard let report = await store.inspectSavedPilot(item, source: source),
+                                  source == store.collectionSource, store.canInspectSavedPilot(item) else { return }
+                            inspection = report
+                        }
+                    }
+                    .buttonStyle(.tonal)
+                    .controlSize(.small)
+                    .disabled(!store.canInspectSavedPilot(item))
+                    .accessibilityLabel("Check positions for \(item.name)")
+                } else if item.canProcessFiles {
+                    FlowLayout(spacing: 10) {
+                        Menu("Process files…") {
+                            Button("Protected · pause grading") {
+                                Task {
+                                    guard source == store.collectionSource, store.state.failedScans.contains(item) else { return }
+                                    await store.retryFailedScan(item, protectedCards: true)
+                                }
+                            }
+                            Button("Loose cards") {
+                                Task {
+                                    guard source == store.collectionSource, store.state.failedScans.contains(item) else { return }
+                                    await store.retryFailedScan(item)
+                                }
+                            }
+                            .disabled(item.protectedCards == true)
+                        }
+                        Button("Set aside") {
+                            confirmingDiscard = (item, source)
+                        }
+                        .buttonStyle(.tonal)
+                        .disabled(store.needsFeederCheck)
+                    }
+                    .controlSize(.small)
+                    .disabled(!store.canUseSavedScan(item))
+                }
+            }
+        }
+        .confirmationDialog("Set saved pages aside?", isPresented: Binding(
+            get: { confirmingDiscard != nil }, set: { if !$0 { confirmingDiscard = nil } }
+        ), titleVisibility: .visible, presenting: confirmingDiscard) { selection in
+            Button("Set aside") {
+                Task {
+                    guard selection.source == store.collectionSource else { return }
+                    await store.deleteFailedScan(selection.scan)
+                }
+            }
+            Button("Keep files", role: .cancel) {}
+        } message: { selection in
+            Text("Move \(selection.scan.name) · \(selection.scan.pageSummary) out of Saved scans. All files will be kept together in Originals.")
+        }
+    }
+
+    private var retainedScansCard: some View {
+        let scans = store.state.setAsideScans
+        let source = store.collectionSource
+        return SectionCard {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("These pages are in Originals. Restore returns them to Saved scans for review. It never starts an import or the feeder.")
+                        .font(.note).foregroundStyle(AppColors.muted)
+                    ForEach(Array(scans.enumerated()), id: \.offset) { _, item in
+                        Divider()
+                        Text(item.name.isEmpty ? "Set-aside load" : item.name).font(.item.weight(.semibold))
+                        if item.canRestore, let pages = item.pages {
+                            Text("\(pages) \(pages == 1 ? "page" : "pages")").font(.note).foregroundStyle(AppColors.muted)
+                            if store.state.failedScans.contains(where: { $0.name == item.name }) {
+                                Text("This name is already in Saved scans. Check both copies.").font(.note).foregroundStyle(AppColors.warn)
+                            } else {
+                                Button(store.restoringScanID == item.id ? "Restoring…" : "Restore") {
+                                    Task { await store.restoreSetAsideScan(item, source: source) }
+                                }
+                                .buttonStyle(.tonal)
+                                .controlSize(.small)
+                                .disabled(!store.canRestoreSetAsideScan(item))
+                                .accessibilityLabel("Restore \(item.name) to Saved scans")
+                            }
+                        } else {
+                            Text("Check the retained pages and receipt in Originals.").font(.note).foregroundStyle(AppColors.warn)
+                        }
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            } label: {
+                Label("Set aside · \(scans.count) \(scans.count == 1 ? "load" : "loads")", systemImage: "archivebox")
+                    .font(.heading).foregroundStyle(AppColors.ink)
             }
         }
     }
@@ -797,6 +1336,21 @@ struct ScanView: View {
         }
     }
 
+    private func stackNumber(_ card: Card, color: Color) -> some View {
+        let position = card.stackPosition
+        return VStack(spacing: 0) {
+            Text(position.map { String($0.place) } ?? "?")
+                .font(.title2.weight(.bold).monospacedDigit())
+                .foregroundStyle(color)
+            if let position {
+                Text("of \(position.total)")
+                    .font(.fine.monospacedDigit())
+                    .foregroundStyle(AppColors.muted)
+            }
+        }
+        .frame(width: 48)
+    }
+
     private func pullList(_ cards: [Card]) -> some View {
         let allIds = cards.map(\.cardId)
         let shown = Array(cards.prefix(Self.stackPreview))
@@ -806,25 +1360,16 @@ struct ScanView: View {
                 .foregroundStyle(AppColors.muted)
             ForEach(Array(shown.enumerated()), id: \.element.id) { index, card in
                 if index == 0 || CardLogic.loadKey(card) != CardLogic.loadKey(cards[index - 1]) {
-                    let size = card.loadSize ?? 0
-                    Text("\(card.batch) \u{00b7} \(CardLogic.shortScannedAt(card.scannedAt)) \u{00b7} \(size) \(size == 1 ? "card" : "cards")")
+                    let size = card.stackPosition.map { "Original load of " + Activity.cards($0.total) } ?? ""
+                    let parts = [card.batch, store.stackDate(card), size]
+                    Text(parts.filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.note.weight(.semibold))
                         .foregroundStyle(AppColors.muted)
                         .padding(.top, 6)
                 }
                 Divider()
                 HStack(spacing: 12) {
-                    VStack(spacing: 0) {
-                        Text(card.loadPlace.map(String.init) ?? "?")
-                            .font(.title2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(AppColors.alert)
-                        if let size = card.loadSize {
-                            Text("of \(size)")
-                                .font(.fine.monospacedDigit())
-                                .foregroundStyle(AppColors.muted)
-                        }
-                    }
-                    .frame(width: 48)
+                    stackNumber(card, color: AppColors.alert)
 
                     ZStack {
                         AppColors.raisedBackground
@@ -862,9 +1407,7 @@ struct ScanView: View {
 
                         let tail = [
                             [card.year, CardLogic.nice(card.brand)].filter { !$0.isEmpty }.joined(separator: " "),
-                            (card.loadSize ?? 0) > 1 && card.loadPlace != nil
-                                ? "\((card.loadSize ?? 0) - (card.loadPlace ?? 0) + 1) from end"
-                                : "",
+                            card.stackHint ?? "",
                         ].filter { !$0.isEmpty }.joined(separator: " \u{00b7} ")
                         if !tail.isEmpty {
                             Text(tail)
@@ -880,7 +1423,7 @@ struct ScanView: View {
                     }
                     .buttonStyle(.tonal)
                     .controlSize(.small)
-                    .disabled(!store.connectionStatus.isOnline)
+                    .disabled(card.hasPositionConflict || !store.connectionStatus.isOnline)
                 }
             }
 
@@ -897,7 +1440,7 @@ struct ScanView: View {
                     }
                 }
                 .buttonStyle(.tonal)
-                .disabled(isMarkingAside || !store.connectionStatus.isOnline)
+                .disabled(isMarkingAside || !store.connectionStatus.isOnline || shown.contains(where: \.hasPositionConflict))
             }
         }
         .padding(.top, 10)
@@ -920,21 +1463,24 @@ struct ScanView: View {
         let allIds = cards.map(\.cardId)
         let box = store.scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Rotate each card 180° on the table so the opposite edge enters first. Keep the same face up. Scan both sides\(box.isEmpty ? "" : " into \(box)"). Your usual settings stay in place for the next stack.")
+            Text("Capture both sides\(box.isEmpty ? "" : " for \(box)"). Use photos or existing files for valuable, protected, damaged or coated cards.")
                 .font(.note)
                 .foregroundStyle(AppColors.muted)
 
             if store.preparedTarget != nil {
                 Text("Finish or cancel your prepared rescan first.").font(.note).foregroundStyle(AppColors.muted)
+            } else if cards.contains(where: store.requiresNonFeederCapture) {
+                Text("This list includes cards to keep out of the feeder. Import protected images separately from second looks.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            } else if store.scannerAvailable && !store.protectedFolder {
+                FeederButton(purpose: .closerLook) { pass in
+                    Task { await store.startCloserLookScan(confirmed: pass) }
+                } label: {
+                    Label("Review \(AppStore.closerLookResolution) dpi feeder pass…", systemImage: "scanner")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.tonal)
             }
-            Button {
-                Task { await store.startCloserLookScan() }
-            } label: {
-                Label("Rescan at \(AppStore.closerLookResolution) dpi", systemImage: "scanner")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.primary)
-            .disabled(!store.canScan || store.preparedTarget != nil)
 
             ForEach(cards.prefix(Self.stackPreview)) { card in
                 Divider()
@@ -950,26 +1496,15 @@ struct ScanView: View {
 
     private func closerLookRow(_ card: Card, allIds: [String]) -> some View {
         // Where the card is: its box, and its place in the stack it was scanned with.
+        let date = store.stackDate(card)
         let whereabouts = [
             card.batch.isEmpty ? nil : card.batch,
-            card.scannedAt.isEmpty ? nil : "stack of \(CardLogic.shortScannedAt(card.scannedAt))",
-            (card.loadSize ?? 0) > 1 && card.loadPlace != nil
-                ? "\((card.loadSize ?? 0) - (card.loadPlace ?? 0) + 1) from end"
-                : nil,
+            date.isEmpty ? nil : "stack of \(date)",
+            card.stackHint,
         ].compactMap { $0 }.joined(separator: " \u{00b7} ")
 
         return HStack(spacing: 12) {
-            VStack(spacing: 0) {
-                Text(card.loadPlace.map(String.init) ?? "?")
-                    .font(.title2.weight(.bold).monospacedDigit())
-                    .foregroundStyle(AppColors.warn)
-                if let size = card.loadSize {
-                    Text("of \(size)")
-                        .font(.fine.monospacedDigit())
-                        .foregroundStyle(AppColors.muted)
-                }
-            }
-            .frame(width: 48)
+            stackNumber(card, color: AppColors.warn)
 
             ZStack {
                 AppColors.raisedBackground
@@ -1023,16 +1558,18 @@ struct ScanView: View {
         }
     }
 
-    /// The gain the list is ordered by: the grading gain, else the gain one grade higher.
+    /// Label a supported comparison with the specific grade it assumes.
     @ViewBuilder
     private func closerLookGain(_ card: Card) -> some View {
-        if let gain = card.gradingGainAmount {
+        if let issue = card.submissionEstimateIssue {
+            PillBadge(text: issue, tone: .warn, compact: true)
+        } else if let gain = card.submissionGainAmount {
             PillBadge(
-                text: "\(CollectorStyle.signedMoney(gain, compact: true)) net",
+                text: "\(CollectorStyle.signedMoney(gain, compact: true)) at PSA \(card.judgedGrade)",
                 tone: gain >= 0 ? .good : .alert,
                 compact: true
             )
-        } else if let longGain = card.longGainAmount {
+        } else if !card.guideScenarioOnly, let longGain = card.longGainAmount {
             PillBadge(
                 text: "\(CollectorStyle.signedMoney(longGain, compact: true)) a grade up",
                 tone: .gold,
@@ -1049,10 +1586,11 @@ struct ScanView: View {
         let checks = receipt.flatMap { store.state.home?.reviewItems(loadID: $0.id) } ?? []
         let unread = cards.filter(\.unread).count
         let look = cards.filter(\.needsLook).count
+        let date = store.stackDate(newest)
         let info = [
             newest.batch,
             "\(cards.count) \(cards.count == 1 ? "card" : "cards")",
-            CardLogic.shortScannedAt(newest.scannedAt),
+            date.isEmpty ? nil : date,
             unread > 0 ? "\(unread) unread" : "\(cards.filter { !$0.cardCode.isEmpty }.count) identified",
             look > 0 ? "\(look) to review" : nil,
         ].compactMap { $0 }.joined(separator: " \u{00b7} ")

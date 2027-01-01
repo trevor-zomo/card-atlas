@@ -41,7 +41,7 @@ from pathlib import Path
 
 from card_grading import miscut
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
-from card_grading.identify import _nearly_equal, _surname, _words
+from card_grading.identify import _words
 
 DB_FILE = "prices.db"
 DB_TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal")
@@ -51,7 +51,7 @@ CHECKLIST_FILE = "checklist.csv"
 GRADED_FIELDS = {n: f"price_psa{n}" for n in range(10, 0, -1)}
 PRICE_FIELDS = ("price_ungraded", *reversed(GRADED_FIELDS.values()))
 PRICE_LABELS = {"price_ungraded": "ungraded", **{col: f"PSA {n}" for n, col in GRADED_FIELDS.items()}}
-PRICE_COLUMNS = [*PRICE_FIELDS, "price_dearest", "price_product", "price_note", "priced_at"]
+PRICE_COLUMNS = [*PRICE_FIELDS, "price_dearest", "price_product", "price_note", "priced_at", "price_binding"]
 GUIDE_KEY_COLUMNS = ["year", "brand", "card_number"]
 # Keep all legacy CSV fields in place. Older exports simply omit the final five columns.
 GUIDE_COLUMNS = [*GUIDE_KEY_COLUMNS, "player", "price_ungraded",
@@ -60,6 +60,7 @@ GUIDE_COLUMNS = [*GUIDE_KEY_COLUMNS, "player", "price_ungraded",
 # Use the same ordered fields for every import and query, including migrated databases
 # whose physical columns may be in a different order.
 _GUIDE_FIELDS = ", ".join(GUIDE_COLUMNS)
+_HAS_PRICE = " OR ".join(f"{field} != ''" for field in PRICE_FIELDS)
 _INSERT_COLUMNS = [*GUIDE_COLUMNS, "brand_key", "number_key", "origin"]
 _INSERT_GUIDE = (f"INSERT INTO guide ({', '.join(_INSERT_COLUMNS)}) "
                  f"VALUES ({', '.join(':' + name for name in _INSERT_COLUMNS)})")
@@ -160,6 +161,7 @@ CREATE TABLE IF NOT EXISTS checklist (
 );
 CREATE INDEX IF NOT EXISTS idx_checklist_set ON checklist (year, brand_key);
 CREATE INDEX IF NOT EXISTS idx_checklist_number ON checklist (number_key);
+CREATE INDEX IF NOT EXISTS idx_checklist_year_number ON checklist (year, number_key);
 
 CREATE TABLE IF NOT EXISTS guide (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -186,6 +188,8 @@ CREATE TABLE IF NOT EXISTS guide (
 );
 CREATE INDEX IF NOT EXISTS idx_guide_card ON guide (year, brand_key, number_key);
 CREATE INDEX IF NOT EXISTS idx_guide_set ON guide (year, brand_key);
+CREATE INDEX IF NOT EXISTS idx_guide_number ON guide (number_key);
+CREATE INDEX IF NOT EXISTS idx_guide_year_number ON guide (year, number_key);
 """
 
 
@@ -254,9 +258,8 @@ def parse_amount(text: str, allow_zero: bool = True) -> str:
         return ""
     if not (0 <= amount < 1e9):
         return ""
-    if not allow_zero and amount == 0:
-        return ""
-    return f"{amount:.2f}"
+    shown = f"{amount:.2f}"
+    return shown if allow_zero or shown not in ("0.00", "-0.00") else ""
 
 
 def grade9_multiple(entries: list[dict]) -> float | None:
@@ -373,7 +376,25 @@ def _file_sig(path: Path) -> str:
     if not path.is_file():
         return ""
     st = path.stat()
-    return f"{st.st_mtime_ns}:{st.st_size}"
+    # A replacement can preserve both length and modification time. Include in-place edits as well.
+    return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}"
+
+
+@lru_cache(maxsize=128)
+def _csv_digest(path: Path, stamp: str) -> str:
+    """Only persist a portable signature. Local file identity guards the cache and import."""
+    if not stamp:
+        return ""
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    except OSError as error:
+        raise PriceDbError(f"{path} cannot be read ({error})") from error
+    if _file_sig(path) != stamp:
+        raise PriceDbError(f"{path} changed during import. Try again when the file is saved.")
+    return digest.hexdigest()
 
 
 def _init_db(conn: sqlite3.Connection) -> None:
@@ -422,22 +443,48 @@ def _day(as_of: str) -> list[int]:
     return numbers
 
 
-def _printing(line: dict) -> tuple[str, set[str]]:
-    """The surname that a line has, and its remarks on the printing: "NETTLES" and "CRAIG ON BACK"."""
-    name = re.sub(r"#\S+", "", line["player"].upper())   # what was fetched is called "DON MATTINGLY #8 [RC]"
-    remarks = {" ".join(remark.split()) for remark in re.findall(r"[(\[]([^)\]]*)[)\]]", name)}
-    return _surname(re.sub(r"[(\[][^)\]]*[)\]]", " ", name)), remarks - {"ROOKIE CARD", ROOKIE_REMARK}
+# A single subset caption can describe a numbered card without naming a separate printing.
+SUBSET_CAPTIONS = {"(IN ACTION)", "(BOYHOOD PHOTO)", "(ALL TIME ALL STAR)", "(ALL STAR ROOKIE)",
+                   "(HIGHLIGHT)", "(TURN BACK THE CLOCK)"}
+
+
+def printing_label(text: str) -> tuple[list[str], str]:
+    """Keep the entire qualification, including any serial numbers, apart from the printed name."""
+    name, opening, rest = text.replace("[", "(").replace("]", ")").partition("(")
+    return _words(name), " ".join((opening + rest).upper().split())
+
+
+def guide_label(line: dict) -> tuple[list[str], str]:
+    """Some cached titles include their own printed number, e.g. "DON MATTINGLY #8 [RC]"."""
+    text = line["player"]
+    if "#" in text and (number := line.get("card_number")):
+        text = re.sub(r"\s+#" + re.escape(number) + r"(?=\s|$)", "", text, count=1, flags=re.I)
+    return printing_label(text)
+
+
+def _printing(line: dict) -> tuple[list[str], str]:
+    player, label = guide_label(line)
+    return player, re.sub(r"\s*\((?:ROOKIE CARD|RC)\)$", "", label)
 
 
 def _same_printing(line: dict, other: dict, *, alone: bool) -> bool:
-    """Whether two lines of one card number are of the same player and the same printing.
+    """Only merge lower grades for the same name and printing, even between single-row imports."""
+    (player, label), (other_player, other_label) = _printing(line), _printing(other)
+    if not player or player != other_player:
+        return False
+    if label == other_label:
+        return True
+    if not alone or (label and other_label) or not has_price(line) or not has_price(other):
+        return False
+    return subset_caption(player, label or other_label)
 
-    When each is the only line that its list has for the number (``alone``), a remark tells no printings apart: one
-    list says "IN ACTION", or who is on the card, and the other does not.
-    """
-    (player, remarks), (other_player, other_remarks) = _printing(line), _printing(other)
-    return ((alone or remarks == other_remarks)
-            and (not player or not other_player or _nearly_equal(player, other_player)))
+
+def subset_caption(player: list[str], caption: str) -> bool:
+    """A descriptive subtitle of a single numbered card, never a printing choice."""
+    # The names of the two MVPs can be printed after a season title.
+    return caption in SUBSET_CAPTIONS or bool(
+        player and player[-1] in ("MVP'S", "MVPS")
+        and re.fullmatch(r"\([A-Z]\. [A-Z'-]+ [A-Z]\. [A-Z'-]+\)", caption))
 
 
 def _newest_lines(lines: list[dict]) -> list[dict]:
@@ -565,7 +612,8 @@ def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
     kind = "guide" if guide else "checklist"
     path = library / (GUIDE_FILE if guide else CHECKLIST_FILE)
     columns = GUIDE_COLUMNS if guide else CHECKLIST_COLUMNS
-    signature = _file_sig(path)
+    stamp = _file_sig(path)
+    signature = _csv_digest(path, stamp)
     signature_key = f"{kind}_csv_sig"
     if signature == _get_meta(conn, signature_key):
         return
@@ -603,7 +651,7 @@ def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
         conn.executemany("INSERT OR REPLACE INTO csv_sets (kind, year, brand_key, content_hash) VALUES (?, ?, ?, ?)",
                          ((kind, *key, digest) for key, digest in changed.items()))
 
-    if _file_sig(path) != signature:
+    if _file_sig(path) != stamp:
         raise PriceDbError(f"{path} changed during import. Try again when the file is saved.")
     _set_meta(conn, signature_key, signature)
 
@@ -619,10 +667,10 @@ def ensure_synced(library: Path, sync_guide: bool = True, sync_checklist: bool =
     # Fast path without acquiring catalogue_lock when DB already matches current CSV signatures
     if db_path.is_file():
         with contextlib.closing(_connect(library)) as conn:
-            guide_ok = (not sync_guide) or (_file_sig(library / GUIDE_FILE) == _get_meta(conn, "guide_csv_sig"))
-            checklist_ok = (not sync_checklist) or (
-                _file_sig(library / CHECKLIST_FILE) == _get_meta(conn, "checklist_csv_sig")
-            )
+            guide, checklist = library / GUIDE_FILE, library / CHECKLIST_FILE
+            guide_ok = not sync_guide or _csv_digest(guide, _file_sig(guide)) == _get_meta(conn, "guide_csv_sig")
+            checklist_ok = not sync_checklist or (
+                _csv_digest(checklist, _file_sig(checklist)) == _get_meta(conn, "checklist_csv_sig"))
             if guide_ok and checklist_ok:
                 return True
 
@@ -778,7 +826,75 @@ class SqliteChecklist(_SqliteView):
         self._cache_sets: dict[tuple[str, str], list[dict]] = {}
         self._cache_cards: dict[tuple[str, str, str], dict | None] = {}
         self._cache_numbered: dict[str, list[dict]] = {}
+        self._cache_year_numbered: dict[tuple[str, str], list[dict]] = {}
+        self._price_products: dict[tuple[str | None, str], list[dict]] = {}
+        self._guide_numbers: dict[tuple[str, str], dict[tuple[str, ...], set[str]]] = {}
+        self._guide_ready: bool | None = None
         self._has_db = ensure_synced(library, sync_guide=False, sync_checklist=True)
+
+    def _guide_available(self) -> bool:
+        if self._guide_ready is None:
+            try:
+                self._guide_ready = ensure_synced(self.library, sync_checklist=False)
+            except PriceDbError:
+                # An unreadable guide must not disable identification from a working checklist.
+                self._guide_ready = False
+        return self._guide_ready
+
+    def require_guide(self, *, allow_new_library: bool = False) -> None:
+        """An unavailable price list may conceal another series with the same title and number."""
+        if allow_new_library and not self._has_db and not (self.library / GUIDE_FILE).is_file():
+            return
+        if not self._guide_available():
+            raise PriceDbError("Check the local price guide before using automatic prices.")
+
+    def other_number(self, key: tuple[str, str, str], title: list[str], *, listed: bool) -> bool:
+        """Another numbered entry can disprove uniqueness, never supply a missing printed number."""
+        if not self._guide_available():
+            return False
+        product = key[:2]
+        with self._lock:
+            if product not in self._guide_numbers:
+                numbers: dict[tuple[str, ...], set[str]] = {}
+                for row in self._query(
+                        "SELECT player, card_number, number_key FROM guide WHERE year=? AND brand_key=?", product):
+                    name = tuple(guide_label(row)[0])
+                    if name:
+                        numbers.setdefault(name, set()).add(row["number_key"])
+                self._guide_numbers[product] = numbers
+            numbers = self._guide_numbers[product].get(tuple(title), set())
+            return (listed or key[2] in numbers) and bool(numbers - {key[2]})
+
+    def numbered_in_year(self, year: str, number: str) -> list[dict]:
+        """All series and sports with this normalized number in the requested year."""
+        if not self._has_db:
+            return []
+        key = year, number
+        with self._lock:
+            if key not in self._cache_year_numbered:
+                self._cache_year_numbered[key] = self._query(
+                    """SELECT year, brand, card_number, player, source, as_of
+                       FROM checklist WHERE year=? AND number_key=?""", key)
+            return self._cache_year_numbered[key]
+
+    def price_only_products(self, year: str | None, number: str) -> list[dict]:
+        """Use extra titles only to veto a match. An uncertain year requires checking all years."""
+        if not self._guide_available():
+            return []
+        key = year, number
+        with self._lock:
+            if key not in self._price_products:
+                # Use the year and number index for known seasons. Keep the
+                # all-years search for readings with uncertain dates.
+                predicate = "g.number_key=?" if year is None else "g.year=? AND g.number_key=?"
+                rows = self._query(
+                    f"""SELECT g.year, g.brand, g.card_number, g.player FROM guide AS g
+                       WHERE {predicate} AND NOT EXISTS (
+                           SELECT 1 FROM checklist AS c WHERE c.year=g.year AND c.brand_key=g.brand_key
+                           AND c.number_key=g.number_key)""", (number,) if year is None else key)
+                self._price_products[key] = [entry | {"player": " ".join(guide_label(entry | {"player": alias})[0])}
+                                             for entry in rows for alias in entry["player"].split(NAMES_SEPARATOR)]
+            return self._price_products[key]
 
     @property
     def cards(self) -> _LazyMap:
@@ -879,12 +995,38 @@ def all_lines(library: Path) -> tuple[list[dict], list[dict]]:
     return checklist, guide
 
 
+def _guide_coverage(conn: sqlite3.Connection) -> dict:
+    """Count priced numbers. Only a blank overlapping another source can hide an entire older quote."""
+    summary = {
+        (row["year"], row["brand_key"]): dict(row)
+        for row in conn.execute(
+            f"""SELECT year, brand_key, MAX(brand) AS brand,
+                       COUNT(DISTINCT CASE WHEN {_HAS_PRICE} THEN number_key END) AS guide_rows,
+                       COUNT(DISTINCT CASE WHEN price_psa8 != '' THEN number_key END) AS psa8_rows
+                FROM guide GROUP BY year, brand_key""")
+    }
+    # Keep this bounded to one card number. Use the lookup's actual dates and printing rules.
+    for key in conn.execute(f"""
+            SELECT DISTINCT year, brand_key, number_key FROM guide AS g
+            WHERE NOT ({_HAS_PRICE}) AND EXISTS (
+                SELECT 1 FROM guide WHERE year=g.year AND brand_key=g.brand_key AND number_key=g.number_key
+                AND origin != g.origin AND ({_HAS_PRICE}))"""):
+        listed = [dict(row) for row in conn.execute(
+            "SELECT * FROM guide WHERE year=? AND brand_key=? AND number_key=? ORDER BY id", tuple(key))]
+        chosen = _newest_lines(listed)
+        counts = summary[key[:2]]
+        if not any(map(has_price, chosen)):
+            counts["guide_rows"] -= 1
+        if any(row["price_psa8"] for row in listed) and not any(row["price_psa8"] for row in chosen):
+            counts["psa8_rows"] -= 1
+    return summary
+
+
 def _counts(conn: sqlite3.Connection) -> dict:
-    # (two lists may name the same card)
-    guide_rows, psa8_rows = (conn.execute(
-        f"SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key, number_key FROM guide {those})").fetchone()[0]
-        for those in ("", "WHERE price_psa8 != ''"))
-    guide_sets = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM guide)").fetchone()[0]
+    coverage = _guide_coverage(conn)
+    guide_sets = len(coverage)
+    guide_rows = sum(row["guide_rows"] for row in coverage.values())
+    psa8_rows = sum(row["psa8_rows"] for row in coverage.values())
     checklist_rows = conn.execute("SELECT COUNT(*) FROM checklist").fetchone()[0]
     checklist_sets = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM checklist)").fetchone()[0]
     return {"sets": max(guide_sets, checklist_sets), "guide_rows": guide_rows, "checklist_rows": checklist_rows,
@@ -926,14 +1068,8 @@ def set_breakdown(library: Path) -> list[dict]:
     if not ensure_synced(library, sync_guide=True, sync_checklist=True):
         return []
     with contextlib.closing(_connect(library)) as conn:
-        guide = {
-            (row["year"], row["brand_key"]): dict(row)
-            for row in conn.execute(
-                """SELECT year, brand_key, MAX(brand) AS brand, COUNT(DISTINCT number_key) AS guide_rows,
-                          COUNT(DISTINCT CASE WHEN price_psa8 != '' THEN number_key END) AS psa8_rows
-                   FROM guide GROUP BY year, brand_key"""
-            )
-        }
+        conn.execute("BEGIN")
+        guide = _guide_coverage(conn)
         checklist = {
             (row["year"], row["brand_key"]): dict(row)
             for row in conn.execute(
@@ -994,8 +1130,43 @@ def _open_csv_source(source: str | Path) -> tuple[io.TextIOBase, str]:
         raise PriceDbError(f"Could not open {path}: {error}") from error
 
 
+def has_price(entry: dict) -> bool:
+    return any(entry.get(key) for key in PRICE_FIELDS)
+
+
+def guide_printings(entries: list[dict]) -> list[dict]:
+    """Keep distinct printings even if another list will supply the first price for this title."""
+    priced = [entry for entry in entries if has_price(entry)]
+    if len(priced) == len(entries):
+        return priced
+
+    def printing(entry):
+        name, label = _printing(entry)
+        return (entry["card_number"], tuple(name)), label
+
+    labels: dict[tuple[str, tuple[str, ...]], set[str]] = {}
+    for entry in entries:
+        title, label = printing(entry)
+        if has_price(entry):
+            labels.setdefault(title, set()).add(label)
+        elif label:
+            # A bare name alone is already on the checklist. A printing would be lost there.
+            labels.setdefault(title, set())
+    for entry in entries:
+        if has_price(entry):
+            continue
+        title, label = printing(entry)
+        # A repeated line or rookie flag does not establish a new printing.
+        if title in labels and label not in labels[title]:
+            labels[title].add(label)
+            priced.append(entry)
+    return priced
+
+
 def keep_lower_prices(entry: dict, previous: dict) -> None:
     """Fill gaps in grades 1–8 for the same printing, keeping the previous attribution."""
+    if not has_price(entry):
+        return  # A known but unpriced printing must not revive a withdrawn quote.
     kept = []
     for grade in range(8, 0, -1):
         key = GRADED_FIELDS[grade]
@@ -1007,6 +1178,39 @@ def keep_lower_prices(entry: dict, previous: dict) -> None:
         source = re.split(r"PSA [\d/]+: ", previous["source"])[-1]
         if source not in entry["source"]:
             entry["source"] = f"{entry['source']}; PSA {'/'.join(kept)}: {source}".strip("; ")
+
+
+def _withhold_product(row: dict, warning: str) -> bool:
+    """Retire an automatic quote while retaining the saved identity for the collector to resolve."""
+    from card_grading import prices
+
+    if row.get("price_product") == BY_HAND:
+        return False
+    held = prices.guide_prices(row | {"card_code": "", "identify_note": warning}, [])
+    if all(row.get(k, "") == v for k, v in held.items()):
+        return False
+    row.update(held)
+    return True
+
+
+def _check_imported_products(library: Path, affected: set[tuple[str, str]]) -> None:
+    """An import may end with database statistics, or its requested follow-up lookup may never run."""
+    from card_grading import activity, sets
+
+    if not catalogue_exists(library):
+        return
+    columns, rows = read_catalogue(library / CATALOGUE_FILE)
+    changed = False
+    with SqliteChecklist(library) as checklist:
+        checklist.require_guide()
+        for row in rows:
+            if not row.get("card_code") or not row.get("price_product") or row["price_product"] == BY_HAND:
+                continue
+            year, _, number = card_key(row)
+            if (year, number) in affected and (warning := sets.product_warning(row, checklist)):
+                changed |= _withhold_product(row, warning)
+    if changed:
+        activity.commit(library, "Updated prices", (columns + PRICE_COLUMNS, rows), kind="prices")
 
 
 def import_pricecharting_csv(
@@ -1109,24 +1313,23 @@ def import_pricecharting_csv(
 
                 known = sets_names.setdefault(set_key, {}).setdefault(parsed_card["card_number"], [])
                 name = parsed_card["name"]
-                if not any(name == existing or existing.startswith(name) for existing in known):
-                    known[:] = [existing for existing in known if not name.startswith(existing)] + [name]
+                if name not in known:
+                    known.append(name)
 
-                if any(amounts.values()):
-                    display_player = (
-                        name
-                        + (f" ({parsed_card['variation']})" if parsed_card["variation"] else "")
-                        + (" (ROOKIE CARD)" if parsed_card["rookie"] else "")
-                    )
-                    sets_guide.setdefault(set_key, []).append({
-                        "year": row_year,
-                        "brand": row_brand,
-                        "card_number": parsed_card["card_number"],
-                        "player": display_player,
-                        **amounts,
-                        "source": label,
-                        "as_of": as_of,
-                    })
+                display_player = (
+                    name
+                    + (f" ({parsed_card['variation']})" if parsed_card["variation"] else "")
+                    + (" (ROOKIE CARD)" if parsed_card["rookie"] else "")
+                )
+                sets_guide.setdefault(set_key, []).append({
+                    "year": row_year,
+                    "brand": row_brand,
+                    "card_number": parsed_card["card_number"],
+                    "player": display_player,
+                    **amounts,
+                    "source": label,
+                    "as_of": as_of,
+                })
     except UnicodeDecodeError as error:
         raise PriceDbError(f"CSV could not be decoded as UTF-8 ({error})") from error
 
@@ -1144,6 +1347,7 @@ def import_pricecharting_csv(
     psa8_inserted = 0
 
     with catalogue_lock(library):
+        affected = set()
         with contextlib.closing(_connect(library)) as conn:
             with _price_transaction(conn):
                 for set_key, numbers in sets_names.items():
@@ -1152,8 +1356,9 @@ def import_pricecharting_csv(
 
                     # Preserve earlier mid-grade / PSA 8 prices if incoming import has none for a card
                     prior: dict[str, list[dict]] = {}
-                    for row in _newest_lines([dict(row) for row in conn.execute(
-                            "SELECT * FROM guide WHERE year = ? AND brand_key = ?", (set_year, brand_key))]):
+                    previous_lines = [dict(row) for row in conn.execute(
+                        "SELECT * FROM guide WHERE year = ? AND brand_key = ?", (set_year, brand_key))]
+                    for row in _newest_lines(previous_lines):
                         prior.setdefault(row["number_key"], []).append(row)
 
                     checklist_batch = [
@@ -1177,16 +1382,31 @@ def import_pricecharting_csv(
                     )
                     checklist_inserted += len(checklist_batch)
 
-                    conn.executemany("DELETE FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?",
-                                     [line[:3] for line in checklist_batch])
                     guide_batch = []
                     entries = [(entry["card_number"].strip().lstrip("#").lower(), entry)
-                               for entry in sets_guide.get(set_key, [])]
-                    lines_of = collections.Counter(num_key for num_key, _ in entries)
+                               for entry in guide_printings(sets_guide.get(set_key, []))]
+                    incoming: dict[str, list[dict]] = {}
+                    for num_key, entry in entries:
+                        incoming.setdefault(num_key, []).append(entry)
+                    # The export replaces its earlier numbers, but another player or printing from
+                    # the local CSV must remain available even if its file has not changed.
+                    replaced = {line[2] for line in checklist_batch}
+                    affected.update((set_year, number) for number in replaced)
+                    remove = []
+                    for old in previous_lines:
+                        number = old["number_key"]
+                        if number not in replaced:
+                            continue
+                        options = incoming.get(number, [])
+                        alone = len(prior[number]) == len(options) == 1
+                        if old["origin"] != "csv" or (has_price(old) and any(
+                                has_price(new) and _same_printing(old, new, alone=alone) for new in options)):
+                            remove.append((old["id"],))
+                    conn.executemany("DELETE FROM guide WHERE id = ?", remove)
                     for num_key, entry in entries:
                         earlier = prior.get(num_key, [])
                         previous = next((row for row in earlier if _same_printing(
-                            row, entry, alone=len(earlier) == lines_of[num_key] == 1)), None)
+                            row, entry, alone=len(earlier) == len(incoming[num_key]) == 1)), None)
                         if previous:
                             keep_lower_prices(entry, previous)
                         if entry["price_psa8"]:
@@ -1194,9 +1414,10 @@ def import_pricecharting_csv(
                         guide_batch.append(dict(entry, brand_key=brand_key, number_key=num_key,
                                                 origin="sportscardspro"))
                     conn.executemany(_INSERT_GUIDE, guide_batch)
-                    guide_inserted += len(guide_batch)
+                    guide_inserted += sum(map(has_price, guide_batch))
 
                 _set_meta(conn, "last_import", f"{label} ({as_of})")
+        _check_imported_products(library, affected)
 
     say(
         f"Imported {len(sets_names)} set(s): {checklist_inserted} checklist cards, "
@@ -1255,12 +1476,13 @@ def is_api_match(row: dict, product: dict) -> bool:
     set_words = [w.lower() for w in _words(set_name)]
     year = (row.get("year") or "").strip()
     brand_words = [w.lower() for w in _words(row.get("brand") or "")]
-    if any(s in set_words and s not in brand_words for s in QUALIFIED_SPORTS):
-        return False
     if not year or year not in set_words or not brand_words or not all(w in set_words for w in brand_words):
         return False
     # A parallel set has the plain set's numbers and players at other prices: 1984 Topps Tiffany is not 1984 Topps
-    named = {year, *brand_words, "baseball", "card", "cards", "mini", *_OTHER_CATEGORIES}
+    named = {year, *brand_words, "card", "cards", "mini"}
+    # Only baseball omits its sport from the stored maker. Other categories are never filler words.
+    if not any(s in brand_words for s in QUALIFIED_SPORTS):
+        named.add("baseball")
     if re.search("[A-Za-z]", row.get("card_number") or ""):   # 11T and U-5 are of the Traded and Update sets only
         named |= {"traded", "update"}
     if set(set_words) - named:
@@ -1270,17 +1492,13 @@ def is_api_match(row: dict, product: dict) -> bool:
     if wants_mini != ("mini" in set_words):
         return False
     _, maker, number = card_key(row)
-    if number:
-        parsed = parse_product_name(name)
-        if not parsed or number != set_number(year, maker, parsed["card_number"], parsed["variation"]).lower():
-            return False
-    player = (row.get("player") or "").strip()
-    if player:
-        surname = _surname(player)
-        target_words = [re.sub(r"[^A-Z]", "", w) for w in _words(name + " " + set_name)]
-        if surname and not any(_nearly_equal(surname, word) for word in target_words):
-            return False
-    return True
+    parsed = parse_product_name(name)
+    if not number or not parsed or number != set_number(
+            year, maker, parsed["card_number"], parsed["variation"]).lower():
+        return False
+    # A common surname, photo credit or alternate printing at that number is insufficient.
+    return bool(row.get("player") and _same_printing(
+        row, {"player": name, "card_number": parsed["card_number"]}, alone=False))
 
 
 def fetch_product(query: str, token: str) -> dict | None:
@@ -1333,24 +1551,21 @@ def _upsert_api_entry(library: Path, row: dict, product: dict, amounts: dict[str
     with catalogue_lock(library):
         with contextlib.closing(_connect(library)) as conn:
             with _price_transaction(conn):
-                conn.execute(
-                    "DELETE FROM guide WHERE year = ? AND brand_key = ? AND number_key = ? AND origin = 'api'",
-                    (year, brand_key, num_key),
-                )
-                # Also update existing rows for this exact card key with any newly filled mid-grade / PSA 8 prices
-                existing = _newest_lines([dict(line) for line in conn.execute(
+                records = [dict(line) for line in conn.execute(
                     "SELECT * FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?",
-                    (year, brand_key, num_key))])
-                if len(existing) == 1:
-                    updates = ", ".join(f"{col} = ?" for col in PRICE_FIELDS)
-                    conn.execute(
-                        f"UPDATE guide SET {updates}, source = ?, as_of = ?, origin = 'api' WHERE id = ?",
-                        (*(amounts[col] or existing[0][col] for col in PRICE_FIELDS), source, as_of, existing[0]["id"]),
-                    )
-                elif not existing:
-                    conn.execute(_INSERT_GUIDE, dict(amounts, year=year, brand=brand, brand_key=brand_key,
-                                                     number_key=num_key, card_number=card_number, player=player,
-                                                     source=source, as_of=as_of, origin="api"))
+                    (year, brand_key, num_key))]
+                # Preserve imported guide rows, including other players and printings at the same number.
+                same = [line for line in records if _same_printing(line, row, alone=False)]
+                prior = _newest_lines([line for line in same if line["origin"] != "api"])
+                old = [line for line in same if line["origin"] == "api"]
+                conn.executemany("DELETE FROM guide WHERE id = ?", [(line["id"],) for line in old])
+                entry = dict(amounts, year=year, brand=brand, brand_key=brand_key, number_key=num_key,
+                             card_number=card_number, player=player, source=source, as_of=as_of, origin="api")
+                if len(prior) == 1:
+                    entry["player"] = prior[0]["player"]
+                if len(old) == 1:
+                    keep_lower_prices(entry, old[0])
+                conn.execute(_INSERT_GUIDE, entry)
 
 
 def _leave_out_freak_sale(library: Path, set_key: tuple[str, str], amounts: dict[str, str]) -> str:
@@ -1396,27 +1611,43 @@ def sync_from_api(
     if not catalogue_exists(library):
         raise PriceDbError(f"{library} has no catalogue: scan or import cards first")
 
+    from card_grading import prices, sets
+
     ensure_synced(library, sync_guide=True, sync_checklist=True)
     _, rows = read_catalogue(catalogue_path)
 
     by_key: dict[tuple[str, str, str], list[dict]] = {}
-    for row in rows:
-        if batch and row.get("batch") != batch:
-            continue
-        if miscut.held(row) or (row.get("price_product") == BY_HAND and not redo):
-            continue
-        key = card_key(row)
-        if not all(key) or not row.get("card_code"):
-            continue
-        if not redo and only_missing:
-            # Look up cards missing prices altogether OR missing PSA 8
-            has_any = any(row.get(col) for col in PRICE_FIELDS)
-            if has_any and row.get("price_psa8"):
+    disputed_pages = prices._disputed_pairs(library, rows)
+    recheck = set()
+    disputed: set[tuple[str, str, str]] = set()
+    with SqliteChecklist(library) as checklist:
+        checklist.require_guide(allow_new_library=True)
+        for row in rows:
+            if batch and row.get("batch") != batch:
                 continue
-        by_key.setdefault(key, []).append(row)
+            if miscut.held(row) or (row.get("price_product") == BY_HAND and not redo):
+                continue
+            key = card_key(row)
+            if not all(key) or not row.get("card_code"):
+                continue
+            if prices._review_hold(library, row, disputed_pages=disputed_pages):
+                recheck.add(row["card_id"])
+                continue
+            # A newly added series can invalidate even a complete automatic quote.
+            if warning := sets.product_warning(row, checklist):
+                if key not in disputed:
+                    say(f"{row['card_code']} — {warning}")
+                disputed.add(key)
+                continue
+            if not redo and only_missing:
+                # Look up cards missing prices altogether OR missing PSA 8
+                has_any = any(row.get(col) for col in PRICE_FIELDS)
+                if has_any and row.get("price_psa8"):
+                    continue
+            by_key.setdefault(key, []).append(row)
 
     todo = list(by_key.items())
-    if not todo:
+    if not todo and not disputed and not recheck:
         return 0, 0
 
     as_of = datetime.date.today().isoformat()
@@ -1426,26 +1657,62 @@ def sync_from_api(
     found = 0
     failure: Exception | None = None
 
+    def cache_match(key: tuple[str, str, str], row: dict, product: dict, amounts: dict) -> bool:
+        # The guide can change while waiting for the adapter. Never hold a catalogue lock during a request.
+        with catalogue_lock(library), SqliteChecklist(library) as checklist:
+            checklist.require_guide(allow_new_library=True)
+            if sets.product_warning(row, checklist):
+                disputed.add(key)
+                return False
+            _upsert_api_entry(library, row, product, amounts, as_of)
+            return True
+
     def flush() -> None:
         nonlocal saved
-        if not updates:
+        if not updates and not disputed and not recheck:
             return
-        with catalogue_lock(library):
+        from card_grading import activity
+
+        with catalogue_lock(library), SqliteChecklist(library) as checklist:
+            checklist.require_guide(allow_new_library=True)
             columns, current = read_catalogue(catalogue_path)
+            # An image owner or a confirmed link may have changed during the lookup.
+            current_disputes = prices._disputed_pairs(library, current)
+            # A newly cached explicit series can also disqualify a bare maker at the same number.
+            affected = {(year, number) for year, _, number in updates}
             changed = False
             for row in current:
-                if miscut.held(row) or (row.get("price_product") == BY_HAND and not redo):
+                if (batch and row.get("batch") != batch) or miscut.held(row):
                     continue
-                product, patch = updates.get(card_key(row), ({}, {}))
+                key = card_key(row)
+                rival = row.get("price_product") and (key[0], key[2]) in affected
+                if (not row.get("card_code") or not (rival or key in updates or key in disputed
+                                                     or row["card_id"] in recheck)):
+                    continue
+                previous = row.copy()
+                if prices._review_hold(library, row, disputed_pages=current_disputes):
+                    changed |= previous != row
+                    continue
+                # An explicit set choice on one copy cannot resolve another copy with the same printed number.
+                if warning := sets.product_warning(row, checklist):
+                    changed |= _withhold_product(row, warning)
+                    continue
+                if row.get("price_product") == BY_HAND and not redo:
+                    continue
+                product, patch = updates.get(key, ({}, {}))
                 # a misread number puts another player's card under the same key
                 if patch and is_api_match(row, product):
+                    prices.forget_prices(row)
                     row.update(patch)
+                    row["price_dearest"] = ""
+                    row["price_binding"] = prices._binding(row)
                     changed = True
             if changed:
-                from card_grading import activity
                 saved = activity.commit(library, "Updated prices", (columns + PRICE_COLUMNS, current), kind="prices",
                                         after_record=activity.continues(saved)) or saved
         updates.clear()
+        disputed.clear()
+        recheck.clear()
 
     try:
         for index, (key, group) in enumerate(todo):
@@ -1463,11 +1730,11 @@ def sync_from_api(
             match = next((row for row in group if product is not None and is_api_match(row, product)), None)
             if match is not None:
                 amounts = extract_api_prices(product)
-                if any(amounts.values()):
+                if any(amounts.values()) and cache_match(key, match, product, amounts):
                     found += 1
-                    _upsert_api_entry(library, match, product, amounts, as_of)
                     label = f"PriceCharting API: {product.get('console-name', '')} — {product.get('product-name', '')}"
-                    patch = {col: amounts[col] or ("" if redo else match.get(col, "")) for col in PRICE_FIELDS}
+                    # Do not import the first matching copy's saved prices into the rest of the group.
+                    patch = amounts.copy()
                     updates[key] = product, patch | {
                         "price_note": _leave_out_freak_sale(library, key[:2], patch),
                         "price_product": label.strip(" —"),
@@ -1481,7 +1748,8 @@ def sync_from_api(
                         )
                     )
                 else:
-                    say(f"{looked_up} of {len(todo)}: {sample.get('card_code')} — found, no prices")
+                    note = "check the series before pricing" if any(amounts.values()) else "found, no prices"
+                    say(f"{looked_up} of {len(todo)}: {sample.get('card_code')} — {note}")
             else:
                 say(f"{looked_up} of {len(todo)}: {sample.get('card_code')} — no match")
 

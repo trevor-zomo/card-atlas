@@ -193,7 +193,9 @@ struct ActivityHistoryView: View {
                     }
                     if scope == .card, changeID == nil, let cardID,
                        let card = store.card(withId: cardID), card.specimenID != nil {
-                        GradingHistoryPanel(card: card, saving: $saving) { attempt += 1 }
+                        let key = store.gradingHistoryKey(for: card)
+                        GradingHistoryPanel(card: card, key: key, saving: $saving) { attempt += 1 }
+                            .id(key)
                     }
                     if let notice { NoticeBanner(text: notice, tone: .accent) }
                     if let error {
@@ -331,7 +333,9 @@ struct ActivityHistoryView: View {
 private struct GradingHistoryPanel: View {
     @EnvironmentObject private var store: AppStore
     let card: Card
+    let key: [String]
     @Binding var saving: Bool
+    @State private var pending = UUID()
     let onSaved: () -> Void
     private enum Edit { case submit, returned, void }
     @State private var edit: Edit?
@@ -346,41 +350,54 @@ private struct GradingHistoryPanel: View {
     private let grades = ["10", "9", "8.5", "8", "7.5", "7", "6.5", "6", "5.5", "5", "4.5", "4",
                           "3.5", "3", "2.5", "2", "1.5", "1"]
 
+    private var current: Bool {
+        guard let live = store.card(withId: card.cardId) else { return false }
+        return store.gradingHistoryKey(for: live) == key
+    }
+
     var body: some View {
         SectionCard {
             Text(CardLogic.displayTitle(card)).font(.item.bold())
             Text(CardLogic.displaySubtitle(card)).font(.note).foregroundStyle(AppColors.muted)
-            if let history {
+            if let history, let access = store.gradingHistoryAccess(history, for: card), current {
                 let n = history.captures.count
-                Text("Copy \(history.specimenID.prefix(8)) · \(n) \(n == 1 ? "scan" : "scans")")
+                Text("Recorded copy \(history.specimenID.prefix(8)) · \(n) \(n == 1 ? "scan" : "scans")")
                     .font(.note).foregroundStyle(AppColors.muted)
+                if !access.warning.isEmpty { NoticeBanner(text: access.warning, tone: .warn) }
                 if let edit {
                     editor(edit, history)
                 } else {
-                    if !history.blocked.isEmpty { Text(history.blocked).font(.note) }
-                    if history.latest?.status == "submitted" {
-                        if history.latest?.cardID == card.cardId && history.blocked.isEmpty {
-                            Button("Record returned grade") { begin(.returned) }.buttonStyle(.primary)
-                        }
-                    } else if history.blocked.isEmpty {
+                    if access.canReturn {
+                        Button("Record returned grade") { begin(.returned) }.buttonStyle(.primary)
+                    } else if access.canSubmit {
                         Button(history.latest == nil ? "Record PSA submission" : "Record another submission") {
                             begin(.submit)
                         }.buttonStyle(.primary)
                     }
-                    if history.latest?.cardID == card.cardId {
-                        Button("Void record") { begin(.void) }.buttonStyle(.tonal)
+                    if access.canVoid {
+                        Button("Correct a mistaken record") { begin(.void) }.buttonStyle(.tonal)
                     }
                 }
                 ForEach(history.records) { item in
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(item.status == "voided" ? "Voided submission" : item.grade.map { "PSA " + $0 } ?? "At PSA")
-                            .font(.item.bold()).foregroundStyle(AppColors.accent)
+                        Text(item.submittedIdentity).font(.item.weight(.semibold)).foregroundStyle(AppColors.ink)
                         Text(["Submitted " + item.submitted, item.reference].filter { !$0.isEmpty }.joined(separator: " · "))
-                        if let cert = item.certificate {
-                            Text(["Cert. " + cert, item.evidence, item.verifiedDate].compactMap { $0 }.joined(separator: " · "))
+                        DisclosureGroup(item.historicalTitle) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("These details belong to the original submission above.")
+                                if let grade = item.grade, !grade.isEmpty {
+                                    Text("Grade recorded for that submission · PSA " + grade)
+                                } else if item.status == "returned" {
+                                    Text("The returned grade is unavailable.")
+                                }
+                                if let cert = item.certificate, !cert.isEmpty {
+                                    Text(["Historical certificate " + cert, item.evidence, item.verifiedDate]
+                                        .compactMap { $0 }.joined(separator: " · ")).textSelection(.enabled)
+                                }
+                                Text(item.aiGrade.isEmpty ? "No AI estimate at submission" :
+                                    "AI estimate at submission " + item.aiGrade + (item.difference.map { " · Difference " + $0 } ?? ""))
+                            }.frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        Text(item.aiGrade.isEmpty ? "No AI estimate at submission" :
-                            "AI estimate " + item.aiGrade + (item.difference.map { " · Difference " + $0 } ?? ""))
                     }.font(.note).foregroundStyle(AppColors.muted)
                 }
             } else if error == nil { ProgressView() }
@@ -388,7 +405,14 @@ private struct GradingHistoryPanel: View {
                 NoticeBanner(text: error, tone: .alert)
                 Button("Reload grading history") { Task { await load() } }.buttonStyle(.tonal)
             }
-        }.task(id: card.cardId) { await load() }
+        }
+        .task { await load() }
+        .onDisappear {
+            pending = UUID()
+            confirmed = false
+            edit = nil
+            history = nil
+        }
     }
 
     private func begin(_ kind: Edit) {
@@ -429,56 +453,85 @@ private struct GradingHistoryPanel: View {
             }
             Toggle("I checked this exact copy, certificate and grade.", isOn: $confirmed)
         case .void:
-            Toggle("Void this submission and exclude its result from evaluation. Keep it in history.", isOn: $confirmed)
+            if let item = value.latest {
+                Text(item.submittedIdentity).font(.item.weight(.semibold))
+                Text("Submission ID " + item.id).font(.note).textSelection(.enabled)
+                Text(["Submitted " + item.submitted, item.reference].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.note)
+            }
+            NoticeBanner(text: "Void only an entry you recorded by mistake. This excludes the result from evaluation and keeps the record in history. If the scans changed, check the original submission first.", tone: .warn)
+            Toggle("I checked this original submission and confirm the entry was a mistake.", isOn: $confirmed)
         }
         HStack {
             Button(mode == .submit ? "Save submission" : mode == .returned ? "Save grade" : "Confirm void") {
                 Task { await save(mode, value) }
             }.buttonStyle(.primary)
                 .disabled((mode != .submit && !confirmed) || (mode == .returned && (grade.isEmpty || certificate.isEmpty)))
-            Button("Cancel") { edit = nil; error = nil }.buttonStyle(.tonal)
-        }
+            Button("Cancel") { edit = nil; confirmed = false; error = nil }.buttonStyle(.tonal)
+        }.disabled(saving)
     }
 
     private func load() async {
-        guard let client = store.client, store.connectionStatus.isOnline else {
+        let request = UUID()
+        pending = request
+        history = nil
+        edit = nil
+        confirmed = false
+        error = nil
+        guard let client = store.client, store.connectionStatus.isOnline, current else {
             error = "Connect to this library to see PSA records."
             return
         }
-        let source = store.collectionSource
         do {
             let response = try await client.gradingHistory(card.cardId)
-            guard source == store.collectionSource, !Task.isCancelled else { return }
+            guard request == pending, current, !Task.isCancelled else { return }
+            guard store.gradingHistoryAccess(response, for: card) != nil else {
+                error = "PSA history could not be matched to this copy. Refresh the library and check the original submission."
+                return
+            }
             history = response
-            edit = nil
-            error = nil
-        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        } catch {
+            if request == pending && current && !Task.isCancelled { self.error = error.localizedDescription }
+        }
     }
 
     private func save(_ mode: Edit, _ value: GradingHistory) async {
-        guard !saving, let client = store.client, store.connectionStatus.isOnline else {
-            error = "Connect to this library to save changes."
-            return
+        guard !saving, let live = store.card(withId: card.cardId),
+              store.gradingHistoryKey(for: live) == key, edit == mode, history?.version == value.version,
+              let client = store.client, store.connectionStatus.isOnline,
+              let access = store.gradingHistoryAccess(value, for: live) else { return }
+        let action: GradingAction
+        let day = date.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
+        switch mode {
+        case .submit:
+            guard access.canSubmit else { return }
+            action = .submit(day: day, reference: reference)
+        case .returned:
+            guard access.canReturn, confirmed else { return }
+            action = .returned(day: day, certificate: certificate, grade: grade, evidence: evidence, confirmed: confirmed)
+        case .void:
+            guard access.canVoid, confirmed else { return }
+            action = .void(confirmed: confirmed)
         }
         let source = store.collectionSource
-        let day = date.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
-        let action: GradingAction
-        switch mode {
-        case .submit: action = .submit(day: day, reference: reference)
-        case .returned: action = .returned(day: day, certificate: certificate, grade: grade,
-                                             evidence: evidence, confirmed: confirmed)
-        case .void: action = .void(confirmed: confirmed)
-        }
         saving = true
         defer { saving = false }
         do {
-            let updated = try await client.recordGrading(value, action: action)
+            _ = try await client.recordGrading(value, action: action)
             guard source == store.collectionSource else { return }
-            history = updated
             edit = nil
-            error = nil
+            confirmed = false
+            history = nil
             await store.refresh()
-            if source == store.collectionSource { onSaved() }
-        } catch { self.error = error.localizedDescription }
+            guard source == store.collectionSource else { return }
+            onSaved()
+            if current { await load() }
+        } catch {
+            guard current else { return }
+            edit = nil
+            confirmed = false
+            history = nil
+            self.error = error.localizedDescription + " Reload PSA history and check the record before trying again."
+        }
     }
 }

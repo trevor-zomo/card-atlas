@@ -44,7 +44,9 @@ private enum ReviewList: String, CaseIterable {
 }
 
 private struct IdentityLookup: Equatable {
-    let library, cardID, version, query: String
+    let library, cardID, version, query, storeHold: String
+    let sharedImage: Bool
+    let pageDispute: Bool
     let attempt: Int
 }
 
@@ -61,6 +63,8 @@ struct IdentityReviewView: View {
     @State private var checkedVersion: String?
     @State private var notice = ""
     @State private var problem = ""
+    @State private var macReadIssue: String?
+    @State private var stoppingRead = false
     @State private var busy = false
     @State private var loading = false
     @State private var attempt = 0
@@ -108,17 +112,29 @@ struct IdentityReviewView: View {
         let list = items
         return list.first { $0.cardID == selection } ?? list.first
     }
+    private func isShared(_ item: IdentityItem) -> Bool {
+        item.sharedImage == true || item.pageDispute == true || store.sharedImageIssue(for: item.cardID) != nil
+    }
     private var lookup: IdentityLookup {
         let row = current
-        return IdentityLookup(library: store.state.library, cardID: row?.cardID ?? "", version: row?.version ?? "",
-                              query: search.trimmingCharacters(in: .whitespacesAndNewlines), attempt: attempt)
+        return IdentityLookup(library: store.collectionSource, cardID: row?.cardID ?? "", version: row?.version ?? "",
+                              query: search.trimmingCharacters(in: .whitespacesAndNewlines),
+                              storeHold: row.flatMap { store.sharedImageIssue(for: $0.cardID) } ?? "",
+                              sharedImage: row?.sharedImage == true, pageDispute: row?.pageDispute == true,
+                              attempt: attempt)
+    }
+    private var editable: Bool {
+        current?.canEdit(detail?.item) == true
+            && current.map { !isShared($0) } == true
+            && current.flatMap { store.card(withId: $0.id) }?.hasPositionConflict == false
     }
     private var canSave: Bool {
-        store.connectionStatus.isOnline && !busy && !loading && detail?.item == current && problem.isEmpty
+        store.connectionStatus.isOnline && !busy && !loading && editable && problem.isEmpty
     }
     private var shortcut: Bool { canSave && !searching && correction == nil }
     private var canConfirm: Bool {
-        canSave && (detail?.item.checkPair != true || detail?.item.version == checkedVersion)
+        guard canSave, let item = detail?.item else { return false }
+        return store.identityConfirmationIssue(for: item, checkedPair: item.version == checkedVersion) == nil
     }
 
     var body: some View {
@@ -147,13 +163,16 @@ struct IdentityReviewView: View {
                         }
                     }.padding(.horizontal).padding(.vertical, 8).background(AppColors.accentSoft)
                 }
-                if !problem.isEmpty {
+                if !problem.isEmpty || macReadIssue != nil {
                     HStack {
-                        Text(problem).font(.note).foregroundStyle(AppColors.muted)
+                        Text(macReadIssue ?? problem).font(.note).foregroundStyle(AppColors.muted)
                         Spacer()
-                        Button("Reload") {
-                            Task { await store.refresh(); reset() }
-                        }.buttonStyle(.tonal)
+                        Button(correction == nil ? "Reload" : "Discard edits and reload") {
+                            Task {
+                                await store.refresh()
+                                if store.connectionStatus.isOnline { macReadIssue = nil; reset() }
+                            }
+                        }.buttonStyle(.tonal).disabled(busy)
                     }.padding(.horizontal).padding(.vertical, 8)
                 }
                 content
@@ -177,9 +196,10 @@ struct IdentityReviewView: View {
             .onChange(of: box) { _, _ in reset(); selection = ""; filter = .active }
             .onChange(of: store.serverURLString) { _, _ in dismiss() }
             .onChange(of: store.state.library) { _, _ in dismiss() }
+            .onChange(of: store.state.home?.source.key) { _, _ in dismiss() }
             .onChange(of: store.jobs.work) { _, job in
                 if let job, job.kind == "identities", !job.isRunning {
-                    notice = job.problem.isEmpty ? job.message : job.problem
+                    notice = [job.message, job.problem].filter { !$0.isEmpty }.joined(separator: " ")
                 }
             }
             .onChange(of: store.isReadingOnDevice) { wasReading, isReading in
@@ -205,13 +225,19 @@ struct IdentityReviewView: View {
         let boxes = Set(queue.compactMap { map[$0.cardID] }).union(box.isEmpty ? [] : [box]).sorted()
         let set = scoped
         let waiting = set.filter { $0.status == .waiting }.count
-        let confirmed = store.state.identityQueue?.confirmed ?? 0
+        let local = store.state.identityQueue?.localReader == true
+        let pending = Set(set.map(\.id))
+        let saved = local ? store.state.cards.filter {
+            (box.isEmpty || $0.batch == box) && !$0.cardCode.isEmpty && !CardLogic.isRescan($0) && !pending.contains($0.id)
+        }.count : store.state.identityQueue?.confirmed ?? 0
+        let left = local ? set.count : queue.count
+        let plan = store.macIdentityRead(batch: box)
         return VStack(alignment: .leading, spacing: 10) {
             #if os(macOS)
             HStack {
                 Text("Identify cards").font(.title2.bold())
                 Spacer()
-                Button("Done") { dismiss() }.buttonStyle(.tonal).keyboardShortcut(.cancelAction)
+                Button("Done") { dismiss() }.buttonStyle(.tonal).keyboardShortcut(.cancelAction).disabled(busy)
             }
             #endif
             HStack {
@@ -220,12 +246,22 @@ struct IdentityReviewView: View {
                     ProgressView(value: Double(progress.done), total: Double(max(progress.total, 1)))
                     Button("Stop") { store.cancelDeviceRead() }.buttonStyle(.tonal)
                 } else if let job = store.jobs.work, job.kind == "identities", job.isRunning {
-                    Text("Reading \(job.done) of \(job.total)")
+                    Text(job.total > 0 ? "Reading \(job.done) of \(job.total)" : "Reading cards…")
                     ProgressView(value: Double(job.done), total: Double(max(job.total, 1)))
-                    if job.cancellable { Button("Stop") { Task { await store.cancelJob(in: .work) } }.buttonStyle(.tonal) }
+                    if job.cancellable {
+                        let source = store.collectionSource
+                        Button(stoppingRead ? "Stopping…" : "Stop") {
+                            stoppingRead = true
+                            Task {
+                                defer { stoppingRead = false }
+                                do { try await store.stopIdentityRead(job, source: source) }
+                                catch { macReadIssue = error.localizedDescription }
+                            }
+                        }.buttonStyle(.tonal).disabled(stoppingRead)
+                    }
                 } else {
-                    Text("\(confirmed) confirmed · \(queue.count) left")
-                    ProgressView(value: Double(confirmed), total: Double(max(1, confirmed + queue.count)))
+                    Text("\(saved) \(local ? "identified" : "confirmed") · \(left) left")
+                    ProgressView(value: Double(saved), total: Double(max(1, saved + left)))
                 }
             }.font(.note.weight(.medium)).monospacedDigit().tint(AppColors.accent)
             FlowLayout(spacing: 8) {
@@ -238,14 +274,33 @@ struct IdentityReviewView: View {
                         Text("\(list.rawValue) (\(set.filter(list.includes).count))").tag(list)
                     }
                 }.pickerStyle(.menu).labelsHidden()
+                if let plan { macReadButton(plan) }
                 if waiting > 0 { readerMenu("Read \(waiting) missing", cardID: nil) }
             }.disabled(busy || correction != nil)
+            if plan != nil { macReadNote }
         }.padding(.horizontal, 16).padding(.vertical, 12).background(AppColors.panelBackground)
     }
 
     @ViewBuilder private var content: some View {
-        if let item = current, let card = store.card(withId: item.cardID) {
-            if let detail, detail.item.cardID == item.cardID {
+        if let correction, !editable {
+            ScrollView {
+                SectionCard(padding: 14) {
+                    Text("Unsaved details").font(.heading)
+                    NoticeBanner(text: current?.imageHoldMessage ?? current.flatMap { store.sharedImageIssue(for: $0.cardID) } ??
+                        "The scan changed. Check both sides again before confirming.", tone: .warn)
+                    Text([correction.year, correction.brand, correction.number, correction.player]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.item).textSelection(.enabled)
+                    Button("Cancel edit") { reset() }.buttonStyle(.tonal).disabled(busy)
+                }.padding()
+            }
+        } else if let item = current, let card = store.card(withId: item.cardID) {
+            if let issue = card.positionIssue {
+                VStack(spacing: 14) {
+                    NoticeBanner(text: issue, tone: .warn)
+                    Button("Review feeder positions") { page = .rescan(.pair(card.id)) }.buttonStyle(.tonal)
+                }.padding().frame(maxHeight: .infinity)
+            } else if let detail, detail.item.cardID == item.cardID {
                 GeometryReader { area in
                     if area.size.width >= 740 {
                         HStack(alignment: .top, spacing: 14) {
@@ -282,7 +337,33 @@ struct IdentityReviewView: View {
         }
     }
 
-    private func controls(_ info: IdentityDetail) -> some View {
+    @ViewBuilder private func controls(_ info: IdentityDetail) -> some View {
+        let storeIssue = store.sharedImageIssue(for: info.item.cardID)
+        let cardDispute = store.card(withId: info.item.cardID)?.pageDispute == true
+        if info.item.sharedImage == true || current.map(isShared) == true || storeIssue != nil {
+            SectionCard(padding: 14) {
+                Text(info.item.pageDispute == true || current?.pageDispute == true || cardDispute
+                     ? "Check the original pair" : "Shared scan").font(.heading)
+                if let faces = info.sharedFaces ?? store.sharedFaces(for: info.item.cardID) {
+                    Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
+                }
+                NoticeBanner(text: current?.matchesDetail(info.item) == true
+                    ? info.imageHoldMessage ?? storeIssue ?? "Check the original images before editing."
+                    : current?.imageHoldMessage ?? storeIssue ?? "Reload the current scan before editing.", tone: .warn)
+                if store.state.scanRepairs != nil {
+                    Button("Compare scans", systemImage: "viewfinder") {
+                        page = .repairs(cardID: info.item.cardID)
+                    }.buttonStyle(.tonal).disabled(busy || !store.connectionStatus.isOnline)
+                }
+                Text("Identity and grade are on hold. You can set this check aside in Inbox.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            }
+        } else {
+            reviewControls(info)
+        }
+    }
+
+    private func reviewControls(_ info: IdentityDetail) -> some View {
         SectionCard(padding: 14) {
             HStack {
                 Text(correction == nil ? "Checklist matches" : "Card details").font(.heading)
@@ -326,6 +407,10 @@ struct IdentityReviewView: View {
                     }
                 }
                 if info.item.canRead && info.item.status != .later {
+                    if draft == nil, let plan = store.macIdentityRead(batch: box, item: info.item) {
+                        macReadButton(plan).disabled(!canSave)
+                        if cleanup != nil { macReadNote }
+                    }
                     readerMenu(info.item.read ? "Read again" : "Read this card", cardID: info.item.cardID)
                 }
                 #if os(macOS)
@@ -372,13 +457,47 @@ struct IdentityReviewView: View {
         }.textFieldStyle(.roundedBorder).autocorrectionDisabled()
     }
 
+    private var macReadNote: some View {
+        Text("Apple Vision reads both saved sides on the library Mac. Images stay there. Exact matches are saved and priced from the local guide. Uncertain reads go to review. No scanning or AI grading.")
+            .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func macReadButton(_ plan: MacIdentityRead) -> some View {
+        Button(plan.label) {
+            guard !busy, correction == nil, !plan.single || canSave else { return }
+            busy = true
+            notice = "Starting the read on the library Mac…"
+            undoReceipt = nil
+            Task {
+                defer { busy = false }
+                do {
+                    try await store.readOnMac(plan, batch: box, item: plan.single ? detail?.item : nil)
+                    if store.jobs.work?.isRunning == true {
+                        notice = cleanup == nil ? "" : "Reading on the library Mac. Check Jobs for progress."
+                    } else if store.jobs.work == nil {
+                        notice = "Check the refreshed list and Jobs for the Mac read."
+                    }
+                } catch is CancellationError { notice = "" }
+                catch { notice = ""; macReadIssue = error.localizedDescription }
+            }
+        }
+        .buttonStyle(plan.single ? AppButtonStyle.tonal(.accent) : .primary)
+        .disabled(!store.canRunTools || store.pollDisconnected || macReadIssue != nil)
+        .accessibilityHint("Saves clear matches and prices from the local guide. Other cards stay in review.")
+    }
+
     private func readerMenu(_ label: String, cardID: String?) -> some View {
-        Menu(label) {
-            Button("Read on \(store.deviceReaderName)") { store.stageDeviceIdentities(batch: box, cardID: cardID) }
-            Button("Use library reader") {
-                Task {
-                    do { try await store.readMissingIdentities(batch: box, cardID: cardID) }
-                    catch { problem = error.localizedDescription }
+        let local = store.state.identityQueue?.localReader == true
+        return Menu(label) {
+            Button("Read on \(store.deviceReaderName)\(local ? " for review" : "")") {
+                store.stageDeviceIdentities(batch: box, cardID: cardID)
+            }
+            if store.state.identityQueue?.allowsExternalReader == true {
+                Button(local ? "Use external model" : "Use library reader") {
+                    Task {
+                        do { try await store.readMissingIdentities(batch: box, cardID: cardID) }
+                        catch { problem = error.localizedDescription }
+                    }
                 }
             }
         }.disabled(!store.canRunTools || busy)
@@ -388,16 +507,20 @@ struct IdentityReviewView: View {
         let list = items
         let index = list.firstIndex(of: item) ?? 0
         let later = item.status == .later
+        let itemShared = isShared(item)
+        let moveKey = shortcut || (itemShared && !busy && correction == nil && !searching)
         return HStack(spacing: 8) {
             Button { move(to: list[index - 1]) } label: { Image(systemName: "chevron.left") }
-                .accessibilityLabel("Previous card").reviewKey(.leftArrow, when: shortcut).disabled(index == 0)
+                .accessibilityLabel("Previous card").reviewKey(.leftArrow, when: moveKey).disabled(index == 0)
             Text("\(index + 1) of \(list.count)").font(.note).monospacedDigit()
             Button { move(to: list[index + 1]) } label: { Image(systemName: "chevron.right") }
-                .accessibilityLabel("Next card").reviewKey(.rightArrow, when: shortcut).disabled(index + 1 >= list.count)
+                .accessibilityLabel("Next card").reviewKey(.rightArrow, when: moveKey).disabled(index + 1 >= list.count)
             Spacer(minLength: 0)
             if busy { ProgressView().controlSize(.small) }
-            Button(later ? "Return to list" : "Review later") { decide(later ? .resume : .later) }
-                .reviewKey("l", when: shortcut).disabled(!canSave)
+            if !itemShared {
+                Button(later ? "Return to list" : "Review later") { decide(later ? .resume : .later) }
+                    .reviewKey("l", when: shortcut).disabled(!canSave)
+            }
         }.buttonStyle(.tonal).disabled(busy || correction != nil)
             .padding(.horizontal, 14).padding(.vertical, 11).background(AppColors.panelBackground)
     }
@@ -420,8 +543,10 @@ struct IdentityReviewView: View {
 
     private func load(_ requested: IdentityLookup) async {
         guard !requested.cardID.isEmpty, let client = store.client else { return }
-        if correction != nil && detail?.item.version != requested.version {
-            problem = "The card changed. Reload it before confirming."
+        if correction != nil && !editable {
+            loading = false
+            checkedVersion = nil
+            problem = "The card changed. Check your unsaved details."
             return
         }
         loading = true
@@ -432,15 +557,21 @@ struct IdentityReviewView: View {
             try Task.checkCancellation()
             let result = try await client.identityDetail(requested.cardID, query: requested.query)
             guard !Task.isCancelled && lookup == requested else { return }
-            guard requested.version == result.item.version else {
+            guard requested.cardID == result.item.cardID, requested.version == result.item.version,
+                  requested.sharedImage == (result.item.sharedImage == true),
+                  requested.pageDispute == (result.item.pageDispute == true) else {
                 problem = "The card changed. Reload it before confirming."
                 return
             }
             if cleanup == nil { store.rememberIdentity(requested.cardID) }
-            if detail == nil, let draft, draft.card.id == result.item.cardID {
+            if !requested.sharedImage && requested.storeHold.isEmpty, detail == nil, let draft, draft.card.id == result.item.cardID {
                 correction = draft.identity(over: result.fields)
             }
-            if requested.query.isEmpty || detail == nil { detail = result }
+            if requested.query.isEmpty || detail == nil || requested.sharedImage != (detail?.item.sharedImage == true)
+                || requested.pageDispute != (detail?.item.pageDispute == true) {
+                checkedVersion = nil
+                detail = result
+            }
             choices = result.candidates
             problem = ""
         } catch {
@@ -468,13 +599,21 @@ struct IdentityReviewView: View {
         let source = store.collectionSource
         let checkedPair = checkedVersion == item.version
         let list = items
-        let index = list.firstIndex(of: item) ?? 0
+        let index = list.firstIndex { $0.matchesDetail(item) } ?? 0
         let next = index + 1 < list.count ? list[index + 1].cardID : index > 0 ? list[index - 1].cardID : ""
         busy = true
         Task {
             defer { busy = false }
             do {
-                let saved = try await client.decideIdentity(item, decision: decision, checkedPair: checkedPair)
+                guard source == store.collectionSource, store.isCurrent(client), !Task.isCancelled else { return }
+                if let issue = store.card(withId: item.id)?.positionIssue { throw APIError.httpError(409, issue) }
+                if let issue = store.sharedImageIssue(for: item.id) { throw APIError.httpError(409, issue) }
+                let saved: IdentityResult
+                if case .confirm(let fields) = decision {
+                    saved = try await store.confirmIdentity(item, fields: fields, using: client, checkedPair: checkedPair)
+                } else {
+                    saved = try await client.decideIdentity(item, decision: decision, checkedPair: checkedPair)
+                }
                 guard source == store.collectionSource else { return }
                 reset()
                 selection = next
@@ -538,7 +677,7 @@ private struct IdentityScans: View {
                     .multilineTextAlignment(.trailing)
             }
             HStack(spacing: 10) { photo(.front); photo(.back) }
-            if detail.boxHint != nil || !detail.facts.isEmpty {
+            if detail.item.sharedImage != true && store.sharedImageIssue(for: card) == nil && (detail.boxHint != nil || !detail.facts.isEmpty) {
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 5) {
                         ForEach(detail.facts, id: \.self) { Text($0).font(.note.weight(.medium)) }

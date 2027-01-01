@@ -4,6 +4,7 @@ import datetime
 import http.client
 import io
 import json
+import os
 import sqlite3
 import threading
 import urllib.error
@@ -11,6 +12,8 @@ import urllib.request
 
 import pytest
 from PIL import Image
+
+from synthetic_surround import scanner_surround
 
 pytest.importorskip("cv2")
 
@@ -210,7 +213,11 @@ def test_import_sportscardspro_csv_fills_psa8_checklist_and_preserves_across_csv
     assert (rows[0]["price_ungraded"], rows[0]["price_psa7"], rows[0]["price_psa8"], rows[0]["price_psa9"]) == (
         "75.00", "250.00", "1150.00", "2900.00"
     )
-    assert prices.judged_grade(rows[0]) == (8, 1150.0)
+    # A standalone guide still shows the historical grade 8 comparison.
+    # The image-free catalogue entry cannot recommend a physical submission.
+    guide_only = {k: v for k, v in rows[0].items() if k != "card_id"}
+    assert prices.judged_grade(guide_only) == (8, 1150.0)
+    assert prices.judged_grade(rows[0]) is None and prices.submission_quote(rows[0]) is None
     assert (rows[1]["price_ungraded"], rows[1]["price_psa8"], rows[1]["price_psa9"], rows[1]["price_psa10"]) == (
         "2.25", "11.50", "32.00", "175.00"
     )
@@ -342,12 +349,25 @@ def test_backup_copies_sqlite_db_cleanly_without_wal_files(tmp_path):
         conn.close()
 
 
-def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve_library):
+@pytest.mark.parametrize("blank", [False, True])
+def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve_library, blank):
     scans = tmp_path / "scans"
     scans.mkdir()
-    Image.new("RGB", (750, 1050), (245, 245, 238)).save(scans / "card1.jpg", dpi=(300, 300))
+    if blank:
+        # Keep the same calibrated Mini size in both cases. This control
+        # isolates missing print detail from a declared-size contradiction.
+        Image.new("RGB", (675, 937), (245, 245, 238)).save(scans / "card1.jpg", dpi=(300, 300))
+    else:
+        # A priced printing needs a usable capture before the app can show a grading scenario.
+        for name, ink, spacing in [("card1", (170, 60, 70), 19), ("card1_b", (40, 80, 90), 14)]:
+            card = Image.new("RGB", (675, 937), (245, 245, 238))
+            card.paste(ink, (38, 41, 637, 896))
+            for y in range(45, 867, spacing):
+                card.paste((232, 196, 77), (55, y, 620, y + 8))
+            card = scanner_surround(card, 14, name)
+            card.save(scans / f"{name}.jpg", dpi=(300, 300), quality=98, subsampling=0)
     library = tmp_path / "library"
-    capture.import_folder(scans, library, "box01", single_sided=True)
+    capture.import_folder(scans, library, "box01", single_sided=blank)
     columns, rows = app.read_catalogue(library)
     rows[0].update(year="1975", brand="TOPPS MINI", card_number="228", player="GEORGE BRETT",
                    card_code="1975-TOPPSMINI-228-BRETT", card_size="mini")
@@ -370,6 +390,9 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve
         raise AssertionError("job did not finish")
 
     with serve_library(library) as (_, base):
+        if not blank:
+            status, measured = call("/api/card/box01-0001/measure", {})
+            assert status == 200 and not measured["grade_review"]["ai_paused"]
         scp_csv = tmp_path / "scp.csv"
         scp_csv.write_text("console-name,product-name,loose-price,new-price,graded-price\n"
                            "Baseball Cards 1975 Topps Mini,George Brett #228 [RC],$70.00,$1100.00,$2800.00\n")
@@ -381,7 +404,17 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve
         state = call("/api/state")[1]
         assert state["price_db"]["guide_rows"] == 1 and state["price_db"]["psa8_rows"] == 1
         assert state["cards"][0]["price_psa8"] == "1100.00"
-        assert state["cards"][0]["judged_grade"] == "8"
+        if blank:
+            assert not state["cards"][0]["judged_grade"]
+            assert "Soft detail" in state["cards"][0]["grade_review"]["advice"]
+        else:
+            card = state["cards"][0]
+            assert not card["judged_grade"] and not card["submission_eligible"] and not card["grading_gain"]
+            status, chosen = call("/api/card/box01-0001", {"own_grade": "8", "_version": card["edit_version"]})
+            assert status == 200 and chosen["own_grade"] == "8"
+            state = call("/api/state")[1]
+            assert state["cards"][0]["judged_grade"] == "8"
+            assert state["cards"][0]["judged_price"] == "1100.00" and state["cards"][0]["submission_eligible"]
 
         # PriceCharting API endpoint (mocked fetch)
         monkeypatch.setattr(pricedb, "SECONDS_BETWEEN_CALLS", 0)
@@ -809,6 +842,54 @@ def test_csv_sync_preserves_variation_order_and_legacy_fields_across_interleaved
     with contextlib.closing(sqlite3.connect(tmp_path / pricedb.DB_FILE)) as db:
         ordered = db.execute("SELECT player FROM guide ORDER BY id").fetchall()
     assert [name for name, in ordered] == [direct[i]["player"] for i in (0, 2, 1)]
+
+
+@pytest.mark.parametrize("filename", [pricedb.CHECKLIST_FILE, pricedb.GUIDE_FILE])
+def test_csv_copy_keeps_database_revision_but_real_edit_with_same_size_and_date_refreshes(tmp_path, filename):
+    sets.add_set(tmp_path, "1971", "Topps", ["First Player #1|2"])
+    original = pricedb.all_lines(tmp_path)
+    revision = pricedb.revision(tmp_path)
+    path = tmp_path / filename
+    saved = path.read_bytes()
+    assert b"FIRST" in saved.upper()
+    stamp = path.stat()
+    for changed in (False, True):
+        copy = tmp_path / "other.csv"
+        copy.write_bytes(saved.replace(b"FIRST", b"OTHER").replace(b"First", b"Other") if changed else saved)
+        assert copy.stat().st_size == stamp.st_size
+        os.utime(copy, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        copy.replace(path)
+        assert (pricedb.all_lines(tmp_path) != original) is changed
+        assert (pricedb.revision(tmp_path) != revision) is changed
+
+
+def test_number_lookup_indexes_upgrade_in_place_and_keep_unknown_seasons(tmp_path):
+    sets.add_set(tmp_path, "1996", "Topps", ["Alex Smith #250|10|||150"], "base")
+    (tmp_path / pricedb.GUIDE_FILE).write_text(
+        "year,brand,card_number,player,price_ungraded,source,as_of\n"
+        "1996,Topps,250,ALEX SMITH,10,base,2026-10-01\n"
+        "1996,Topps Chrome,250,ALEX SMITH,150,chrome,2026-10-01\n"
+        "1997,Topps,250,SAM COOK,2,base,2026-10-01\n"
+        "1997,Topps,251,ANOTHER NAME,3,base,2026-10-01\n")
+    lines = pricedb.all_lines(tmp_path)
+    version = pricedb.revision(tmp_path)
+    path = tmp_path / pricedb.DB_FILE
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        # Reopen a populated database from before the year-specific indexes.
+        conn.execute("DROP INDEX idx_checklist_year_number")
+        conn.execute("DROP INDEX idx_guide_year_number")
+    for _ in range(2):
+        with pricedb.SqliteChecklist(tmp_path) as checklist:
+            assert [e["player"] for e in checklist.numbered_in_year("1996", "250")] == ["ALEX SMITH"]
+            assert not checklist.numbered_in_year("1997", "250")
+            assert [e["brand"].upper() for e in checklist.price_only_products("1996", "250")] == ["TOPPS CHROME"]
+            assert not checklist.price_only_products("1995", "250")
+            assert {e["year"] for e in checklist.price_only_products(None, "250")} == {"1996", "1997"}
+            assert [e["player"] for e in checklist.price_only_products("1997", "250")] == ["SAM COOK"]
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            for name in ("idx_guide_year_number", "idx_checklist_year_number"):
+                assert [item[2] for item in conn.execute(f"PRAGMA index_info({name})")] == ["year", "number_key"]
+        assert pricedb.revision(tmp_path) == version and pricedb.all_lines(tmp_path) == lines
 
 
 def test_csv_changed_while_importing_rolls_back_both_tables(tmp_path, monkeypatch):

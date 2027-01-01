@@ -1,8 +1,9 @@
 """A storage change must never relabel scans, lose an outstanding pull or move a different copy."""
 
 import pytest
+from PIL import Image
 
-from card_grading import activity, app, capture, rescan_center, storage
+from card_grading import activity, app, capture, grader, rescan_center, scan_backing, storage
 
 
 @pytest.fixture
@@ -18,6 +19,16 @@ def api(tmp_path, monkeypatch):
         dict(card_id="pending", second_look="review", position="4"),
         dict(card_id="c", card_code="other", position="10"),
     ]
+    (tmp_path / "images").mkdir()
+    for i, row in enumerate(rows):
+        row.update(dpi="600", feed_edge_ceilings="[]")
+        for side, shade in (("front", 15), ("back", 150)):
+            row[side + "_file"] = f"images/{i}-{side}.png"
+            Image.new("RGB", (40, 50), (20, shade, 15 * i)).save(tmp_path / row[side + "_file"])
+        source = grader.measurement_source(tmp_path, base | row)
+        row[scan_backing.MEASURE_MEDIA] = grader.measurement_seal(source, base | row, base | row, linked=i in (0, 2))
+    combined = "|".join(sorted(rows[i][scan_backing.MEASURE_MEDIA] for i in (0, 2)))
+    rows[0][scan_backing.MEASURE_MEDIA] = rows[2][scan_backing.MEASURE_MEDIA] = combined
     app.write_catalogue(tmp_path, [], [base | row for row in rows])
     return app.CardApp(tmp_path)
 
@@ -138,6 +149,19 @@ def test_a_card_that_goes_on_the_queue_again_is_to_be_pulled_again(api):
     queue("c", "")
     activity.undo(api, {"id": activity.history(api.library)["items"][0]["id"]})
     assert state() == "returned"
+
+
+def test_two_independent_receipts_cannot_certify_a_combined_copy_limit(api):
+    columns, rows = app.read_catalogue(api.library)
+    passes = [row for row in rows if row["card_id"] in {"a", "second"}]
+    independent = "|".join(sorted(
+        grader.measurement_seal(grader.measurement_source(api.library, row), row,
+                                row | {scan_backing.MEASURE_MEDIA: ""}) for row in passes))
+    for row in passes:
+        row[scan_backing.MEASURE_MEDIA] = independent
+    app.write_catalogue(api.library, columns, rows)
+    assert api.state()["home"]["storage"]["copies"] == [
+        {"card_ids": ["a", "b"], "measured": 1, "leaders": [], "limit": None}]
 
 
 def test_personal_pull_and_best_measured_copy_ignore_linked_scans(api):

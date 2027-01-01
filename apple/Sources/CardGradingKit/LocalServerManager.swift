@@ -3,6 +3,110 @@ import AppKit
 import Darwin
 import Foundation
 
+/// Capture the settings for one start. Later edits apply to the next child.
+struct LocalServerLaunch: Equatable {
+    let program: String
+    let library: URL
+    let port: Int
+    let token: String
+    let shareOnLAN: Bool
+    let modelURLs: String
+    let macReaderOnly: Bool
+
+    var shared: Bool { shareOnLAN && !macReaderOnly }
+    var host: String { shared ? "0.0.0.0" : "127.0.0.1" }
+    var address: String { "http://127.0.0.1:\(port)" }
+    var portIssue: String? {
+        // The CLI can print an ephemeral port. The app must be able to reach
+        // this particular child again to check its jobs before a stop or quit.
+        (1...65535).contains(port) ? nil : "Choose a local server port from 1 to 65535."
+    }
+    var arguments: [String] {
+        var args = ["--library", library.path, "--port", String(port), "--host", host, "--no_browser"]
+        if macReaderOnly {
+            // Omitting either URL would select a default model. The server flag
+            // also suppresses saved endpoints without rewriting the library.
+            args += ["--mac-reader-only", "--url", "", "--grader-url", ""]
+        } else if !modelURLs.isEmpty {
+            args += ["--url", modelURLs]
+        }
+        if !token.isEmpty { args += ["--token", token] }
+        return args
+    }
+
+    func tokenIssue(in environment: [String: String]) -> String? {
+        // The Python CLI defaults to this environment value when --token is
+        // absent. Public ping would succeed but this manager could never
+        // confirm the jobs are idle before Stop, Restart, or Quit.
+        guard token.isEmpty, let inherited = environment["CARD_GRADING_APP_TOKEN"],
+              !inherited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return "The server requires an access token. Enter one under This Mac in Tools before starting."
+    }
+
+    /// Run the selected installation even when the app was opened from a
+    /// development shell. Keep HOME and the scanner configuration unchanged
+    /// so all processes of this account still share the same feeder lock.
+    func childEnvironment(from parent: [String: String]) -> [String: String] {
+        var env = parent
+        for key in ["PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE", "PYTHONEXECUTABLE",
+                    "PYTHONPYCACHEPREFIX", "__PYVENV_LAUNCHER__", "CARD_GRADING_APP_TOKEN"] {
+            env.removeValue(forKey: key)
+        }
+        // tokenIssue checks inherited credentials before filtering. An
+        // explicit token is supplied only via the launch arguments.
+        for key in ["PYTHONNOUSERSITE", "PYTHONSAFEPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED"] {
+            env[key] = "1"
+        }
+        let search = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", parent["PATH"] ?? ""]
+        env["PATH"] = search.filter { !$0.isEmpty }.joined(separator: ":")
+        return env
+    }
+
+    /// Match the release product path used by reader_pipe.installed(). A
+    /// successful check is only a prerequisite. The server must confirm the mode.
+    func readerSetupIssue(executable: (String) -> Bool) -> String? {
+        guard macReaderOnly else { return nil }
+        let suffix = "/.venv/bin/card-grading-app"
+        guard program.hasPrefix("/"), program.hasSuffix(suffix), executable(program) else {
+            return "Choose the current checkout’s .venv/bin/card-grading-app in Server program."
+        }
+        guard executable(program.dropLast(suffix.count) + "/apple/.build/release/CardAtlasReader") else {
+            return "Build the CardAtlasReader release product in the same checkout, then start again."
+        }
+        return nil
+    }
+
+    enum Action: Equatable { case wait, start, attach(PingInfo), occupied }
+
+    @MainActor
+    func action(intentional: Bool, probe: () async throws -> PingInfo) async -> Action {
+        if macReaderOnly && !intentional { return .wait }
+        do {
+            let ping = try await probe()
+            // Even an apparently compatible server belongs to someone else.
+            if macReaderOnly { return .occupied }
+            return ping.ok ? .attach(ping) : .start
+        } catch is LocalConnectionRefused {
+            return .start
+        } catch {
+            return macReaderOnly ? .occupied : .start
+        }
+    }
+
+    func accepts(_ ping: PingInfo) -> Bool {
+        guard ping.ok else { return false }
+        guard macReaderOnly else { return true }
+        // Foundation drops /private from /private/tmp and /private/var.
+        // Match Python's Path.resolve() on the selected directory. Never
+        // follow a path supplied by a listener to establish this match.
+        guard ping.macReaderOnly, ping.app == "card-grading",
+              let key = ping.libraryKey, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let resolved = Darwin.realpath(library.path, nil) else { return false }
+        defer { free(resolved) }
+        return String(validatingCString: resolved) == ping.library
+    }
+}
+
 /// Manages the CardAtlas backend connection on macOS: defaults to the always-on NAS container,
 /// with an optional local Python `card-grading-app` engine mode for direct USB scanner use.
 @MainActor
@@ -69,6 +173,11 @@ public final class LocalServerManager: NSObject, ObservableObject {
     @Published public var shareOnLAN: Bool {
         didSet { defaults.set(shareOnLAN, forKey: Keys.shareOnLAN) }
     }
+    @Published public var macReaderOnly: Bool {
+        didSet { defaults.set(macReaderOnly, forKey: Keys.macReaderOnly) }
+    }
+    @Published public private(set) var runningMacReaderOnly = false
+    @Published public private(set) var confirmedReaderFolder = ""
     @Published public var modelURLs: String {
         didSet { defaults.set(modelURLs, forKey: Keys.modelURLs) }
     }
@@ -79,11 +188,13 @@ public final class LocalServerManager: NSObject, ObservableObject {
     private let defaults: UserDefaults
     private var startup: (id: UUID, task: Task<Void, Never>)?
     private var process: Process?
+    private var ownedClient: APIClient?
+    private weak var readerStore: AppStore?
     private var outputPipe: Pipe?
     /// How often a server that was just started is asked whether it is there.
     var answerPause: Duration = .milliseconds(200)
     private var netService: NetService?
-    private var terminationObserver: NSObjectProtocol?
+    private var decidingQuit = false
 
     private enum Keys {
         static let backendMode = "cardgrading.mac.backendMode"
@@ -93,16 +204,17 @@ public final class LocalServerManager: NSObject, ObservableObject {
         static let executablePath = "cardgrading.mac.executablePath"
         static let port = "cardgrading.mac.port"
         static let shareOnLAN = "cardgrading.mac.shareOnLAN"
+        static let macReaderOnly = "cardgrading.mac.macReaderOnly"
         static let modelURLs = "cardgrading.mac.modelURLs"
         static let lanToken = "cardgrading.mac.lanToken"
     }
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(defaults: UserDefaults = .standard, setupMacReader: Bool = false) {
         self.defaults = defaults
         let repoRoot = Self.discoverRepoRoot()
 
         let savedMode = defaults.string(forKey: Keys.backendMode).flatMap(BackendMode.init(rawValue:))
-        self.backendMode = savedMode ?? .remote
+        self.backendMode = setupMacReader ? .local : (savedMode ?? .remote)
         self.remoteServerURL = defaults.string(forKey: Keys.remoteServerURL) ?? AppStore.defaultNASServerURL
         self.remoteToken = defaults.string(forKey: Keys.remoteToken) ?? ""
 
@@ -117,21 +229,20 @@ public final class LocalServerManager: NSObject, ObservableObject {
         } else {
             self.shareOnLAN = defaults.bool(forKey: Keys.shareOnLAN)
         }
+        self.macReaderOnly = setupMacReader || defaults.bool(forKey: Keys.macReaderOnly)
         self.modelURLs = defaults.string(forKey: Keys.modelURLs)
             ?? "http://192.168.4.59:8001"
         self.lanToken = defaults.string(forKey: Keys.lanToken) ?? ""
         super.init()
 
-        self.lanURLs = Self.detectLANURLs(port: self.port)
-        self.terminationObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.stop()
-            }
+        if setupMacReader {
+            // Keep the next window launch in explicit-start mode, even if the
+            // previous preference would auto-start this folder with models.
+            defaults.set(true, forKey: Keys.macReaderOnly)
+            defaults.set(BackendMode.local.rawValue, forKey: Keys.backendMode)
         }
+
+        self.lanURLs = Self.detectLANURLs(port: self.port)
     }
 
     /// Whether the app has a server of its own running here, which it can stop.
@@ -142,10 +253,44 @@ public final class LocalServerManager: NSObject, ObservableObject {
     public var isServerOfOthers: Bool { backendMode == .local && status == .running(external: true) }
 
     /// What the server is doing, in a word or two.
-    public var statusText: String { isServerOfOthers ? "Started outside the app" : status.description }
+    public var statusText: String {
+        if backendMode == .local, macReaderOnly, case .error = status { return "Check setup" }
+        return isServerOfOthers ? "Started outside the app" : status.description
+    }
 
     public var localURLString: String {
         "http://127.0.0.1:\(port)"
+    }
+
+    private var localLaunch: LocalServerLaunch {
+        LocalServerLaunch(
+            program: (executablePath as NSString).expandingTildeInPath,
+            library: URL(fileURLWithPath: (libraryPath as NSString).expandingTildeInPath, isDirectory: true),
+            port: port, token: lanToken.trimmingCharacters(in: .whitespacesAndNewlines),
+            shareOnLAN: shareOnLAN, modelURLs: modelURLs.trimmingCharacters(in: .whitespacesAndNewlines),
+            macReaderOnly: macReaderOnly
+        )
+    }
+
+    private static func isProgram(_ path: String) -> Bool {
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && !directory.boolValue
+            && FileManager.default.isExecutableFile(atPath: path)
+    }
+
+    private func setupIssue(for plan: LocalServerLaunch) -> String? {
+        if let issue = plan.portIssue { return issue }
+        if plan.macReaderOnly {
+            // URL(fileURLWithPath:) would silently turn an empty or relative
+            // entry into a folder in the app's working directory.
+            let selected = (libraryPath as NSString).expandingTildeInPath
+            var directory: ObjCBool = false
+            guard selected.hasPrefix("/"), plan.library.standardizedFileURL.path != "/",
+                  FileManager.default.fileExists(atPath: selected, isDirectory: &directory), directory.boolValue else {
+                return "Choose an existing Library folder on this Mac before starting the reader."
+            }
+        }
+        return plan.readerSetupIssue(executable: Self.isProgram)
     }
 
     // MARK: - Lifecycle
@@ -153,16 +298,25 @@ public final class LocalServerManager: NSObject, ObservableObject {
     /// Windows come and go while the menu bar can still be scanning. Share a launch
     /// (including the port probe) and never terminate an owned process on window open.
     public func ensureRunning(store: AppStore) async {
+        await ensureRunning(store: store, intentional: false)
+    }
+
+    private func ensureRunning(store: AppStore, intentional: Bool) async {
         if let startup { await startup.task.value; return }
         if backendMode == .local, process?.isRunning == true { return }
         let id = UUID()
-        let task = Task { await self.connectOrLaunch(store: store) }
+        let mode = backendMode
+        let plan = localLaunch
+        let task = Task {
+            guard mode == self.backendMode, mode != .local || plan == self.localLaunch else { return }
+            await self.connectOrLaunch(store: store, intentional: intentional)
+        }
         startup = (id, task)
         await task.value
         if startup?.id == id { startup = nil }
     }
 
-    private func connectOrLaunch(store: AppStore) async {
+    private func connectOrLaunch(store: AppStore, intentional: Bool) async {
         guard !Task.isCancelled else { return }
         lanURLs = Self.detectLANURLs(port: port)
 
@@ -184,27 +338,62 @@ public final class LocalServerManager: NSObject, ObservableObject {
             return
         }
 
-        store.serverURLString = localURLString
-        store.authToken = lanToken
-
-        // If a server is already responding on this port (e.g., started from terminal), attach cleanly
-        let ping = try? await store.client?.ping()
-        guard !Task.isCancelled, process?.isRunning != true else { return }
-        if let ping, ping.ok {
-            status = .running(external: true)
-            appendLog("Attached to existing CardAtlas server at \(localURLString) (\(ping.libraryName))")
-            if shareOnLAN {
-                publishBonjour(libraryName: ping.libraryName)
-            }
+        let plan = localLaunch
+        if plan.macReaderOnly {
+            // The app can refresh independently of this launch, even if
+            // preflight fails. Disconnect a saved URL before validating it.
+            if !intentional && isServerOfOthers { return }
+            if !store.serverURLString.isEmpty { store.serverURLString = "" }
+        }
+        if let issue = plan.portIssue {
+            status = .error(issue)
+            appendLog(issue)
             return
         }
-
-        await launch(store: store)
+        guard let url = URL(string: plan.address) else { return }
+        if plan.macReaderOnly {
+            if intentional {
+                if let issue = setupIssue(for: plan) {
+                    status = .error(issue)
+                    appendLog(issue)
+                    return
+                }
+                status = .starting
+            }
+        } else {
+            store.serverURLString = plan.address
+            store.authToken = lanToken
+        }
+        let action = await plan.action(intentional: intentional) {
+            if plan.macReaderOnly {
+                return try await store.engineControlClient(at: url, token: "").localEnginePing()
+            }
+            return try await store.engineControlClient(at: url, token: plan.token).ping()
+        }
+        guard !Task.isCancelled, process?.isRunning != true, backendMode == .local else { return }
+        guard plan == localLaunch else {
+            status = .error("The local settings changed. Start the server again.")
+            return
+        }
+        switch action {
+        case .wait: return
+        case .occupied:
+            let message = "Could not confirm port \(plan.port) is free. Check the existing service before starting."
+            status = .error(message)
+            appendLog(message)
+        case .attach(let ping):
+            runningMacReaderOnly = ping.macReaderOnly
+            confirmedReaderFolder = ping.macReaderOnly ? ping.library : ""
+            status = .running(external: true)
+            appendLog("Attached to existing CardAtlas server at \(plan.address) (\(ping.libraryName))")
+            if plan.shared && !ping.macReaderOnly { publishBonjour(libraryName: ping.libraryName) }
+        case .start:
+            await launch(plan, store: store)
+        }
     }
 
     public func connectRemote(url: String, token: String, store: AppStore) async -> Bool {
-        guard canLeaveLocalEngine(store) else { return false }
-        stop()
+        guard await stopIfIdle(store: store) else { return false }
         backendMode = .remote
         remoteServerURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         remoteToken = token
@@ -215,20 +404,31 @@ public final class LocalServerManager: NSObject, ObservableObject {
 
     public func switchMode(_ mode: BackendMode, store: AppStore) async {
         if mode != backendMode {
-            guard canLeaveLocalEngine(store) else { return }
-            stop()
+            guard await stopIfIdle(store: store) else { return }
         }
         backendMode = mode
-        await ensureRunning(store: store)
+        if mode == .local && macReaderOnly {
+            // The local folder and executable are editable only after switching
+            // modes. Let the operator select them before the first launch.
+            await ensureRunning(store: store)
+            return
+        }
+        await ensureRunning(store: store, intentional: true)
         await store.refresh()
     }
 
-    private func launch(store: AppStore) async {
+    private func launch(_ plan: LocalServerLaunch, store: AppStore) async {
         guard !Task.isCancelled, process?.isRunning != true else { return }
+        let env = ProcessInfo.processInfo.environment
+        if let issue = plan.tokenIssue(in: env) {
+            status = .error(issue)
+            appendLog(issue)
+            return
+        }
         lanURLs = Self.detectLANURLs(port: port)
         status = .starting
 
-        let resolvedExec = resolveExecutable()
+        let resolvedExec = plan.macReaderOnly ? plan.program : resolveExecutable()
         guard let resolvedExec else {
             let msg = "Could not find 'card-grading-app'. Set its path in Tools, under This Mac."
             status = .error(msg)
@@ -236,35 +436,13 @@ public final class LocalServerManager: NSObject, ObservableObject {
             return
         }
 
-        let libURL = URL(fileURLWithPath: (libraryPath as NSString).expandingTildeInPath)
-        try? FileManager.default.createDirectory(at: libURL, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: plan.library, withIntermediateDirectories: true)
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: resolvedExec)
-        var args = [
-            "--library", libURL.path,
-            "--port", String(port),
-            "--host", shareOnLAN ? "0.0.0.0" : "127.0.0.1",
-            "--no_browser",
-        ]
-        let trimmedURLs = modelURLs.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedURLs.isEmpty {
-            args += ["--url", trimmedURLs]
-        }
-        let trimmedToken = lanToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedToken.isEmpty {
-            args += ["--token", trimmedToken]
-        }
-        proc.arguments = args
+        proc.arguments = plan.arguments
 
-        // Ensure Homebrew / SANE scanimage is on PATH when launched as a double-clicked .app
-        var env = ProcessInfo.processInfo.environment
-        let extraPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-        let currentPath = env["PATH"] ?? ""
-        let combinedPath = (extraPaths + [currentPath]).filter { !$0.isEmpty }.joined(separator: ":")
-        env["PATH"] = combinedPath
-        env["PYTHONUNBUFFERED"] = "1"
-        proc.environment = env
+        proc.environment = plan.childEnvironment(from: env)
 
         let pipe = Pipe()
         proc.standardOutput = pipe
@@ -287,9 +465,13 @@ public final class LocalServerManager: NSObject, ObservableObject {
                 self.outputPipe?.fileHandleForReading.readabilityHandler = nil
                 self.outputPipe = nil
                 self.process = nil
+                self.detachReader()
+                self.ownedClient = nil
                 self.stopBonjour()
                 if terminated.terminationStatus != 0 && self.status != .stopped {
-                    self.status = .error("Server exited (code \(terminated.terminationStatus))")
+                    self.status = .error(plan.macReaderOnly
+                        ? "Mac reader server exited. Check the current checkout and release build in the server log."
+                        : "Server exited (code \(terminated.terminationStatus))")
                 } else {
                     self.status = .stopped
                 }
@@ -299,7 +481,13 @@ public final class LocalServerManager: NSObject, ObservableObject {
         do {
             try proc.run()
             process = proc
-            appendLog("Started \(resolvedExec) on \(shareOnLAN ? "0.0.0.0" : "127.0.0.1"):\(port)")
+            // Keep the port and token used to launch this particular child.
+            // The user may already have edited the values for its successor.
+            // A reader-only start must verify the listener before sharing a token.
+            ownedClient = URL(string: plan.address).map {
+                store.engineControlClient(at: $0, token: plan.macReaderOnly ? "" : plan.token)
+            }
+            appendLog("Started \(resolvedExec) on \(plan.host):\(plan.port)")
         } catch {
             status = .error(error.localizedDescription)
             appendLog("Failed to launch server: \(error.localizedDescription)")
@@ -308,65 +496,131 @@ public final class LocalServerManager: NSObject, ObservableObject {
 
         // Wait up to 6 seconds for /api/ping to respond. The first start after an update or a restart of the Mac can
         // take longer: the app opens with the library that it keeps, and the server is waited for behind the scenes.
-        store.serverURLString = localURLString
-        store.authToken = trimmedToken
-        guard let client = store.client else { return }
+        if !plan.macReaderOnly {
+            store.serverURLString = plan.address
+            store.authToken = plan.token
+        }
+        guard let client = ownedClient else { return }
         for _ in 0 ..< 30 {
-            if await hasOpened(proc, client: client, store: store) { return }
+            if await hasOpened(proc, plan: plan, client: client, store: store) { return }
             try? await Task.sleep(for: answerPause)
         }
         appendLog("The server has not answered yet")
         Task { [weak self, port, pause = answerPause * 5] in
             for look in 1... {
                 try? await Task.sleep(for: pause)
-                guard let self, await !self.hasOpened(proc, client: client, store: store) else { return }
+                guard let self, await !self.hasOpened(proc, plan: plan, client: client, store: store) else { return }
                 if look == 120 { self.status = .error("Server did not respond on port \(port)") }
             }
         }
     }
 
     /// Asks the server that was just started whether it is there. False when it runs and has not answered yet.
-    private func hasOpened(_ proc: Process, client: APIClient, store: AppStore) async -> Bool {
+    private func hasOpened(_ proc: Process, plan: LocalServerLaunch, client: APIClient, store: AppStore) async -> Bool {
         guard process === proc, proc.isRunning else { return true }
-        let ping = try? await client.ping()
+        let ping = try? await (plan.macReaderOnly ? client.localEnginePing() : client.ping())
         guard !Task.isCancelled, process === proc, proc.isRunning else { return true }
-        guard let ping, ping.ok else { return false }
-        status = .running(external: false)
-        if shareOnLAN {
-            publishBonjour(libraryName: ping.libraryName)
+        guard let ping else { return false }
+        guard plan.accepts(ping) else {
+            guard plan.macReaderOnly else { return false }
+            status = .error("The server did not confirm Mac reader mode and the selected library. Check the server log.")
+            return true
         }
+        if plan.macReaderOnly {
+            ownedClient = store.engineControlClient(at: client.baseURL, token: plan.token, reader: ping)
+            readerStore = store
+            store.openMacReader(at: plan.address, token: plan.token, confirmed: ping)
+        }
+        runningMacReaderOnly = ping.macReaderOnly
+        confirmedReaderFolder = ping.macReaderOnly ? ping.library : ""
+        status = .running(external: false)
+        if plan.shared && !ping.macReaderOnly { publishBonjour(libraryName: ping.libraryName) }
         await store.refresh()
         return true
     }
 
-    private func canLeaveLocalEngine(_ store: AppStore) -> Bool {
-        guard process?.isRunning == true, store.isScanLaneBusy else { return true }
-        store.showToast("Finish or cancel the scan before changing the local server.")
-        return false
+    private func detachReader() {
+        if let readerStore, readerStore.serverURLString == ownedClient?.baseURL.absoluteString {
+            readerStore.serverURLString = ""
+        }
+        readerStore = nil
+        runningMacReaderOnly = false
+        confirmedReaderFolder = ""
+    }
+
+    public func changingServerWouldInterruptJobs(store: AppStore) -> Bool {
+        store.changingServerWouldInterruptCapture || store.startingMacRead || (ownsServer && store.isWorkLaneBusy)
+    }
+
+    /// AppKit asks before ordinary Dock, shortcut or system quits. By
+    /// willTerminate it is already too late to check a remote job submission.
+    public func requestQuit(store: AppStore, reply: @escaping @MainActor (Bool) -> Void) -> NSApplication.TerminateReply {
+        if decidingQuit { return .terminateLater }
+        if changingServerWouldInterruptJobs(store: store) {
+            store.showToast("Finish or stop the active job before quitting.")
+            return .terminateCancel
+        }
+        if !ownsServer {
+            stop()
+            return .terminateNow
+        }
+        decidingQuit = true
+        Task {
+            let approved = await stopIfIdle(store: store)
+            decidingQuit = false
+            reply(approved)
+        }
+        return .terminateLater
+    }
+
+    @discardableResult
+    public func stopIfIdle(store: AppStore) async -> Bool {
+        guard !changingServerWouldInterruptJobs(store: store) else {
+            store.showToast("Finish or stop the active job before changing the server.")
+            return false
+        }
+        if let owned = process, owned.isRunning {
+            guard let ownedClient, await ownedClient.confirmsIdleEngine(requireWork: runningMacReaderOnly),
+                  process === owned, !changingServerWouldInterruptJobs(store: store) else {
+                store.showToast("Could not confirm both jobs are idle. Check Jobs before changing the server.")
+                return false
+            }
+        }
+        stop()
+        return true
     }
 
     public func restart(store: AppStore) async {
-        guard canLeaveLocalEngine(store) else { return }
+        let mode = backendMode, plan = localLaunch
+        if mode == .local, let issue = setupIssue(for: plan) {
+            if !ownsServer && !status.isRunning { status = .error(issue) }
+            store.showToast(issue)
+            appendLog(issue)
+            return
+        }
         let previous = process
-        stop()
+        guard await stopIfIdle(store: store) else { return }
         if let previous {
             // Let the old listener release the port before probing it.
             for _ in 0 ..< 60 where previous.isRunning {
                 try? await Task.sleep(for: .milliseconds(50))
             }
         }
-        await ensureRunning(store: store)
+        guard !Task.isCancelled, mode == backendMode, plan == localLaunch else { return }
+        await ensureRunning(store: store, intentional: true)
         if isServerOfOthers {
             store.showToast("Not restarted. This server was started outside the app: stop it there first.")
         }
     }
 
-    public func stop() {
+    func stop() {
         startup?.task.cancel()
         startup = nil
         stopBonjour()
         outputPipe?.fileHandleForReading.readabilityHandler = nil
         outputPipe = nil
+        detachReader()
+        ownedClient = nil
         if let proc = process {
             process = nil
             if proc.isRunning {

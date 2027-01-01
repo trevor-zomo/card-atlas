@@ -24,25 +24,37 @@ def _digest(path: Path, changes: tuple) -> str:
     return digest.hexdigest()
 
 
+def file_digest(root: Path, relative: str | Path) -> str:
+    """Read only regular files inside the resolved library, with the same cache as drafts."""
+    try:
+        path = (root / relative).resolve()
+        if path.is_relative_to(root) and path.is_file():
+            st = path.stat()
+            return _digest(path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return ""
+
+
 def signature(library: Path, row: dict) -> str:
     fields = [str(row.get(k) or "") for k in FIELDS]
+    if row.get("inherited_set"):
+        fields.append(row["inherited_set"])
     root = library.resolve()
     for key in ("front_file", "back_file"):
-        path = (root / (row.get(key) or "")).resolve()
-        try:
-            if path.is_relative_to(root) and path.is_file():
-                st = path.stat()
-                fields.append(_digest(path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
-                continue
-        except OSError:
-            pass
-        fields.append("")
+        fields.append(file_digest(root, row.get(key) or ""))
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
-def records(library: Path) -> dict[str, dict]:
+def records(library: Path, *, ids: list[str] | None = None) -> dict[str, dict]:
+    query = "SELECT card_id, record FROM identity_reviews"
+    if ids is not None and len(ids) < 500:
+        if not ids:
+            return {}
+        query += " WHERE card_id IN (" + ",".join("?" for _ in ids) + ")"
+        return {cid: json.loads(data) for cid, data in catalogue.review_data(library, query, tuple(ids))}
     return {cid: json.loads(data) for cid, data in catalogue.review_data(
-        library, "SELECT card_id, record FROM identity_reviews")}
+        library, query)}
 
 
 def current(library: Path, row: dict, saved: dict) -> dict:
@@ -52,15 +64,20 @@ def current(library: Path, row: dict, saved: dict) -> dict:
 
 def held_ids(library: Path, rows: list[dict]) -> set[str]:
     """Background work must not rewrite cards in the collector's review queue."""
-    from card_grading import capture_quality
+    from card_grading import capture_quality, match_evidence
 
     saved = records(library)
-    return {r["card_id"] for r in rows if capture_quality.pair_flagged(r)
+    return {r["card_id"] for r in rows if capture_quality.pair_flagged(r) or match_evidence.pair_hold(r)
             or (not r.get("card_code") and current(library, r, saved))}
 
 
 def version(library: Path, row: dict, record: dict) -> str:
-    return signature(library, row) + "-" + record.get("revision", "")
+    return version_for(signature(library, row), record)
+
+
+def version_for(checked_signature: str, record: dict) -> str:
+    """Use the same observed image bytes for the version check and the eventual write."""
+    return checked_signature + "-" + record.get("revision", "")
 
 
 def store(db, cid: str, record: dict) -> None:

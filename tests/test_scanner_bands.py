@@ -86,8 +86,10 @@ def test_negative_controls_independent_loads_and_curve_tolerances():
 
 def test_preview_only_discounts_matching_shadow_pixels_and_preserves_damage():
     profile = {"bottom": model()}
-    original = defects.inspect(scan(), 600, "front")["defects"]
-    view = defects.inspect(scan(), 600, "front", profile=profile)
+    back = scan()
+    back.paste(PAPER, (14, 1058, 764, 1064))
+    original = defects.inspect(scan(), 600, "front", other=back)["defects"]
+    view = defects.inspect(scan(), 600, "front", profile=profile, other=back)
     d = view["defects"]
     assert d.pop("scanner_profile")["ceiling"] == 10
     for name in ("bl", "br"):
@@ -101,7 +103,7 @@ def test_preview_only_discounts_matching_shadow_pixels_and_preserves_damage():
     damaged = stained["corners"]["bl"]
     assert damaged["marks"] and damaged["shadow"] and damaged["profile_protected"] and not damaged["profile"]
     assert stained["ceiling"] == stained["scanner_profile"]["ceiling"]
-    rejected = defects.inspect(scan(), 600, "front", profile={})["defects"]
+    rejected = defects.inspect(scan(), 600, "front", profile={}, other=back)["defects"]
     assert rejected["scanner_profile"]["ceiling"] == 9 and rejected["without_shadows"] == 10
     for side, options in [("back", {}), ("front", {"missing_pair": True}), ("front", {"suspect_pair": True})]:
         assert "scanner_profile" not in defects.inspect(scan(), 600, side, profile=profile, **options)["defects"]

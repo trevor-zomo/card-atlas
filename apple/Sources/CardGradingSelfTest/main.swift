@@ -175,8 +175,8 @@ func testLiveServer(urlString: String) async throws {
     check(ping.ok && ping.app == "card-grading" && ping.cards > 0, "live ping")
     let state = try await client.fetchState()
     check(state.cards.count > 100 && !state.sets.isEmpty, "live state decoded \(state.cards.count) cards")
-    let scanners = try await client.fetchScanners()
-    check(scanners.installed, "live scanners endpoint")
+    // A library contract check must never probe attached scanners. Discovery is exercised
+    // only with a protocol mock in the test suite.
     if let first = state.cards.first(where: { !$0.frontFile.isEmpty }) {
         let img = try await client.fetchImageData(relativePath: first.frontFile, width: 120)
         check((img.data?.count ?? 0) > 100 && img.etag != nil, "live image fetch + ETag")
@@ -193,6 +193,7 @@ let addedCardFields = [
     "unread", "needs_look", "worth", "grading_gain", "worth_grading", "long_gain", "long_shot",
     "grading_note", "corners_seen", "closer_look", "ladder",
     "grade_review", "ai_grade", "ai_expected", "ai_model", "ai_prob_map", "ai_ev", "edit_version", "image_revision",
+    "protection", "front_original", "back_original",
 ]
 let currentAIFields: Set<String> = ["ai_grade", "ai_expected", "ai_probs", "ai_model", "ai_prob_map", "ai_ev"]
 let removedCardFields = [
@@ -228,17 +229,40 @@ func sameNumber(_ raw: Any?, _ decoded: Int?) -> Bool {
     if isAbsent(raw) { return decoded == nil }
     if let text = raw as? String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? decoded == nil : Double(trimmed).map { Int($0.rounded()) } == decoded
+        if trimmed.isEmpty { return decoded == nil }
+        guard let number = Double(trimmed), let integer = Int(exactly: number) else { return false }
+        return integer == decoded
     }
-    if let number = raw as? NSNumber { return Int(number.doubleValue.rounded()) == decoded }
+    if let number = raw as? NSNumber, let integer = Int(exactly: number.doubleValue) { return integer == decoded }
     return false
 }
 
 /// Check the shared API contract. The server alone computes the individual grade thresholds.
-func validEvidence(_ review: GradeReview, _ explanation: GradeExplanation) -> Bool {
+func validEvidence(_ review: GradeReview, _ explanation: GradeExplanation,
+                   isProtected: Bool, fields: [String: Any], card: [String: Any]) -> Bool {
     let factors = explanation.factors
+    guard !explanation.basis.isEmpty, !explanation.support.isEmpty, !explanation.outlook.isEmpty else { return false }
+    if review.action == "verify" && factors.isEmpty {
+        // A pair dispute discovered after measurement withdraws all claims about the combined card.
+        // Require an explicit hold, including the public quote fields. Nil decoding alone is insufficient.
+        let withdrawn = ["ceiling", "evidence_limit", "prediction", "within_one", "front_corners", "back_corners"]
+        let hidden = ["ai_grade", "ai_expected", "ai_probs", "scan_grade", "condition_grade", "centring_grade",
+                      "corners_seen", "back_corners_seen", "grading_gain", "long_gain", "judged_grade",
+                      "judged_price", "long_grade", "long_price"]
+        return (review.level == "unrated" || (!isProtected && review.level == "low")) &&
+            fields["ai_paused"] as? Bool == true && fields["edge_status"] as? String == "pending" &&
+            (fields["edge_ceilings"] as? [Any])?.isEmpty == true && withdrawn.allSatisfy { isAbsent(fields[$0]) } &&
+            !review.advice.isEmpty && explanation.basis == review.advice && explanation.support == review.limiter &&
+            hidden.allSatisfy { sameText(card[$0], "") } && isAbsent(card["ai_ev"]) &&
+            (card["ai_prob_map"] as? [String: Any])?.isEmpty == true &&
+            ["submission_eligible", "worth_grading", "long_shot"].allSatisfy { card[$0] as? Bool == false }
+    }
+    if isProtected {
+        // The holder can obscure the edges. No measured limits or predictions are valid here.
+        return factors.isEmpty && review.level == "unrated" && review.ceiling == nil && review.prediction == nil &&
+            review.frontCorners == nil && review.backCorners == nil
+    }
     guard factors.count == 2, factors.first?.area == "centering",
-          !explanation.basis.isEmpty, !explanation.support.isEmpty, !explanation.outlook.isEmpty,
           factors.allSatisfy({ !$0.name.isEmpty && !$0.detail.isEmpty && ["front", "back", ""].contains($0.side) })
     else { return false }
     let limits = factors.compactMap(\.limit)
@@ -302,6 +326,7 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
         ("long_price", \.longPrice), ("centring_grade", \.centringGrade), ("scan_grade", \.scanGrade),
         ("condition_grade", \.conditionGrade), ("set_aside", \.setAside), ("triage", \.triage), ("miscut", \.miscut),
         ("ai_grade", \.aiGrade), ("ai_expected", \.aiExpected), ("ai_model", \.aiModel),
+        ("protection", \.protection), ("front_original", \.frontOriginal), ("back_original", \.backOriginal),
     ]
     let flagFields: [(String, KeyPath<Card, Bool>)] = [
         ("unread", \.unread), ("needs_look", \.needsLook), ("worth_grading", \.worthGrading), ("long_shot", \.longShot),
@@ -338,7 +363,9 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
                     mismatch("grade_review", card.cardId)
                 }
                 if let explanation = review.explanation {
-                    if !validEvidence(review, explanation) { mismatch("grade_review.explanation", card.cardId) }
+                    if !validEvidence(review, explanation, isProtected: card.isProtected, fields: fields, card: rawCard) {
+                        mismatch("grade_review.explanation", card.cardId)
+                    }
                 } else {
                     withoutEvidence += 1
                 }

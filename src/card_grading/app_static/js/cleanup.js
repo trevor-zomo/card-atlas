@@ -69,17 +69,25 @@ function cleanupCard(pass, body, actions) {
   const kind = {pair:"Check the scan pair", identity:"Check the identity", rescan:"Rescan this copy"}[step.kind];
   const name = card.card_code ? cardTitle(card) : card.card_id;
   const scan = step.scan || {card_id:step.card_id};
+  const pending = identityQueue().items.find(item => item.card_id === step.card_id);
+  const shared = sharedScan(scan) || !!scan.shared_faces || (pending && sharedScan(pending));
   body.append(h("div", {className:"cleanup-card"},
     h("h3", {}, name === card.card_id ? kind : name),
     centerText([name === card.card_id ? "" : kind, locateCard(card)].filter(Boolean).join(" · "))));
-  if (step.clue) body.append(h("div", {className:"cleanup-clue"},
+  if (step.clue && !shared) body.append(h("div", {className:"cleanup-clue"},
     h("span", {}, "Compare with the checklist"),
     h("strong", {}, identitySet(step.clue) + " · " + nice(step.clue.player))));
   body.append(h("div", {className:"repair-pair"}, repairFace(scan,"front",{readOnly:true}), repairFace(scan,"back",{readOnly:true})),
     h("p", {className:"cleanup-reason"}, step.reason));
+  if (shared) {
+    if (scan.shared_faces) body.append(h("strong", {}, scan.shared_faces));
+    body.append(centerText("Restore separate images before checking the identity or grade."));
+  }
   if (!pass.active) return;
   const id = step.card_id;
-  if (step.kind === "rescan") {
+  if (shared) {
+    actions.append(centerButton("Compare and repair", () => openRepairs(id, "pair"), "primary"));
+  } else if (step.kind === "rescan") {
     const current = state.rescan_session?.current;
     if (current && current.card_id !== id)
       body.append(centerText("Finish or end the current rescan for " + current.card_id + " before starting this one."));
@@ -93,7 +101,7 @@ function cleanupCard(pass, body, actions) {
       body.append(centerText("Compare both sides with the physical card."));
       actions.append(centerButton("Compare and repair", () => openRepairs(id, "pair"), "primary"));
     }
-    if (identityQueue().items.some(item => item.card_id === id))
+    if (pending)
       actions.append(centerButton(step.kind === "pair" ? "Verify identity" : "Check details",
         () => openIdentities("active", id), step.kind === "pair" ? "" : "primary"));
   }

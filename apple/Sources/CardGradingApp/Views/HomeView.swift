@@ -73,12 +73,33 @@ struct HomeView: View {
     // MARK: - Portfolio Hero Card
 
     private var portfolioHeroCard: some View {
-        // Value, card count and queue size are the server's own totals.
-        let totalValue = store.libraryValue
+        let valueSummary = store.libraryValueSummary
         let cardCount = store.libraryCardCount
         let valued = store.valuedCardCount
-        let hasPrices = valued > 0 || (totalValue ?? 0) > 0
-        let queuedCount = store.submissionCount
+        let queue = store.submissionSummary
+        let queuedCount = queue.cardCount
+
+        let valueHeadline: String
+        let valueSubtitle: String?
+        switch valueSummary {
+        case .amount(let total):
+            valueHeadline = CardLogic.formatMoney(total)
+            valueSubtitle = valued > 0 && valued < cardCount
+                ? "Based on \(valued.formatted()) of \(cardCount.formatted()) cards with a value."
+                : nil
+        case .none:
+            valueHeadline = "No prices yet"
+            valueSubtitle = "Enter a value on a card or match it to a price guide."
+        case .unavailable(let valuedCount, let held):
+            valueHeadline = "Value unavailable"
+            if held {
+                valueSubtitle = valuedCount == 0
+                    ? "Verify held scans before relying on guide prices."
+                    : "\(valuedCount.formatted()) \(valuedCount == 1 ? "card has" : "cards have") a confirmed value. Verify held scans to update the total."
+            } else {
+                valueSubtitle = "\(valuedCount.formatted()) \(valuedCount == 1 ? "card has" : "cards have") a value. Refresh to update the total."
+            }
+        }
 
         return SectionCard(spacing: 16) {
             HStack(alignment: .top) {
@@ -87,20 +108,17 @@ struct HomeView: View {
                         .font(.note.weight(.semibold))
                         .foregroundStyle(AppColors.muted)
 
-                    Text(hasPrices ? (totalValue.map(CardLogic.formatMoney) ?? "Unavailable") : "No prices yet")
+                    Text(valueHeadline)
                         .font(.largeTitle.weight(.bold))
                         .monospacedDigit()
                         .foregroundStyle(AppColors.ink)
                         .minimumScaleFactor(0.75)
                         .lineLimit(1)
-                    if !hasPrices {
-                        Text("Enter a value on a card or match it to a price guide.")
+                    if let valueSubtitle {
+                        Text(valueSubtitle)
                             .font(.note)
                             .foregroundStyle(AppColors.muted)
-                    } else if valued > 0 && valued < cardCount {
-                        Text("Based on \(valued.formatted()) of \(cardCount.formatted()) cards with a value.")
-                            .font(.note)
-                            .foregroundStyle(AppColors.muted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -128,6 +146,12 @@ struct HomeView: View {
                     PillBadge(
                         text: "\(queuedCount) to send to PSA",
                         tone: .accent,
+                        systemImage: "checkmark.seal"
+                    )
+                } else if queue.status == .reviewRequired {
+                    PillBadge(
+                        text: "Review PSA queue",
+                        tone: .warn,
                         systemImage: "checkmark.seal"
                     )
                 }
@@ -201,8 +225,18 @@ struct HomeView: View {
     // MARK: - Pro Grading Funnel Grid
 
     private var gradingFunnelSection: some View {
-        let queuedCount = store.submissionCount
-        let queuedNet = store.submissionNet
+        let queue = store.submissionSummary
+        let queuedCount = queue.cardCount
+        let queueSubtitle: String = switch queue.status {
+        case .verifiedNet(let net):
+            "\(CollectorStyle.signedMoney(net, compact: true)) at selected grades"
+        case .heldFeesOnly(let net):
+            "Fees only \u{00b7} \(CollectorStyle.signedMoney(net, compact: true))"
+        case .reviewRequired:
+            "Review the queue"
+        case nil:
+            queuedCount > 0 ? "Ready to export" : "Nothing queued yet"
+        }
         let closerLookCount = store.closerLookCards.count
         #if os(macOS)
         let columns = [GridItem(.adaptive(minimum: 200), spacing: 12)]
@@ -231,9 +265,7 @@ struct HomeView: View {
                 funnelTile(
                     title: "To send to PSA",
                     value: "\(queuedCount)",
-                    subtitle: queuedCount > 0
-                        ? (queuedNet.map { "\(CollectorStyle.signedMoney($0, compact: true)) est. net" } ?? "Ready to export")
-                        : "Nothing queued yet",
+                    subtitle: queueSubtitle,
                     systemImage: "checkmark.seal.fill",
                     tint: AppColors.accent
                 ) {
@@ -419,10 +451,17 @@ struct HomeView: View {
                         .lineLimit(1)
                 }
 
-                if set.value > 0 {
-                    Text(CollectorStyle.compactMoney(set.value))
+                switch store.setValueSummary(for: set) {
+                case .amount(let amount):
+                    Text(CollectorStyle.compactMoney(amount))
                         .font(.note.weight(.semibold).monospacedDigit())
                         .foregroundStyle(AppColors.ink)
+                case .unavailable:
+                    Text("Value unavailable")
+                        .font(.note.weight(.medium))
+                        .foregroundStyle(AppColors.muted)
+                case .none:
+                    EmptyView()
                 }
             }
 

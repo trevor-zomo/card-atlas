@@ -14,14 +14,20 @@ function renderHome(kept = state.cards?.filter(card => !isRescan(card))) {
       homeLink("folder", "Import a folder", "Use scans saved on the library computer.", () => startIntake("folder")),
       homeLink("search", "Checklists & prices", "Browse the local guide by sport, year or player.", openGuide));
     if (state.home?.cleanup?.active) actions.append(homeLink("check", "Finish cleanup", "", openCleanup));
-    if (state.home?.loads?.length) actions.append(homeLink("history", "Import history", "", () => openInbox("history")));
+    if (state.home?.inbox && (state.home.loads?.length || state.failed_scans?.length || interruptedImport()))
+      actions.append(homeLink("history", "Import history", state.failed_scans?.length ? "Open saved scans" : "",
+        () => openInbox("history")));
     if (state.activity?.cursor) actions.append(homeLink("undo", "Recover deleted cards", "", () => openActivity("", "", true)));
     host.replaceChildren(...(state.home ? [homeSource()] : []), firstBox(), actions);
     return;
   }
   if (!state.home?.inbox || !state.home.storage) return;
   const priced = kept.filter(valued).length;
-  collectionOverview(host, kept, priced, state.totals);
+  collectionOverview(host, kept, priced, confirmedTotals(kept));
+  const conflicts = positionGroups();
+  if (conflicts.length) host.prepend(homeLink("compare","Check feeder positions",
+    "Conflicting copy links · " + conflicts.length + ". Grading is paused on these scans.",
+    () => openCenter("matches")));
 }
 
 function topSets() {
@@ -57,7 +63,9 @@ function rememberVisit() {
   if (!visits.has(key)) {
     const valid = previous && log.cursor >= previous.cursor && log.added >= previous.added && log.edits >= previous.edits;
     const added = valid && log.added - previous.added, edits = valid && log.edits - previous.edits;
-    const changes = [added && cardsOf(added) + " added", edits && edits + (edits === 1 ? " change" : " changes")].filter(Boolean);
+    // Activity counts every saved capture, including repeat scans of the same card.
+    const changes = [added && added + (added === 1 ? " capture saved" : " captures saved"),
+      edits && edits + (edits === 1 ? " change" : " changes")].filter(Boolean);
     visits.set(key, !valid ? "" : changes.length ? "Since your last visit · " + changes.join(" · ") : "No changes since your last visit");
   }
   store(key, JSON.stringify({cursor:log.cursor, added:log.added, edits:log.edits}));
@@ -166,8 +174,8 @@ function reviewHome(inbox, resume, recent) {
   const card = first && byId.get(first.card_id);
   const title = current ? "Rescan in progress" : !inbox.items.length ? "You’re caught up" :
     available.length ? cardsOf(inbox.items.length) + " to review" : cardsOf(inbox.items.length) + " saved for later";
-  const text = current ? current.message : next ? reviewName(next.kind) + " · " + (card?.location?.title || first.card_id)
-    : "Your scans and copy decisions are up to date.";
+  const text = current ? current.message : next ? reviewName(next.kind) + " · " + (cardLocation(card) || first.card_id)
+    : "No open inbox checks. Import summaries show corner coverage and backing separately.";
   const primary = current ? () => openCenter("session") : first ?
     () => openInbox("review", resume?.id, group, inbox.resume_card || "") : () => showTab("scan");
   const stack = [];
@@ -214,7 +222,7 @@ function collectionOverview(host, kept, priced, totals) {
   const load = loads.find(load => load.card_ids.length), count = kept.length;
   const allIDs = load?.card_ids || [];
   const recent = cardsFor(allIDs);
-  const completed = kept.filter(c => c.ai_grade).length;
+  const completed = kept.filter(hasAIGrade).length;
   const latest = h("section", {className:"last-import"},
     h("div", {className:"home-section-head"}, h("h2", {}, "Latest import"),
       centerButton("All imports", () => openInbox("history"))),
@@ -258,11 +266,13 @@ function collectionOverview(host, kept, priced, totals) {
     (info?.reachable == null ? "checking" : info.reachable ? "online" : "offline"), () => openModelSettings(field));
   children.push(h("section", {className:"panel home-processing"},
     h("div", {className:"home-section-head"}, h("h2", {}, "Processing"), centerButton("Tools", () => showTab("tools"))),
-    centerText([state.queue?.state === "paused" ? "Automatic processing paused" :
+    centerText(state.mac_reader_only ? "Mac reader only · Choose saved pairs in Identify cards. AI grading is off." :
+      [state.queue?.state === "paused" ? "Automatic processing paused" :
       state.queue?.cards ? cardsOf(state.queue.cards) + " waiting" : "Up to date",
       completed.toLocaleString() + " of " + count.toLocaleString() + " AI graded"].join(" · ")),
-    h("div", {className:"continue-links"}, button("Reader",state.reader,"readerurl"),
-      button("AI grader",state.grader,"graderurl"), centerButton("Identify cards", () => openIdentities()),
+    h("div", {className:"continue-links"},
+      !state.mac_reader_only && [button("Reader",state.reader,"readerurl"), button("AI grader",state.grader,"graderurl")],
+      centerButton("Identify cards", () => openIdentities()),
       centerButton("Scan repair", () => openRepairs()), centerButton("Rescan Center", () => openCenter()),
       state.home.cleanup && centerButton(state.home.cleanup.active ? "Resume cleanup" : "Guided cleanup", openCleanup))));
   host.replaceChildren(...children);

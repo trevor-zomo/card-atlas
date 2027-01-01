@@ -10,23 +10,29 @@ struct CardQuickGradeSectionView: View {
     let onSaveGrade: (String) -> Void
 
     var body: some View {
+        let live = store.card(withId: card.cardId) ?? card
+        let issue = store.decisionHoldReason(for: card) ?? store.pendingReadIssue(for: live.id)
+        let held = issue != nil
+        let canClear = !live.ownGrade.isEmpty && store.positionConflictIssue(for: card) == nil && store.connectionStatus.isOnline
         SectionCard(padding: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("My own grade")
                         .font(.heading)
-                    Text("Your grade takes priority in the value comparison. Clear it to use the estimate again.")
+                    Text(held ? (issue ?? "Check the scan pair before setting a grade.") :
+                         live.aiGradingPaused ? "Your grade is a personal record. Automatic grading stays paused." :
+                         "Your grade takes priority in the value comparison. Clear it to use the estimate again.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
                 Spacer()
-                if !card.ownGrade.isEmpty {
+                if !live.ownGrade.isEmpty {
                     Button("Clear") {
                         onSaveGrade("")
                     }
                     .buttonStyle(.tonal)
                     .controlSize(.mini)
-                    .disabled(!store.connectionStatus.isOnline)
+                    .disabled(!canClear)
                 }
             }
 
@@ -38,7 +44,7 @@ struct CardQuickGradeSectionView: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
                 ForEach(1 ... 10, id: \.self) { g in
                     let str = String(g)
-                    let active = card.ownGrade == str
+                    let active = live.ownGrade == str
                     Button {
                         onSaveGrade(active ? "" : str)
                     } label: {
@@ -58,7 +64,7 @@ struct CardQuickGradeSectionView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("My grade \(g)")
                     .accessibilityAddTraits(active ? .isSelected : [])
-                    .disabled(!store.connectionStatus.isOnline)
+                    .disabled(!store.connectionStatus.isOnline || held)
                 }
             }
         }
@@ -82,8 +88,32 @@ struct EditCardDetailsSheet: View {
     }
 
     private var card: Card { draft.card }
+    private var liveCard: Card? { store.card(withId: card.id) }
+    private var sharedIssue: String? {
+        liveCard.flatMap { store.sharedImageIssue(for: $0) } ?? store.sharedImageIssue(for: card)
+    }
+    private var holdWarning: String? {
+        store.cardEditWarning(for: card.id, displayedCard: card)
+    }
     private var pair: IdentityItem? {
-        store.state.identityQueue?.items.first { $0.cardID == card.id && $0.checkPair == true }
+        guard sharedIssue == nil, store.positionConflictIssue(for: card) == nil else { return nil }
+        return store.state.identityQueue?.items.first {
+            $0.cardID == card.id && $0.checkPair == true && $0.sharedImage != true && $0.pageDispute != true
+        }
+    }
+    private var currentDiff: [String: String] {
+        Dictionary(uniqueKeysWithValues: draft.edits.map { ($0.id, $0.draft) })
+    }
+    private var editBlockedReason: String? {
+        let diff = currentDiff
+        guard !diff.isEmpty else { return nil }
+        if pair != nil && draft.needsPairReview && sharedIssue == nil { return nil }
+        return store.cardEditBlockReason(for: card.cardId, changes: diff, displayedCard: card)
+    }
+    private var cardVersionChanged: Bool {
+        guard let shown = card.editVersion, !shown.isEmpty,
+              let latest = liveCard?.editVersion, !latest.isEmpty else { return false }
+        return latest != shown
     }
 
     var body: some View {
@@ -118,10 +148,23 @@ struct EditCardDetailsSheet: View {
 
     private var editor: some View {
         Form {
-            if let pair {
+            if let holdWarning {
+                Section {
+                    NoticeBanner(text: holdWarning, tone: .warn)
+                    if sharedIssue != nil {
+                        Text("Identity confirmation is paused until separate images are restored. Notes, protection, miscut flags and manual prices can still be saved.")
+                            .font(.note).foregroundStyle(AppColors.muted)
+                    }
+                }
+            } else if let pair {
                 Section {
                     Text("The front and back may belong to different cards. Check both before saving the identity.")
                     Button("Review both scans") { review = pair }.disabled(!store.connectionStatus.isOnline)
+                }
+            }
+            if cardVersionChanged {
+                Section {
+                    NoticeBanner(text: "This card updated while you were editing. Saving will compare your changes against the latest version.", tone: .neutral)
                 }
             }
             Section("What the card is") {
@@ -183,6 +226,16 @@ struct EditCardDetailsSheet: View {
                     Text("Miscut · error card").tag("marked")
                 }
 
+                Picker("Image protection", selection: $draft.values.protection) {
+                    Text("Loose card").tag("")
+                    Text("Sleeve or holder").tag("manual")
+                    if card.protection == "detected" {
+                        Text("Sleeve or holder detected").tag("detected")
+                    }
+                }
+                Text("Marking a card as protected clears automatic grades. Choose Loose card only for images without plastic.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+
                 TextField("Notes", text: $draft.values.note, axis: .vertical)
                     .lineLimit(3 ... 6)
             }
@@ -209,7 +262,7 @@ struct EditCardDetailsSheet: View {
                 Button(isSaving ? "Saving…" : pair != nil && draft.needsPairReview ? "Review scans" : "Save") {
                     Task { await saveChanges() }
                 }
-                .disabled(isSaving || !store.connectionStatus.isOnline)
+                .disabled(isSaving || !store.connectionStatus.isOnline || editBlockedReason != nil)
             }
         }
     }
@@ -228,12 +281,17 @@ struct EditCardDetailsSheet: View {
     }
 
     private func compareChanges(with current: Card) -> some View {
-        ScrollView {
+        let block = store.cardEditBlockReason(for: current.id, changes: currentDiff, displayedCard: current)
+        return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("This card changed while you were editing.").font(.heading)
                 Text(CardLogic.displayTitle(current) + " · " + current.cardId)
                     .font(.reading).foregroundStyle(AppColors.muted)
+                if let holdWarning = store.cardEditWarning(for: current.id, displayedCard: current) {
+                    NoticeBanner(text: holdWarning, tone: .warn)
+                }
                 if let saveProblem { NoticeBanner(text: saveProblem, tone: .alert) }
+                else if let block { NoticeBanner(text: block, tone: .alert) }
                 ForEach(draft.edits) { edit in
                     SectionCard(spacing: 8) {
                         Text(edit.label).font(.heading)
@@ -243,7 +301,7 @@ struct EditCardDetailsSheet: View {
                 }
                 Button(isSaving ? "Saving…" : "Apply my edits") {
                     Task { await saveChanges(comparing: current) }
-                }.buttonStyle(.primary).disabled(!store.connectionStatus.isOnline)
+                }.buttonStyle(.primary).disabled(!store.connectionStatus.isOnline || block != nil)
                 Button("Keep saved values") { dismiss() }.buttonStyle(.tonal)
             }.padding(16)
         }
@@ -258,24 +316,31 @@ struct EditCardDetailsSheet: View {
 
     private func saveChanges(comparing latest: Card? = nil) async {
         guard !isSaving else { return }
-        if let pair, draft.needsPairReview {
-            review = pair
-            return
-        }
-        let diff = Dictionary(uniqueKeysWithValues: draft.edits.map { ($0.id, $0.draft) })
+        let diff = currentDiff
         guard !diff.isEmpty else {
             dismiss()
             return
         }
+        if let pair, draft.needsPairReview, sharedIssue == nil {
+            review = pair
+            return
+        }
+        let shown = latest ?? card
+        if let block = store.cardEditBlockReason(for: card.cardId, changes: diff, displayedCard: shown) {
+            saveProblem = block
+            return
+        }
         saveProblem = nil
         isSaving = true
-        let version = (latest ?? card).editVersion
+        let version = shown.editVersion
         let ok = await store.updateCard(card.cardId, changes: diff, version: version)
         isSaving = false
         if ok {
             if store.toastUndoID == nil { store.showToast("Card details saved") }
             dismiss()
-        } else if let updated = store.card(withId: card.id), let version, let newer = updated.editVersion,
+        } else if let updated = store.card(withId: card.id),
+                  store.cardEditBlockReason(for: card.cardId, changes: diff, displayedCard: updated) == nil,
+                  let version, let newer = updated.editVersion,
                   newer != version, store.connectionStatus.isOnline {
             conflict = updated
         } else {

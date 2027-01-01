@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections import Counter
 from contextlib import suppress
 from http import HTTPStatus
@@ -32,12 +33,14 @@ from card_grading import (
     backup,
     capture,
     capture_quality,
+    card_driver,
     catalogue,
     cleanup,
     condition,
+    copy_positions,
     dashboard,
     duplicates,
-    grade_explanation,
+    evidence_checks,
     grader,
     grading_center,
     guided,
@@ -46,14 +49,16 @@ from card_grading import (
     identity_review,
     inbox,
     load_history,
+    local_reader,
     measurement_review,
     miscut,
     offline,
     pricedb,
     prices,
+    protection,
     quick_review,
-    repairs,
     rescan_center,
+    scan_backing,
     scans,
     sets,
     specimens,
@@ -78,6 +83,7 @@ from card_grading.app_cards import (
     closer_look,
     finest_scans,
     fix_sides,
+    for_review,
     is_stale,
     is_unread,
     ladder,
@@ -153,16 +159,37 @@ from card_grading.capture import CATALOGUE_FILE
 GUIDE_WAIT_SECONDS = 0.5
 
 
+def _upload_digest(batch, options, decoded, pairing, replacements):
+    """Bind a retry to the source bytes, ordered pairs and the sender's original choices."""
+    def digest(raw):
+        return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+    intent = {
+        "batch": batch.casefold(), "pairing": pairing, "protected": options.get("protected", False),
+        "preserve_sides": options.get("preserve_sides") is True,
+        "single_sided": bool(options.get("single_sided")), "second_look": bool(options.get("second_look")),
+        "check_before_add": bool(options.get("check_before_add")),
+        "target": [options.get(f"rescan_{field}") or "" for field in ("target", "stamp", "code", "step")],
+        "cards": [(digest(front), digest(back), replaced)
+                  for (front, back), replaced in zip(decoded, replacements, strict=True)],
+    }
+    return hashlib.sha256(json.dumps(intent, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
 class CardApp(CardOpsMixin, PipelineMixin):
     """The app's state: its library and the job that is running."""
 
     def __init__(self, library: Path, url: str = identify.DEFAULT_URL,
                  grader_url: str = grader.DEFAULT_GRADER_URL):
+        catalogue.recover_backup(library)
         self.library = library
+        self.mac_reader: Path | None = None
+        self.mac_reader_only = False
         self.url = url   # the model server(s) that read the cards, until the library's settings name others
         self.grader_url = grader_url
         # the job of each lane: the one that is running there, or the last that did (see ``SCAN_LANE``)
         self.jobs: dict[str, Job | None] = dict.fromkeys(LANES)
+        self._feed_session = uuid.uuid4().hex
         # The cards that wait to be measured, read, priced and graded are worked through in the work lane
         # (see ``_work_through``). These say what is known of that between its goes:
         self._pipeline_lock = threading.Lock()
@@ -179,8 +206,11 @@ class CardApp(CardOpsMixin, PipelineMixin):
         self._closed = threading.Event()
         self._watcher: threading.Thread | None = None
         self.lock = LibraryLock(library)
+        self._inspection_lock = threading.Lock()
         if (library / catalogue.CATALOGUE_DB_FILE).exists():
             with self.lock:
+                with suppress(capture.CaptureError, OSError):
+                    capture.recover_import(library)  # A conflict blocks an import, never the rest of the library.
                 activity.recover(library)
         self._thumbnails: dict[tuple, bytes] = {}
         self._thumbnails_lock = threading.Lock()
@@ -205,7 +235,17 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def settings(self) -> dict:
         """The library's settings (see ``load_settings``)."""
-        return load_settings(self.library, self.url, self.grader_url)
+        settings = load_settings(self.library, self.url, self.grader_url)
+        if self.mac_reader_only:
+            # Saved URLs override command-line defaults. Mask them on every read,
+            # even when the library was edited after this process started.
+            settings.update({READER_URL: "", READER_MODEL: "", GRADER_URL: "", "auto": False})
+        return settings
+
+    def require_external_services(self) -> None:
+        if self.mac_reader_only:
+            raise ApiError("Mac reader only is on. Use Identify cards to read saved pairs and Prices for the "
+                           "local guide. External services are off for this session.", HTTPStatus.CONFLICT)
 
     @property
     def job(self) -> Job | None:
@@ -230,6 +270,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def reader_state(self, refresh: bool = False) -> dict:
         """What is known of the card reader: its address and model, and whether it answers."""
+        if self.mac_reader_only:
+            return {"reachable": False, "url": "", "model": "", "checked_at": "",
+                    "detail": "Use Identify cards to read saved pairs on this Mac."}
         settings = self.settings()
         url, model = settings[READER_URL], settings[READER_MODEL]
 
@@ -249,6 +292,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def grader_state(self, refresh: bool = False) -> dict:
         """What is known of the ConvNeXt-V2 AI grader: its address, model metadata, and health."""
+        if self.mac_reader_only:
+            return {"reachable": False, "url": "", "model": "", "checked_at": "", "temperature": None,
+                    "epoch": None, "best_val_mae": None, "detail": "The AI grader is off for this Mac session."}
         url = self.settings()[GRADER_URL]
 
         def probe() -> dict:
@@ -353,38 +399,57 @@ class CardApp(CardOpsMixin, PipelineMixin):
     def library_revision(self) -> str:
         # The CSV may also be edited outside this process. Include its signature even
         # before read_catalogue has imported a new version into SQLite.
-        inputs = (dashboard.source(self.library)["key"], catalogue.revision(self.library),
+        revision = catalogue.revision(self.library)
+        inputs = (dashboard.source(self.library)["key"], revision,
+                  evidence_checks.media_revision(self.library, revision),
                   catalogue._csv_signature(self.library / CATALOGUE_FILE),
                   catalogue._csv_signature(self.library / SETTINGS_FILE), offline.signature(self.library),
                   self._late_guides)
         return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
 
-    def review_cards(self, rows, settings, places):
+    def review_cards(self, rows, settings, places, *, holds=None, price_issues=None, copies=None, shared=None,
+                     notices=None, retained=None):
         """Use the same scan and identity safeguards in Home and the grading planner."""
-        finest = finest_scans(rows)
-        photos = photo_groups(rows)
-        cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos) for row in rows]
-        specimens.enrich(self.library, rows, cards)
-        records = measurement_review.queue_records(self.library)
-        identities = identity_review.queue(self.library, rows, cards, guide=self.guide_at_hand)
-        rescans = rescan_center.center(rows, cards, records)
-        checks = repairs.queue(rows, identities)
-        flagged = {item["card_id"] for item in checks if item["kind"] == "pair"}
-        for view in cards:
-            if view["card_id"] in flagged:
-                grade_explanation.require_pair(view)
-        return cards, records, identities, rescans, checks
+        copies = copies or copy_positions.Inventory(self.library, rows)
+        finest = finest_scans(copies.rows)
+        photos = photo_groups(copies.rows)
+        shared = activity.shared_images(self.library, rows) if shared is None else shared
+        if holds is None:
+            retained = set()
+            holds = evidence_checks.holds(self.library, rows, grading=True, shared_images=shared, retained=retained)
+        if price_issues is None:
+            price_issues = prices.price_issues(self.library, rows, holds=holds)
+        cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos,
+                           hold=holds.get(row["card_id"], ""), price_issues=price_issues) for row in copies.rows]
+        specimens.enrich(self.library, rows, cards, settings, price_issues=price_issues)
+        if notices is None:
+            notices = identity_review.review_notices(self.library, rows)
+        return self._review_details(rows, cards, copies, holds, shared, notices, retained=retained)
 
     def state(self) -> dict:
         # Sample before reading. A concurrent edit can cause an extra refresh but can
         # never make an outdated snapshot look as current as the subsequent poll.
         revision = self.library_revision()
+        # A terminal job unlocks actions on the returned cards. Take both job
+        # views before the catalogue so a commit during view assembly can only
+        # leave the reader looking busy until the next poll, never the reverse.
+        jobs, last_job = self._job_snapshot(revision)
         guide_version = self.guide_version()
         _, rows = read_catalogue(self.library)
-        settings, places = self.settings(), load_places(rows)
-        kept = [row for row in rows if duplicates.original(row)]
+        groups = load_history._groups(self.library, rows)
+        settings, places = self.settings(), load_places(rows, self.library, groups=groups)
+        copies = copy_positions.Inventory(self.library, rows)
+        kept = [row for row in copies.rows if duplicates.original(row)]
+        shared_keys = activity.shared_issues(self.library, rows)
+        shared = set(shared_keys)
+        notices = identity_review.review_notices(self.library, rows, direct=shared_keys)
+        retained = set()
+        holds = evidence_checks.holds(self.library, rows, grading=True, shared_images=shared, retained=retained)
+        price_issues = prices.price_issues(self.library, rows, holds=holds)
+        inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
+                     for row in copies.rows]
         try:
-            held = sets.inventory(rows, sets.load_checklist(self.library))
+            held = sets.inventory(inventory, sets.load_checklist(self.library))
         except sets.SetError:
             held = []
         try:
@@ -392,23 +457,37 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
-        cards, records, identities, rescans, checks = self.review_cards(rows, settings, places)
+        cards, records, identities, rescans, checks = self.review_cards(
+            rows, settings, places, holds=holds, price_issues=price_issues, copies=copies, shared=shared,
+            notices=notices, retained=retained)
+        # A repeated file pair is a clue for inspection only. Keep it outside
+        # the catalogue, match candidates, action payloads and selection state.
+        comparisons = duplicates.file_comparisons(rows, holds=holds)
+        for view in cards:
+            if other := comparisons.get(view["card_id"]):
+                view["same_files_as"] = other
+        if self.mac_reader is not None:
+            local_reader.annotate(self, identities, rows, settings)
+            local_reader.offer_rescans(self.library, rows, rescans)
+            identities["mac_reader_only"] = self.mac_reader_only
         away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
         session = guided.view(self.library, rows)
-        home = dashboard.summary(self.library, rows, identities, rescans, session, checks)
+        home = dashboard.summary(self.library, copies.rows, identities, rescans, session, checks)
         requests = measurement_review.requests(self.library, rows)
-        home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places)
-        waiting = self.waiting(rows)
-        home["loads"] = load_history.history(self.library, cards, identities, waiting)
-        home["inbox"] = inbox.view(self.library, rows, cards, identities, checks, requests, home["loads"])
+        home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places, shared_keys=notices)
+        waiting = self.waiting(rows, holds=holds)
+        home["loads"] = load_history.history(self.library, cards, identities, waiting, groups=groups)
+        home["inbox"] = inbox.view(
+            self.library, rows, cards, identities, checks, requests, home["loads"], shared_keys=notices)
         home["quick_review"] = quick_review.summary(self.library)
         home["grading_center"] = grading_center.summary(self.library)
         home["storage"] = storage.view(cards, home["inbox"], rescans, records)
-        stale = Counter(row.get("batch", "") for row in kept
-                        if is_stale(row) and not measurement_review.active(row, records.get(row["card_id"], {})))
+        stale_ids = measurement_review.review_ids(self.library, rows, records, holds)
+        stale = Counter(row.get("batch", "") for row in kept if row["card_id"] in stale_ids)
         return {
             "library": str(self.library.resolve()),
             "activity": activity.recent(self.library),
+            "mac_reader_only": self.mac_reader_only,
             "home": home,
             "cards": cards,
             "rescan_center": rescans,
@@ -421,8 +500,11 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "reader": self.reader_state(),
             "grader": self.grader_state(),
             # what the library holds (a rescan is no further card), and what the cards to send in come to
-            "totals": {"cards": len(kept), "value": money(sum(worth(row) for row in kept))},
-            "submission": submission([row for row in kept if row["card_id"] not in away], settings["fee"]),
+            "totals": {"cards": len(kept), "value": money(sum(worth(r) for r in inventory if duplicates.original(r)))},
+            "submission": submission([prices.checked_quote(row, price_issues) for row in kept
+                                      if row["card_id"] not in away], settings["fee"], holds,
+                                     photos=photo_groups(rows),
+                                     conflicts={v["card_id"] for v in cards if v.get("grading_conflict")}),
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again
             "stale_measurements": sum(stale.values()),
             "stale_by_batch": dict(stale),
@@ -432,12 +514,13 @@ class CardApp(CardOpsMixin, PipelineMixin):
             # which set lists and prices ``/api/guide`` has: the phone asks for them again when this changes
             "guide_version": guide_version,
             # the job of each lane, and the cards that wait to be measured, read and graded behind the scenes
-            "jobs": self.jobs_view(revision),
+            "jobs": jobs,
             "queue": self.queue_state(rows, settings, waiting=waiting),
             # (for an app that knows of one job only)
-            "job": self.job.as_dict() if self.job else None,
+            "job": last_job,
             "scanner": capture.scanner_installed(),
             "failed_scans": list_failed_scans(self.library),
+            "set_aside_scans": capture.set_aside_scans(self.library),
             # whether this computer can show a notification of cards to set aside (see ``notify``)
             "can_notify": sys.platform == "darwin" and shutil.which("osascript") is not None,
             # what the app was started with: the reader's address and model are the library's settings now
@@ -448,10 +531,19 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def jobs_view(self, revision: str | None = None) -> dict:
         """The job of each lane as the apps get it: the one that is running there, or the last that did."""
-        jobs = {lane: job.as_dict() if (job := self.jobs[lane]) else None for lane in LANES}
-        return jobs | {"revision": revision or self.library_revision()}
+        return self._job_snapshot(revision)[0]
 
-    def waiting(self, rows: list[dict]) -> dict[str, list[dict]]:
+    def _job_snapshot(self, revision: str | None) -> tuple[dict, dict | None]:
+        with self.lock:
+            jobs = {lane: job.as_dict() if (job := self.jobs[lane]) else None for lane in LANES}
+            selected = self.job
+            single = jobs[selected.lane] if selected else None
+            # Use this snapshot. A worker can finish before the response is assembled.
+            scan = jobs[SCAN_LANE]
+            feeder_revision = "" if scan and scan["state"] == "running" else self._feed_revision()
+        return jobs | {"revision": revision or self.library_revision(), "feeder_revision": feeder_revision}, single
+
+    def waiting(self, rows: list[dict], *, holds=None) -> dict[str, list[dict]]:
         """The cards that wait for each step that is done behind the scenes: to be measured, read and graded.
 
         A card that a step could do nothing with (an image that cannot be opened, say) does not
@@ -459,16 +551,35 @@ class CardApp(CardOpsMixin, PipelineMixin):
         """
         gave_up_measuring, gave_up_grading = self._gave_up[STEP_MEASURE], self._gave_up[STEP_GRADE]
         held = identity_drafts.held_ids(self.library, rows)
-        return {
+        held.update(activity.shared_images(self.library, rows))
+        pending = {}
+        if self._price_retry.is_file():
+            pricable = [r for r in rows if r["card_id"] not in held and r.get("card_code")
+                        and r.get("price_product") != prices.BY_HAND and not miscut.held(r)]
+            if pricable:
+                pending[STEP_PRICE] = pricable
+        photos = photo_groups(rows)
+        candidates = {
             STEP_MEASURE: [row for row in rows if row.get("front_file") and not row.get("corners_seen")
+                           and not protection.held(row) and not capture.pair_flagged(row)
                            and row.get("duplicate") != duplicates.RESCAN
                            and not is_stale(row) and not row.get("measurement_revision")
                            and row["card_id"] not in gave_up_measuring],
             STEP_READ: [row for row in rows if is_unread(row) and row["card_id"] not in held],
-            STEP_GRADE: [row for row in rows if grader.batch_eligible(row)
-                         and not (row.get("ai_grade") and row.get("ai_probs"))
+            STEP_GRADE: [row for row in rows if row["card_id"] not in photos and grader.batch_eligible(row)
+                         and not grader.completed(row)
                          and row["card_id"] not in gave_up_grading],
         }
+        if candidates[STEP_MEASURE]:
+            paused = measurement_review.pending_checks(
+                self.library, rows, {r["card_id"] for r in candidates[STEP_MEASURE]})
+            candidates[STEP_MEASURE] = [r for r in candidates[STEP_MEASURE] if r["card_id"] not in paused]
+        if holds is None:
+            ids = {r["card_id"] for group in candidates.values() for r in group}
+            holds = evidence_checks.holds(self.library, rows, ids, grading=True) if ids else {}
+        return pending | {k: [r for r in group if r["card_id"] not in holds
+                              or (k != STEP_GRADE and holds[r["card_id"]] in scan_backing.PROJECTION_HOLDS)]
+                          for k, group in candidates.items()}
 
     def queue_state(self, rows: list[dict] | None = None, settings: dict | None = None,
                     *, waiting: dict | None = None) -> dict:
@@ -488,10 +599,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
         counts = {step: len(cards) for step, cards in waiting.items()}
         cards = len({row["card_id"] for step_cards in waiting.values() for row in step_cards})
         blocked = []
+        if counts.get(STEP_PRICE):
+            blocked.append({"step": STEP_PRICE, "reason": "the local price guide needs another lookup"})
         # Polling /api/jobs only needs the services with work waiting for them.
-        if counts[STEP_READ] and self.reader_state()["reachable"] is False:
+        if not self.mac_reader_only and counts[STEP_READ] and self.reader_state()["reachable"] is False:
             blocked.append({"step": STEP_READ, "reason": "the card reader does not answer"})
-        if counts[STEP_GRADE] and self.grader_state()["reachable"] is False:
+        if not self.mac_reader_only and counts[STEP_GRADE] and self.grader_state()["reachable"] is False:
             blocked.append({"step": STEP_GRADE, "reason": "the AI grader does not answer"})
         job = self.running(WORK_LANE)
         at_work = job is not None and job.kind == "pipeline"
@@ -525,13 +638,25 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "ok": True,
             "app": "card-grading",
             "version": 1,
+            "mac_reader_only": self.mac_reader_only,
+            "protected_cards": True,
+            "protected_retries": True,
+            "protected_routes_v1": True,
+            "saved_scan_routes_v1": True,
+            "feeder_routes_v1": True,
+            "feeder_confirmation": True,
+            "feeder_receipts": True,
+            "reviewed_rescans": True,
+            "rescan_positions_v1": True,
+            "device_review_v1": True,
+            "ff680w_pilot": card_driver.pilot_available(),
             "targeted_rescans": True,
             "guided_rescans": True,
             "library_name": resolved.name,
             "library_key": dashboard.source(self.library)["key"],
             "library": str(resolved),
             "host": socket.gethostname(),
-            "cards": sum(1 for row in rows if duplicates.original(row)),
+            "cards": sum(1 for row in copy_positions.Inventory(self.library, rows).rows if duplicates.original(row)),
             "scanner": capture.scanner_installed(),
             "auth_required": auth_required,
         }
@@ -550,23 +675,11 @@ class CardApp(CardOpsMixin, PipelineMixin):
         if "library_key" in options and options["library_key"] != dashboard.source(self.library)["key"]:
             raise ApiError("The library changed. Reconnect to the original library before uploading.",
                            HTTPStatus.PRECONDITION_FAILED)
-        upload_id = options.get("upload_id") or ""
+        receipt = capture.ImportSession(self.library, "scan-upload" if scan_folder else "photo-upload", activity=True)
+        upload_id = options.get("upload_id", "")
         if not isinstance(upload_id, str) or (upload_id and not _UPLOAD_ID_RE.fullmatch(upload_id)):
             raise ApiError("upload_id: letters, digits, '-', '_' and '.', 100 at most")
-        if upload_id:
-            earlier = catalogue.upload_receipt(self.library, upload_id) or next(
-                (upload for upload in known_uploads(self.library) if upload["id"] == upload_id), None)
-            if earlier is not None:
-                number = earlier.get("cards")
-                return {"already_added": True, "card_ids": earlier.get("card_ids", []),
-                        "upload_id": upload_id, "batch": earlier.get("batch") or "",
-                        "cards": number if isinstance(number, int) else 0, "added_at": earlier.get("added_at") or "",
-                        "message": "already added" + (f": {cards_of(number)}" if isinstance(number, int) else "")
-                                   + (f" went into {earlier['batch']}" if earlier.get("batch") else "")
-                                   + (f" at {earlier['added_at']}" if earlier.get("added_at") else "")}
-            running = self.running(SCAN_LANE)
-            if running and running.upload_id == upload_id:
-                return running.as_dict()
+        options = dict(options)
         raw_cards = options.get("cards")
         if not isinstance(raw_cards, list) or not raw_cards:
             raise ApiError("cards: provide at least one card image to upload")
@@ -579,23 +692,37 @@ class CardApp(CardOpsMixin, PipelineMixin):
         if scan_folder and bool(options.get("single_sided")) != (pairing == "fronts"):
             raise ApiError("Check the fronts-only setting for the selected scan folder.")
 
-        rescan = rescan_center.prepare(self.library, options)
-        if rescan and rescan.get("rescan_target") and len(raw_cards) != 1:
-            raise ApiError("Upload only the selected card for a prepared rescan.")
-        if rescan and rescan.get("rescan_step") and (not isinstance(raw_cards[0], dict)
-                                                      or not raw_cards[0].get("back")):
-            raise ApiError("Include both sides of the card for this session.")
-
+        protected = capture_quality.protected_import(options)
+        for flag in ("preserve_sides", "single_sided", "second_look", "check_before_add"):
+            if not isinstance(options.get(flag, False), bool):
+                raise ApiError("Choose the upload settings again before adding these cards.")
+        for field in ("rescan_target", "rescan_stamp", "rescan_code", "rescan_step"):
+            if options.get(field) is not None and not isinstance(options[field], str):
+                raise ApiError("Choose a valid original before uploading a rescan.")
+        if options.get("rescan_step"):
+            if len(raw_cards) != 1 or not isinstance(raw_cards[0], dict) or not raw_cards[0].get("back"):
+                raise ApiError("Include both sides of the card for this session.")
+            if not upload_id:
+                # Give a moved-on guided session its useful recovery message before decoding.
+                # A named retry may already have committed and must consult the receipt first.
+                rescan_center.prepare(self.library, options)
         decoded: list[tuple[bytes, bytes | None]] = []
         for idx, item in enumerate(raw_cards, start=1):
             if not isinstance(item, dict):
                 raise ApiError(f"card {idx}: expected an object with 'front' image")
-            front_bytes = capture_quality.decode_image(item.get("front"), f"card {idx} front")
+            if "protected" in item:
+                raise ApiError("Choose protection for the whole upload. Send protected cards separately.")
+            front_bytes = capture_quality.decode_image(item.get("front"), f"card {idx} front", source=True)
             back_raw = item.get("back")
-            back_bytes = capture_quality.decode_image(back_raw, f"card {idx} back") if back_raw else None
+            back_bytes = capture_quality.decode_image(back_raw, f"card {idx} back", source=True) if back_raw else None
             decoded.append((front_bytes, back_bytes))
 
-        single_sided = bool(options.get("single_sided")) or all(back is None for _, back in decoded)
+        single_sided = all(back is None for _, back in decoded)
+        if options.get("single_sided") and not single_sided:
+            raise ApiError("A fronts-only upload cannot include backs. Check both sides before sending.")
+
+        replacements = [item.get("replacement", False) if scan_folder else False for item in raw_cards]
+        request = _upload_digest(batch, options, decoded, pairing, replacements) if upload_id else None
 
         def work(job: Job) -> str:
             job.stoppable = True
@@ -605,15 +732,15 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 pages = []
                 for idx, (front_bytes, back_bytes) in enumerate(decoded, start=1):
                     front = folder / f"card_{idx:04d}.jpg"
-                    front.write_bytes(front_bytes)
+                    receipt.save_upload(front, front_bytes)
                     back = None
                     if back_bytes is not None and not single_sided:
                         back = folder / f"card_{idx:04d}_b.jpg"
-                        back.write_bytes(back_bytes)
+                        receipt.save_upload(back, back_bytes)
                     if scan_folder:
-                        replaced = raw_cards[idx - 1].get("replacement", False)
-                        pages.append(capture.CardScan(front, back, pairing, replaced))
+                        pages.append(capture.CardScan(front, back, pairing, replacements[idx - 1]))
                 common = dict(upload_id=upload_id, rescan=rescan, stop_event=job.stop,
+                              protected=protected, upload_sha256=request, receipt=receipt,
                               on_check=capture_quality.load_review(self, job, options),
                               on_progress=lambda done, total, _: self._cropping(job, done, total))
                 if scan_folder:
@@ -623,18 +750,87 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 else:
                     rows = capture.import_folder(folder, self.library, batch, single_sided=single_sided, **common,
                                                  preserve_sides=options.get("preserve_sides") is True, photo=True)
-            if upload_id and not rows and catalogue.upload_receipt(self.library, upload_id):
-                return "Already added"
+            if not rows and not upload_id:
+                with self.lock:
+                    receipt.acknowledge()
+                return capture.ALREADY_ADDED
+            if upload_id and not rows:
+                with self.lock:
+                    receipt.check()
+                    if catalogue.upload_receipt(self.library, upload_id):
+                        return "Already added"
             if upload_id and rows:
                 # Keep the bounded legacy history for older clients. SQLite is authoritative.
                 with self.lock:
+                    receipt.check()
                     try:
-                        remember_upload(self.library, upload_id, rows[0]["batch"], len(rows))
+                        remember_upload(self.library, upload_id, rows[0]["batch"], len(rows), request)
                     except OSError as error:
                         job.say(f"Upload committed. Could not update legacy upload history ({error}).")
-            return self._added(job, rows)
-        return self.start(f"Upload into {batch}", work, writes_catalogue=False, upload_id=upload_id,
-                          lane=SCAN_LANE, kind="upload")
+            summary = self._added(job, rows)
+            with self.lock:
+                receipt.acknowledge()
+            return summary
+
+        # Check and reserve together, after decoding and before the worker can touch any files.
+        # Do not revalidate today's target for a committed upload. Its session may have ended.
+        with self.lock:
+            try:
+                receipt.check()
+            except capture.CaptureError as error:
+                raise ApiError(str(error), HTTPStatus.PRECONDITION_FAILED) from error
+            running = self.running(SCAN_LANE)
+            if upload_id:
+                try:
+                    capture.recover_import(self.library)
+                    catalogue.refresh_mirror(self.library)
+                except capture.CaptureError as error:
+                    raise ApiError(str(error), HTTPStatus.CONFLICT) from error
+                earlier = catalogue.upload_receipt(self.library, upload_id) or next(
+                    (upload for upload in known_uploads(self.library) if upload["id"] == upload_id), None)
+                intent = catalogue.upload_intent(self.library, upload_id)
+                bound = intent[0] if intent else (earlier or {}).get("request_sha256")
+                if bound is not None and bound != request:
+                    raise ApiError("This upload ID belongs to different images or settings. "
+                                   "Check the original upload and retry it unchanged.", HTTPStatus.PRECONDITION_FAILED)
+                if earlier is not None:
+                    # A legacy receipt proves only that something arrived. Even a matching
+                    # batch and count must not cause the sender to drop a different draft.
+                    if bound is None:
+                        raise ApiError("This older receipt cannot confirm the images. Check the saved cards "
+                                       "against the original upload before adding anything again.",
+                                       HTTPStatus.PRECONDITION_FAILED)
+                    try:
+                        capture.check_upload(self.library, earlier, read_catalogue(self.library)[1])
+                    except capture.CaptureError as error:
+                        raise ApiError(str(error), HTTPStatus.CONFLICT) from error
+                    number = earlier.get("cards")
+                    return {"already_added": True, "card_ids": earlier.get("card_ids", []),
+                            "upload_id": upload_id, "batch": earlier.get("batch") or "",
+                            "cards": number if isinstance(number, int) else 0,
+                            "added_at": earlier.get("added_at") or "",
+                            "message": "already added" + (f": {cards_of(number)}" if isinstance(number, int) else "")
+                                       + (f" went into {earlier['batch']}" if earlier.get("batch") else "")
+                                       + (f" at {earlier['added_at']}" if earlier.get("added_at") else "")}
+                if running and running.upload_id == upload_id:
+                    return running.as_dict()
+            if running:
+                raise ApiError(f"'{running.name}' is still running", HTTPStatus.CONFLICT)
+
+            rescan = rescan_center.prepare(self.library, options)
+            if rescan and rescan.get("rescan_target") and len(decoded) != 1:
+                raise ApiError("Upload only the selected card for a prepared rescan.")
+            if rescan and rescan.get("rescan_step") and decoded[0][1] is None:
+                raise ApiError("Include both sides of the card for this session.")
+            if upload_id:
+                if intent is None:
+                    catalogue.reserve_upload(self.library, upload_id, request, rescan)
+                elif intent[1] != rescan:
+                    # Older senders can omit the stamp and code. Preserve what the server first resolved.
+                    raise ApiError("The selected original changed. Check the saved photos and select the card again.",
+                                   HTTPStatus.PRECONDITION_FAILED)
+            return self.start(f"Upload into {batch}", work, writes_catalogue=False, upload_id=upload_id,
+                              lane=SCAN_LANE, kind="upload")
 
     def _require_idle_writer(self) -> None:
         for lane in LANES:
@@ -645,18 +841,23 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def _check_sets(self, batch: str | None = None) -> int:
         """Keep cross-box matches visible without writing to cards outside the selection."""
-        with self.lock:
-            columns, rows = read_catalogue(self.library)
-            changed = sets.check_rows(rows, sets.load_checklist(self.library),
-                                      identify.load_watchlist(self.library), library=self.library, batch=batch)
-            if changed:
-                write_catalogue(self.library, columns, rows)
-            return changed
+        return sets.check_library(self.library, lock=self.lock, batch=batch, extra_columns=APP_COLUMNS)
 
 
     def change_settings(self, options: dict) -> dict:
         with self.lock:
             before = self.settings()
+            if self.mac_reader_only:
+                # A form may include the displayed blank endpoints or disabled switch.
+                # Never save those session overrides into the collector's usual settings.
+                fixed = {READER_URL, READER_MODEL, GRADER_URL, "auto"}
+                for key in fixed.intersection(options):
+                    if options[key] != before[key] or type(options[key]) is not type(before[key]):
+                        self.require_external_services()
+                options = {k: v for k, v in options.items() if k not in fixed}
+                if options:
+                    save_settings(self.library, options, self.url, self.grader_url)
+                return self.settings()
             settings = save_settings(self.library, options, self.url, self.grader_url)
         # set to go on by itself, or given another model server: the cards that wait are tried now
         if settings["auto"] and any(settings[name] != before[name] for name in ("auto", READER_URL, READER_MODEL,

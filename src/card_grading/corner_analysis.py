@@ -217,5 +217,7 @@ def describe(view: dict, outline: condition._Outline | None, name: str, code: st
         confidence = "low"
     else:
         confidence = "moderate" if flags else "high"
+    raw = condition._allowed(outline.wear[name], condition.CORNER_LIMITS)
     return {"confidence": confidence, "flags": flags, "wear_cap": caps["wear", name],
+            "wear_allowance": caps["wear", name] > raw,
             "marks_cap": caps.get(("marks", name)), "findings": shape + colour, "contour": contour}

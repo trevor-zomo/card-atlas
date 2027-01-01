@@ -19,7 +19,9 @@ from card_grading import (
     grading_plan,
     identity_drafts,
     inbox,
+    offline,
     prices,
+    specimens,
     storage,
 )
 from card_grading.app_cards import load_places
@@ -67,7 +69,8 @@ def outcomes(library):
     for snapshot, result in catalogue.review_data(library, "SELECT snapshot,result FROM grading_submissions "
             "WHERE result IS NOT NULL AND voided_at IS NULL ORDER BY rowid DESC"):
         saved, returned = json.loads(snapshot), json.loads(result)
-        grade, estimate = returned["grade"], prices.ai_grade(saved)
+        # A frozen prediction was validated at submission. It has no live pair to reassess.
+        grade, estimate = returned["grade"], prices.ai_grade({"ai_grade": saved.get("ai_grade")})
         model = saved.get("ai_model") or "Unspecified model"
         delta = float(grade) - estimate if estimate else None
         if delta is not None:
@@ -122,19 +125,27 @@ def _view(app, rows, plan):
     settings = app.settings()
     fee = grading_plan.cents(settings["fee"])
     target = grading_plan.cents(settings["min_gain"])
-    views, records, identities, _, repairs = app.review_cards(rows, settings, load_places(rows))
+    views, records, identities, _, repairs = app.review_cards(rows, settings, load_places(rows, app.library))
     cards = {v["card_id"]: v for v in views if duplicates.original(v)}
     tasks = inbox.view(app.library, rows, views, identities, repairs, records, [])
     issues = {i["card_id"]: i for i in tasks["items"]}
     prospects = set(tasks["opportunities"])
-    saved = {key: json.loads(value) for key, value in catalogue.review_data(
-        app.library, "SELECT card_id,record FROM grading_checks")}
+    saved = specimens.inspections(app.library)
+    holds = specimens.handling_holds(app.library, rows, records=saved)
     media = _scans(app.library, cards, saved, issues)
+    records_by_id = {row["card_id"]: row for row in rows}
     copies = {key: group for group in storage._best_copies(cards.values(), issues) for key in group["card_ids"]}
     items = {}
     for cid, card in cards.items():
         check = _check(app.library, card, saved.get(cid))
-        entry = grading_plan.decision(card, issues.get(cid), check, copies.get(cid), fee, target, cid in prospects)
+        if cid in saved and saved[cid] is None:
+            check["stale"] = True
+        if cid in holds:
+            check["handling"] = holds[cid] + " Keep this card out of the feeder."
+        # A compact card omits site and edge evidence. Apply the current holds and
+        # visible values over the complete record, as the individual review does.
+        evidence = records_by_id[cid] | card
+        entry = grading_plan.decision(evidence, issues.get(cid), check, copies.get(cid), fee, target, cid in prospects)
         # Keep an already selected copy frozen across refreshes. The owner must review changed evidence.
         entry["version"] = _revision([entry, card["specimen_id"], card["grade_review"], fee, target])
         items[cid] = entry
@@ -156,6 +167,14 @@ def _inspect(app, card, data):
     record = dict(checks={k: checks[k] for k in grading_plan.CHECKS if k in checks}, note=note.strip(),
                   signature=identity_drafts.signature(app.library, card), specimen=card["specimen_id"])
     cid = card["card_id"]
+    saved = specimens.inspections(app.library)
+    previous = saved.get(cid)
+    if cid in saved and previous is None and len(checks) != len(grading_plan.CHECKS):
+        raise ApiError("The in-hand inspection is unreadable. Recheck all six areas before saving.")
+    if previous and previous["specimen"] == card["specimen_id"]:
+        omitted = [k for k, v in previous["checks"].items() if v == "issue" and k not in checks]
+        if omitted:
+            raise ApiError("Recheck " + ", ".join(omitted) + " in hand. Choose Clear or Issue before saving.")
 
     def save(db):
         if record["checks"] or record["note"]:
@@ -207,6 +226,7 @@ def update(app, data):
             raise ApiError(STALE, HTTPStatus.CONFLICT)
         columns, rows = read_catalogue(app.library)
         plan = _load(app.library)
+        guide_before = offline.signature(app.library) if action == "queue" else None
         view, cards = _view(app, rows, plan)
         if action == "open":
             return view
@@ -227,8 +247,14 @@ def update(app, data):
             for row in rows:
                 if row["card_id"] in plan["members"]:
                     row["triage"] = "submit"
+
+            def verify_guide():
+                if guide_before != offline.signature(app.library):
+                    raise ApiError(STALE, HTTPStatus.CONFLICT)
+
             receipt = activity.commit(app.library, "Added grading draft to PSA queue", (columns, rows),
                                       focus=ids[0], kind="triage", review=storage.queued_again(ids),
+                                      before_commit=verify_guide,
                                       after_record=lambda db, key: _save(db, plan | {"queued": key}))
             plan = _load(app.library)
         else:

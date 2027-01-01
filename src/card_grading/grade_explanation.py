@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import re
 
-from card_grading import condition, miscut, prices
+from card_grading import condition, miscut, prices, protection, scan_backing
+
+PAIR_ADVICE = "Compare both images with the physical card before relying on these measurements."
+PAIR_SUPPORT = "The images may not show opposite sides of the same card. Treat this result as provisional."
+PAIR_OUTLOOK = "Verify the pair first. Replacing just the incorrect side may be enough."
 
 
 def _split(row):
@@ -14,8 +18,20 @@ def _split(row):
 
 def _centering(row, cap):
     if cap is None:
+        if row.get("centering_worst") and scan_backing.review_advice(row):
+            if inferred := row.get("centering_inferred"):
+                return f"The {inferred} border width was inferred from the design. Check the original before grading."
+            if cropped := row.get("centering_cropped"):
+                return f"The {cropped} border may be clipped. Check the original before grading."
+            return "The saved centering measurement is under review."
         return "The printed border on the front hasn’t been measured."
     split = _split(row)
+    if inferred := row.get("centering_inferred"):
+        return (f"The widest split is approximately {split}. The scan did not show the full {inferred} border. "
+                "Its width was inferred from the design.")
+    if cropped := row.get("centering_cropped"):
+        return (f"The visible border gives a {split} split. The scan may have clipped the {cropped} border, "
+                "so the true split is uncertain.")
     if cap == 10:
         threshold = prices.CENTRING_LIMITS[10]
         return f"The widest split is {split}, within the app’s {threshold}/{100 - threshold} threshold for 10."
@@ -33,6 +49,8 @@ def _condition(first, cap, front, back, dpi, calibrated):
             return "No front corners could be measured.", "corners", "front"
         return "The saved measurements don’t establish a condition limit.", "findings", ""
     if cap == 10:
+        if front != 4 or back != 4:
+            return "The saved ceiling leaves some corners unchecked.", "findings", ""
         return "No measured corner, border or back centering issue ruled out a 10.", "findings", ""
     if match := re.fullmatch(r"((?:front|back) [\w-]+ corner) worn back ([0-9.]+ mm)", first):
         location, value = match.groups()
@@ -44,7 +62,7 @@ def _condition(first, cap, front, back, dpi, calibrated):
         return "marks on the " + first.removesuffix(" marked"), "edges", side
     if first.startswith("back off centre"):
         return first, "findings", "back"
-    if cap == 9 and ("nothing found at " in first or (calibrated and dpi < condition.FINE_DPI)):
+    if cap == 9 and "nothing found at " in first:
         return "limited image resolution", "findings", ""
     if cap == 9 and front is not None and front < 4:
         return f"only {front} of 4 front corners measured", "corners", "front"
@@ -52,6 +70,10 @@ def _condition(first, cap, front, back, dpi, calibrated):
         if back is not None and back < 4:
             return f"only {back} of 4 back corners measured", "corners", "back"
         return "incomplete corner coverage", "corners", ""
+    if cap == 9 and (back is None or back < 4):
+        return ("the back is missing" if back is None else f"only {back} of 4 back corners measured"), "corners", "back"
+    if cap == 9 and calibrated and dpi < condition.FINE_DPI:
+        return "limited image resolution", "findings", ""
     return "a saved condition limit without a recorded cause", "findings", ""
 
 
@@ -74,6 +96,16 @@ def limits(row, front, back, ceiling, dpi):
          "area": "centering", "side": "front"},
         {"name": "Condition", "limit": shape, "detail": detail, "area": area, "side": side},
     ]
+    sites = [location for key in ("edge_review", "corner_tip_review")
+             for location in str(row.get(key) or "").split("|") if location]
+    if sites:
+        linked = any("|" in str(row.get(key) or "") for key in (scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA))
+        orientation = ("Locations follow the first scan. Compare the linked images with the card in hand."
+                       if linked else "Locations follow this scan. Compare the image with the card in hand.")
+        observation = "Check the " + ", ".join(dict.fromkeys(sites)) + ". " + orientation
+        factors[1]["detail"] = (detail + " " if shape and shape < 10 else "") + observation
+        if not shape or shape == 10:
+            factors[1].update(limit=None, area="edges" if row.get("edge_review") else "corners", side="")
     # Only link a specific tip named by the saved assessment. A merged
     # result and the open scan can have different worst or missing corners.
     if area == "corners" and side:
@@ -83,6 +115,8 @@ def limits(row, front, back, ceiling, dpi):
                 break
     for factor in factors:
         factor["binding"] = ceiling is not None and ceiling < 10 and factor["limit"] == ceiling
+    if advice := scan_backing.review_advice(row):
+        return advice, factors
     if not row.get("front_file") and ceiling is None:
         return "Add a front image to check centering and condition.", factors
     if center is None and shape is None:
@@ -92,6 +126,8 @@ def limits(row, front, back, ceiling, dpi):
     if shape is None:
         return f"Front centering allows up to {center}. Condition is still unknown.", factors
     if ceiling == 10:
+        if front != 4 or back != 4 or dpi < condition.FINE_DPI:
+            return "The saved 10 is a ceiling. Check the corners and fine surface detail in hand.", factors
         return "No measured defect ruled out a 10. Check gloss and fine scratches in hand.", factors
     reasons = []
     if center == ceiling:
@@ -115,8 +151,8 @@ def _basis(row, review, probabilities):
         return text + " The model doesn’t report individual deductions."
     if limit is None:
         return "A scan limit needs both front centering and condition. There’s no AI estimate or personal grade yet."
-    return (f"The card must meet both limits, so the highest supported grade is {limit}. "
-            "A grader could go lower, especially for surface damage.")
+    return (f"The scan sets a ceiling of {limit} from the areas measured. It doesn’t predict a grade. "
+            "Wear elsewhere could lower the result.")
 
 
 def _support(review):
@@ -136,16 +172,18 @@ def _support(review):
         return "There are too many possible feed edges to verify that the limit holds for all of them."
     if edge == "sensitive":
         return "The edge that entered the scanner first can hide wear. The result depends on which edge is ignored."
-    if front < 2 or not back:
-        return "Too few corners were measurable. Unseen tips could hide wear."
+    if back is None:
+        return "There are no saved corner measurements for the back."
+    if front < 2 or back < 2:
+        return "Too few corners were measurable. A missing measurement says nothing about wear at that tip."
     if review["ceiling"] is None:
         return "One or both measurements needed for a scan limit are missing."
     if within is not None and within < 0.8:
         return f"The model spreads its estimate across several grades. {within:.0%} falls within one grade."
+    if front < 4 or back < 4:
+        return "Some corners could not be measured. Check those tips in hand for wear."
     if dpi is None:
         return ""
-    if front < 4 or back < 4:
-        return "Some corners were out of view. The limit reflects only the wear that could be measured."
     if dpi < condition.FINE_DPI:
         return f"All eight corners were measured, but {dpi:g} dpi can hide fine wear."
     if edge == "stable":
@@ -165,7 +203,7 @@ def _outlook(row, review, factors):
         return "Showing the full outline could settle which edge is missing and change the measured limit."
     if action == "inspect":
         return "Another scan is unlikely to help. Tilt the card under a light to check gloss, dents and fine scratches."
-    if not row.get("back_file") and review["back_corners"] is None:
+    if not row.get("back_file") and (review["back_corners"] is None or action == "rescan"):
         return "A back image would reveal wear and centering that the front alone can’t show."
     if review["dpi"] is None:
         return "A calibrated scan could tell whether the apparent wear is large enough to limit the grade."
@@ -176,12 +214,23 @@ def _outlook(row, review, factors):
     return "Higher resolution could show finer wear. A clearer image alone won’t improve the card’s condition."
 
 
-def explain(row, review, probabilities, factors):
+def explain(row, review, probabilities, factors, *, issue=None, coarse=False, missing_face=False):
     support = _support(review)
+    outlook = _outlook(row, review, factors)
+    if review["action"] == "verify":
+        support, outlook = PAIR_SUPPORT, PAIR_OUTLOOK
+    elif issue:
+        support = issue.advice
+        if review["action"] != "measure":
+            outlook = "Check the saved images first. An image problem does not establish card damage."
+    elif missing_face:
+        support = "Both images are needed to verify the saved measurements."
+    elif coarse and not review["conflict"]:
+        support = "Some corners were visible only on a coarser scan. Fine wear there could have been missed."
     if review["dpi"] is None and row.get("front_file"):
         support = " ".join(filter(None, (support, "Wear is approximate without a verified image scale.")))
     return {"basis": _basis(row, review, probabilities), "support": support, "factors": factors,
-            "outlook": _outlook(row, review, factors)}
+            "outlook": outlook}
 
 
 def requested_rescan(review, record):
@@ -194,7 +243,31 @@ def require_pair(view):
     """Conflicting scans take priority over suggestions to grade, price or rescan."""
     review = view["grade_review"]
     review.update(action="verify", level="low" if review["level"] != "unrated" else "unrated",
-                  advice="Compare both scans with the physical card before relying on these measurements.")
-    review["explanation"].update(support="The images may show different cards. Treat this result as provisional.",
-                                 outlook="Verify the pair first. Replacing just the incorrect side may be enough.")
-    view["review_summary"].update(recommendation="Check the scan pair", reason=review["advice"], comparison=None)
+                  advice=PAIR_ADVICE, ai_paused=True, prediction=None, within_one=None, ceiling=None,
+                  edge_status="pending", edge_ceilings=[], conflict=False, warnings=[], limiter=PAIR_SUPPORT,
+                  front_corners=None, back_corners=None)
+    review.pop("evidence_limit", None)
+    review["explanation"].update(basis=PAIR_ADVICE, support=PAIR_SUPPORT, outlook=PAIR_OUTLOOK, factors=[])
+    own = prices.own_grade(view)
+    conflict = view.get("grading_conflict")
+    if not conflict:
+        view["review_summary"].update(recommendation="Check the scan pair", reason=review["advice"], comparison=None,
+                                      source="owner" if own else "none", grade=own, interval=None)
+    view.update(ai_grade="", ai_expected="", ai_probs="", ai_model="", ai_prob_map={},
+                scan_grade="", condition_grade="", centring_grade="", submission_eligible=False,
+                corners_seen="", back_corners_seen="")
+    # A staged identity check can discover a conflict after the price view was built.
+    view.update(worth_grading=False, long_shot=False, closer_look="", ai_ev=None, grading_gain="", long_gain="",
+                judged_grade="", judged_price="", long_grade="", long_price="",
+                grading_note=conflict or (protection.PAUSED if protection.held(view) else PAIR_ADVICE))
+    if view.get("price_product") and view["price_product"] != prices.BY_HAND:
+        # No automatic guide amount follows a disputed face. Rebuild the
+        # watchlist and handling notes without repeating stale dollar values.
+        view.update(dict.fromkeys((*prices.PRICE_FIELDS, "price_dearest", "worth"), ""))
+        view.update(price_unconfirmed=True, price_note=prices.PAIR_QUOTE, ladder=[])
+        view["set_aside"] = "; ".join(prices.set_aside_reasons(view))
+        return
+    for rung in view.get("ladder", ()):
+        rung["mark"] = rung["net"] = ""
+    view["set_aside"] = "; ".join(reason for reason in view.get("set_aside", "").split("; ")
+                                  if not reason.removeprefix("could be ").startswith("worth grading: about "))

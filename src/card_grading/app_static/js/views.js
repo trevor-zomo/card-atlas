@@ -37,6 +37,7 @@ function drawPage() {
 
   renderHome(kept);
   refreshInbox();
+  refreshGradingHistory();
   refreshStorage();
   renderCenterEntry();
   renderFailedScans();
@@ -49,7 +50,7 @@ function drawPage() {
 }
 
 function renderSummary(kept) {
-  const totals = state.totals || { cards: kept.length, value: "" };
+  const totals = confirmedTotals(kept);
   const priced = kept.filter(valued).length;
   $("summary").textContent = totals.cards ? cardsOf(totals.cards) + (priced ? " · " + money(totals.value) : "") : "No cards yet";
   $("summary").title = priced < totals.cards ? `${priced} of ${totals.cards} cards have a value` : "";
@@ -71,27 +72,286 @@ function renderSummary(kept) {
 }
 
 // ---- Scan tab lists ----
+// An incomplete numbered page is already in the page total. An unassigned
+// fragment may be the only data saved and must never count as another page.
+const hasSavedRevision = scan => typeof scan.revision === "string" && /^[0-9a-f]{64}$/.test(scan.revision);
+const interruptedTransfer = scan => !scan.pages || scan.incomplete > 0 || scan.unassigned > 0 || scan.missing > 0 ||
+  (scan.review_required !== undefined && scan.review_required !== false);
+const savedNeedsReview = scan => interruptedTransfer(scan) || !hasSavedRevision(scan);
+function savedScanCounts({pages, incomplete, unassigned, missing}) {
+  const count = pages + (pages === 1 ? " page" : " pages");
+  return count + (incomplete ? " (" + incomplete + " incomplete)" : "") +
+    (missing ? " · " + missing + " missing " + (missing === 1 ? "page" : "pages") : "") +
+    (unassigned ? " · " + unassigned + " unassigned " + (unassigned === 1 ? "fragment" : "fragments") : "");
+}
+
+// A saved load has its own declaration. Keep it through refreshes and failed
+// imports, without transferring a photo or folder draft to unrelated pages.
+const protectedRetries = new Set();
+const looseRetries = new Set();
+function savedPaperChoice(item, key, index) {
+  const option = (title, selected, other) => h("label", {className:"check"},
+    h("input", {type:"radio", name:"saved-stock-" + index, autocomplete:"off", checked:selected.has(key),
+      onchange:event => {
+        if (!event.currentTarget.checked || savedLoadKey(item) !== key ||
+            !state.failed_scans?.some(load => savedLoadKey(load) === key)) return;
+        other.delete(key);
+        selected.add(key);
+      }}), title);
+  return h("div", {role:"group", ariaLabel:"Images in " + item.name},
+    option("Loose paper only", looseRetries, protectedRetries),
+    option("Protected or unsure", protectedRetries, looseRetries));
+}
+const savedLoadKey = item => JSON.stringify([state.home?.source?.key, state.library, item.name, item.pages,
+  item.batch, item.dpi, typeof item.protected, item.protected, item.revision, item.review_load_id, item.rescan_target,
+  item.incomplete, item.unassigned, item.missing, item.review_required]);
+const savedLoadAvailable = (item, key) => !busy("scan") && !disconnected() && !feedPosting && !feedReview &&
+  !positionCheck?.pending && !positionCheck?.dialog &&
+  savedLoadKey(item) === key && state.failed_scans?.filter(scan => scan.name === item.name).length === 1 &&
+  state.failed_scans.some(scan => savedLoadKey(scan) === key && !savedNeedsReview(scan));
+async function checkSavedSelection(item, key, throughPlastic = false) {
+  const info = await captureCapabilities();
+  if (info.saved_scan_routes_v1 !== true)
+    throw new Error("Update CardAtlas on the library computer and refresh Saved scans. Keep the original pages together.");
+  if (throughPlastic && (info.protected_cards !== true || info.protected_retries !== true))
+    throw new Error("Update CardAtlas on the library computer to protect saved scans. These pages haven’t been imported.");
+  if (!savedLoadAvailable(item, key))
+    throw new Error("The saved load changed. Check its pages before continuing.");
+}
+const savedLoadAction = (action, body) => requestJSON("/api/failed_scans/" + action, {method:"POST", redirect:"error",
+  ...(action === "recover" && window.AbortSignal?.timeout && {signal:AbortSignal.timeout(30000)}),
+  headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+async function retrySavedScan(item, key) {
+  if (submitting || !savedLoadAvailable(item, key)) return;
+  if (item.protected !== undefined && typeof item.protected !== "boolean")
+    return toast("Check the protection setting on the library computer before importing these files.");
+  const batch = item.batch || $("batch").value;
+  const throughPlastic = item.protected === true || protectedRetries.has(key);
+  if (!throughPlastic && !looseRetries.has(key))
+    return toast("Choose Loose paper only or Protected or unsure for " + item.name + ".");
+  const body = {name:item.name, revision:item.revision, batch, check_before_add:state.scan_repairs ? true : undefined,
+    ...(throughPlastic && {protected:true})};
+  submitting = true;
+  gate();
+  try {
+    await checkSavedSelection(item, key, throughPlastic);
+    if (!savedLoadAvailable(item, key) || batch !== (item.batch || $("batch").value) ||
+        throughPlastic !== (item.protected === true || protectedRetries.has(key)))
+      throw new Error("The saved load changed. Check its pages and protection setting.");
+    if (!throughPlastic) {
+      // A lost reply can still mean this exact load was accepted.
+      looseRetries.delete(key);
+      renderFailedScans();
+    }
+    trackJob(await savedLoadAction("retry/v1", body));
+  } catch (error) {
+    toast(error instanceof TypeError ? "Couldn’t confirm this import. Check jobs and saved pages." : error.message);
+  } finally {
+    submitting = false;
+    gate();
+  }
+}
+async function setAsideSavedScan(item, key) {
+  submitting = true;
+  gate();
+  try {
+    await checkSavedSelection(item, key);
+    if (!savedLoadAvailable(item, key)) return;
+    const result = await savedLoadAction("delete/v1", {name:item.name, revision:item.revision});
+    if (result?.deleted !== item.name) throw new Error("Check the saved pages. The selected load wasn’t confirmed.");
+    toast("Saved pages moved to originals");
+    await refresh();
+  } catch (error) {
+    toast(error instanceof TypeError ? "Couldn’t confirm the move. Check Saved scans and retained pages." : error.message);
+  } finally {
+    submitting = false;
+    gate();
+  }
+}
+let positionCheck;
+const canCheckPositions = item => interruptedTransfer(item) && item.revision === undefined &&
+  typeof state.home?.source?.key === "string" && !!state.home.source.key.trim() &&
+  typeof item.name === "string" && !!item.name.trim() &&
+  typeof item.review_load_id === "string" && /^[a-f0-9]{32}$/.test(item.review_load_id);
+const positionStamp = () => JSON.stringify([state.jobs?.revision, state.jobs?.feeder_revision, scanStamp(lanes.scan), addSource]);
+function currentPositionCheck(check) {
+  if (document.hidden || $("view-scan").hidden || selected || busy("scan") || disconnected() || signingIn ||
+      feedPosting || feedReview || feedWatch || feedRecovery?.checking || calSubmitting ||
+      (submitting && check.pending !== "recover") || positionStamp() !== check.stamp ||
+      (!check.dialog && document.querySelector("dialog[open]"))) return false;
+  const matches = state.failed_scans?.filter(s => s.name === check.item.name || s.review_load_id === check.item.review_load_id);
+  return matches?.length === 1 && canCheckPositions(matches[0]) && savedLoadKey(matches[0]) === check.key;
+}
+function clearPositionCheck(redraw = true) {
+  if (!positionCheck) return;
+  const {dialog} = positionCheck;
+  positionCheck = undefined;
+  if (dialog?.open) dialog.close();
+  if (redraw) renderFailedScans();
+}
+window.addEventListener("pagehide", () => clearPositionCheck());
+document.addEventListener("visibilitychange", () => { if (document.hidden) clearPositionCheck(); });
+
+// A pair names two scanner channels in transport order, never the card identity or artwork side.
+function matchesSavedPage(page, number) {
+  if (page?.page !== number || !Array.isArray(page.files)) return false;
+  const stem = "page_" + String(number).padStart(4, "0");
+  const files = new Set(page.files), parts = [stem + ".part", stem + ".tif.part"];
+  const originals = [stem + ".jpg", stem + ".tif"];
+  if (files.size !== page.files.length || page.files.some(path => ![...originals, ...parts].includes(path))) return false;
+  const both = files.size === 2 && originals.every(file => files.has(file));
+  if (page.status === "verified") return both && page.reason === undefined &&
+    page.channel === (number % 2 ? "front" : "back");
+  if (page.channel !== undefined || typeof page.reason !== "string" || !page.reason.trim()) return false;
+  if (page.status === "missing") return !files.size;
+  if (page.status === "partial") return parts.some(path => files.has(path));
+  if (page.status === "failed") return files.size > 0 && page.files.every(path => originals.includes(path));
+  return page.status === "blocked" && both;
+}
+function matchesPositions(report, item) {
+  if (!canCheckPositions(item) || !validEnvelope(report) || report.review_only !== true || report.name !== item.name ||
+      report.load_id !== item.review_load_id || !pilotCounts.includes(report.expected_positions) ||
+      !Array.isArray(report.positions) || report.positions.length !== report.expected_positions ||
+      ![0, 1].includes(report.unassigned) || report.unassigned !== (item.unassigned ?? 0)) return false;
+  const verified = [];
+  let prefix = 0, missing = 0, partial = 0;
+  for (const [index, pair] of report.positions.entries()) {
+    if (pair?.position !== index + 1 || !Array.isArray(pair.pages) || pair.pages.length !== 2 ||
+        !matchesSavedPage(pair.pages[0], index * 2 + 1) || !matchesSavedPage(pair.pages[1], index * 2 + 2)) return false;
+    const count = pair.pages.filter(page => page.status === "verified").length;
+    if (count === 1) return false;
+    if (count === 2) {
+      verified.push(pair.position);
+      if (prefix === index) prefix++;
+    }
+    missing += pair.pages.filter(page => page.status === "missing").length;
+    partial += pair.pages.filter(page => page.status === "partial").length;
+  }
+  const incomplete = item.incomplete ?? 0;
+  return (report.issue === undefined || (!verified.length && typeof report.issue === "string" && report.issue.trim())) &&
+    (report.recovery_issue === undefined || (typeof report.recovery_issue === "string" && report.recovery_issue.trim())) &&
+    report.verified_prefix === prefix && JSON.stringify(verified) === JSON.stringify(report.verified_positions) &&
+    missing === (item.missing ?? 0) && 2 * report.positions.length - missing === item.pages &&
+    Number.isInteger(incomplete) && partial <= incomplete && incomplete <= item.pages - 2 * verified.length;
+}
+async function checkPositions(item, key) {
+  const check = {item:{...item}, key, stamp:positionStamp(), pending:"inspect"};
+  if (secondClick || positionCheck?.pending || positionCheck?.dialog || !currentPositionCheck(check) ||
+      pilotAdditions.get(pilotLoadKey(item))?.published) return;
+  positionCheck = check;
+  renderFailedScans();
+  try {
+    const report = await savedLoadAction("inspect", {name:item.name, load_id:item.review_load_id});
+    if (!matchesPositions(report, check.item)) throw new Error("The file counts or receipt changed. Refresh the saved loads.");
+    check.report = report;
+  } catch (error) {
+    check.error = error.message || "The saved files could not be checked.";
+  } finally {
+    check.pending = false;
+    if (check === positionCheck) renderFailedScans();
+  }
+}
+function positionSummary(check) {
+  if (check.error) return h("p", {className:"transfer-note", role:"alert"}, check.error);
+  const report = check.report;
+  if (!report) return null;
+  const labels = {partial:"Incomplete", blocked:"Unverified", failed:"Check files", missing:"Missing"};
+  return h("div", {className:"position-check", role:"status"},
+    h("b", {}, report.verified_positions.length + " of " + report.expected_positions + " file pairs verified"),
+    h("p", {}, report.recovery_issue
+      ? report.recovery_issue + " Keep the cards in order. Don’t feed them again."
+      : "This check covers only the files and receipts. Keep the cards in order and compare both sides by hand. Don’t feed them again."),
+    report.issue && h("p", {}, report.issue),
+    !!report.unassigned && h("p", {}, "One fragment has no page number. Keep it with this load."),
+    ...report.positions.map(pair => {
+      const [a,b] = pair.pages;
+      if (a.status === "verified") return h("div", {className:"checked-pair"},
+        "Position " + pair.position + " · Pages " + a.page + " and " + b.page + " verified");
+      return h("div", {className:"unchecked-pair"}, h("strong", {}, "Position " + pair.position),
+        ...pair.pages.map(page => h("div", {}, "Page " + page.page + " · " + labels[page.status],
+          ["failed", "blocked"].includes(page.status) && page.reason !== report.issue && h("small", {}, page.reason))));
+    }), comparisonAction(check));
+}
 function renderFailedScans() {
+  const retained = state.set_aside_scans || [];
+  $("retainedscans").hidden = !retained.length;
+  $("retainedlist").replaceChildren(...retained.map(item => {
+    const ready = (item.review_required === undefined || item.review_required === false) &&
+      /^[a-f0-9]{32}$/.test(item.id) && /^[a-f0-9]{64}$/.test(item.revision) &&
+      Number.isInteger(item.pages) && item.pages > 0;
+    const originalSource = state.home?.source?.key;
+    const restore = async event => {
+      if (!ready || submitting || busy("scan") || disconnected() || feedPosting || feedReview ||
+          originalSource !== state.home?.source?.key || event.currentTarget.disabled ||
+          !state.set_aside_scans?.some(s => s.id === item.id && s.revision === item.revision &&
+            s.name === item.name && s.pages === item.pages && !s.review_required)) return;
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        const restored = await savedLoadAction("restore", {id:item.id, revision:item.revision});
+        if (restored?.restored !== item.name) throw new Error("Check Saved scans before trying again.");
+        await refresh();
+        toast("Load returned to Saved scans");
+      } catch (error) {
+        toast(error instanceof TypeError ? "Couldn’t confirm the restore. Check Saved scans." : error.message);
+        if (!(error instanceof TypeError)) button.disabled = false;
+      }
+    };
+    return h("div", {className:"failrow"},
+      h("div", {className:"grow"}, h("b", {}, item.name),
+        h("small", {}, ready ? savedScanCounts(item) : "Check the retained pages and receipt in originals.")),
+      ready && h("button", {className:"small", onclick:restore}, "Restore"));
+  }));
   const items = state.failed_scans || [];
+  const keys = new Set(items.map(savedLoadKey));
+  if (positionCheck && !currentPositionCheck(positionCheck)) clearPositionCheck(false);
+  for (const choices of [protectedRetries, looseRetries])
+    for (const key of choices) if (!keys.has(key)) choices.delete(key);
   $("failedscans").hidden = !items.length;
+  $("failed-import-help").hidden = items.every(savedNeedsReview);
   $("failedcount").textContent = items.length === 1 ? "1 saved load" : `${items.length} saved loads`;
-  $("failedlist").replaceChildren(...items.map(item =>
-    h("div", { className: "failrow" },
+  $("failedlist").replaceChildren(...items.map((item, index) => {
+    const key = savedLoadKey(item), interrupted = savedNeedsReview(item);
+    const checked = positionCheck?.key === key && positionCheck;
+    const addition = canCheckPositions(item) && pilotAdditions.get(pilotLoadKey(item));
+    const missingReceipt = !interruptedTransfer(item) && !hasSavedRevision(item);
+    let moveTimer;
+    const protection = interrupted ? h("p", {className:"transfer-note"},
+      h("strong", {}, missingReceipt ? "Update CardAtlas and refresh Saved scans. " :
+        item.review_required ? "Check the pages and receipt. " : "Transfer interrupted. "),
+      "Keep the files together for review. This load can’t be imported as saved.") :
+      item.protected === true ? h("small", {}, "Protected · Automatic grading paused") :
+      savedPaperChoice(item, key, index);
+    return h("div", { className: "failrow" },
       h("div", { className: "grow" },
         h("b", {}, item.name),
-        h("small", {}, [`${item.pages} ${item.pages === 1 ? "page" : "pages"}`, item.dpi && `${item.dpi} dpi`, item.batch && `box ${item.batch}`].filter(Boolean).join(" \u00b7 "))),
-      h("button", { className: "small primary", onclick: () => run("/api/failed_scans/retry", {
-        name: item.name, batch: item.batch || $("batch").value, check_before_add:state.scan_repairs ? true : undefined
-      }) }, "Retry import"),
-      h("button", { className: "small danger", onclick: event => {
-        const btn = event.currentTarget;
-        if (btn.dataset.confirm !== "1") {
-          btn.dataset.confirm = "1"; btn.textContent = "Confirm discard";
-          setTimeout(() => { btn.dataset.confirm = ""; btn.textContent = "Discard"; }, 4000);
-          return;
+        h("small", {}, [savedScanCounts(item), item.dpi && `${item.dpi} dpi`, item.batch && `box ${item.batch}`,
+          item.rescan_target && "Second look for " + item.rescan_target].filter(Boolean).join(" · ")),
+        addition ? h("p", {className:"transfer-note", role:"status"}, addition.note) : protection),
+      canCheckPositions(item) && !addition?.published && h("button", {type:"button", className:"small",
+        disabled:!!positionCheck?.pending || submitting || busy("scan") || disconnected() || feedPosting || !!feedReview,
+        onclick:() => checkPositions(item, key)}, checked ? checked.pending === "inspect" ? "Checking files…" : "Check again" : "Check positions"),
+      checked && !addition?.published && positionSummary(checked),
+      !interrupted && h("button", { className: "small primary", disabled:!!positionCheck?.pending, onclick: () => retrySavedScan(item, key) }, "Retry import"),
+      !interrupted && h("button", { className: "small danger", disabled:!!positionCheck?.pending,
+        onkeydown:event => {
+          if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+        }, onclick: event => {
+          if (submitting || !savedLoadAvailable(item, key)) return;
+          const btn = event.currentTarget;
+          const reset = () => { btn.dataset.confirm = ""; btn.textContent = "Set aside"; };
+          if (btn.dataset.confirm !== "1") {
+            btn.dataset.confirm = "1";
+            btn.textContent = "Confirm move to originals";
+            moveTimer = setTimeout(reset, 4000);
+            return;
+          }
+          clearTimeout(moveTimer);
+          reset();
+          return setAsideSavedScan(item, key);
         }
-        api("/api/failed_scans/delete", { name: item.name }).then(() => { toast("Saved scan discarded"); return refresh(); }).catch(e => toast(e.message));
-      } }, "Discard"))));
+      }, "Set aside"));
+  }));
 }
 
 const STACK_PREVIEW = 6;
@@ -101,8 +361,17 @@ function stackList(key, cards, rows) {
   $(key + "list").replaceChildren(...rows);
 }
 
+const stackOrder = card => card.load_place || card.receipt_order || 0;
+const stackPlace = card => h("div", {className:"place"}, h("b", {}, String(card.load_place || "?")),
+  card.load_size && h("small", {}, "of " + card.load_size));
+const stackHint = card => !card.load_size ? unverifiedStack :
+  card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`;
+
 function renderAside() {
-  const cards = (state.cards || []).filter(toSetAside).sort((a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || a.load_place - b.load_place);
+  const receipts = new Map((state.home?.loads || []).map(load => [load.id, load]));
+  const source = card => receipts.get(card.load_id) || (card.load_size ? card : {});
+  const cards = (state.cards || []).filter(toSetAside).sort((a, b) =>
+    (source(b).scanned_at || "").localeCompare(source(a).scanned_at || "") || stackOrder(a) - stackOrder(b));
   if (asideBefore !== null && cards.length > asideBefore) beep();
   asideBefore = cards.length;
   $("aside").hidden = !cards.length;
@@ -120,14 +389,16 @@ function renderAside() {
   const rows = [];
   preview.forEach((card, index) => {
     if (!index || loadOf(card) !== loadOf(cards[index - 1]))
-      rows.push(h("div", { className: "asideload" }, `${card.batch} \u00b7 scanned ${scannedAt(card)} \u00b7 ${card.load_size} ${card.load_size === 1 ? "card" : "cards"}`));
+      rows.push(h("div", {className:"asideload"}, [card.batch,
+        source(card).scanned_at && "scanned " + scannedAt(source(card)),
+        card.load_size && "Original load of " + cardsOf(card.load_size)].filter(Boolean).join(" · ")));
     rows.push(h("div", { className: "asiderow" },
-      h("div", { className: "place" }, h("b", {}, String(card.load_place || "?")), h("small", {}, "of " + card.load_size)),
+      stackPlace(card),
       h("div", { className: "mini-wrap" }, card.front_file ? h("img", { className: "mini", loading: "lazy", alt: "", src: imageUrl(card, "front", 120) }) : null),
       h("div", {},
         h("a", { href: "#", onclick: event => { event.preventDefault(); openDetail(card.card_id, asideIds); } }, (nice(card.player) || card.card_id) + (card.card_number ? " #" + card.card_number : "")),
-        h("div", { className: "why" }, card.set_aside),
-        h("small", {}, [[card.year, nice(card.brand)].filter(Boolean).join(" "), card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`].filter(Boolean).join(" \u00b7 "))),
+        h("div", { className: "why" }, setAsideReason(card)),
+        h("small", {}, [[card.year, nice(card.brand)].filter(Boolean).join(" "), stackHint(card)].filter(Boolean).join(" \u00b7 "))),
       h("button", { className: "small", onclick: () => keptApart([card], "yes") }, "Done")));
   });
   stackList("aside", cards, rows);
@@ -136,19 +407,27 @@ function renderAside() {
 // The closer-look list: the cards that grading could pay for and whose scans have not shown enough, the one
 // that could earn most first, each with its box and its place in its stack so that it can be pulled
 function renderCloser() {
-  const cards = (state.cards || []).filter(card => !isRescan(card) && closerLook(card)).sort((a, b) => (couldEarn(b) || 0) - (couldEarn(a) || 0));
+  const cards = closerCards().sort((a, b) => (couldEarn(b) || 0) - (couldEarn(a) || 0));
   $("closer").hidden = !cards.length;
   $("closercount").textContent = cardsOf(cards.length);
   if (!$("closer").open || !cards.length) { $("closerlist").replaceChildren(); return; }
+  const filesOnly = cards.some(requiresNonFeeder);
+  $("closerscan").hidden = filesOnly;
+  $("closer-guide").textContent = filesOnly ?
+    "This list includes cards that must stay out of the feeder. Use Photos or Folder. Open a card to review its details." :
+    "Use Photos or Folder for protected or valuable cards. For eligible paper cards, rotate 180° and keep the same face up.";
+  gateIntake();
   const ids = cards.map(card => card.card_id);
   const rows = cards.slice(0, STACK_PREVIEW).map(card => h("div", { className: "asiderow" },
-    h("div", { className: "place" }, h("b", {}, String(card.load_place || "?")), h("small", {}, "of " + card.load_size)),
+    stackPlace(card),
     h("div", { className: "mini-wrap" }, card.front_file ? h("img", { className: "mini", loading: "lazy", alt: "", src: imageUrl(card, "front", 120) }) : null),
     h("div", {},
       h("a", { href: "#", onclick: event => { event.preventDefault(); openDetail(card.card_id, ids); } }, (nice(card.player) || card.card_id) + (card.card_number ? " #" + card.card_number : "")),
       h("div", { className: "why" }, card.closer_look[0].toUpperCase() + card.closer_look.slice(1)),
-      h("small", {}, [`${card.batch}, stack scanned ${scannedAt(card)}`, [card.year, nice(card.brand)].filter(Boolean).join(" "),
-        card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`].filter(Boolean).join(" \u00b7 "))),
+      h("small", {}, [card.load_size ? `${card.batch}, stack scanned ${scannedAt(card)}` : card.batch,
+        [card.year, nice(card.brand)].filter(Boolean).join(" "), stackHint(card)].filter(Boolean).join(" \u00b7 "))),
+    aiGradingPaused(card) ? h("div", {className:"gain"}, "Review scans") :
+    couldEarn(card) === null ? h("div", {className:"gain"}, "Check grade and prices") :
     h("div", { className: "gain" }, "+" + moneyShort(couldEarn(card)),
       h("small", {}, worthGrading(card) ? `as a PSA ${card.judged_grade}` : `only as a PSA ${card.long_grade}`))));
   stackList("closer", cards, rows);
@@ -180,7 +459,7 @@ function renderLastLoad() {
   $("lastload").hidden = !newest;
   if (!newest) return;
   const cards = latest ? cardsFor(latest.card_ids) :
-    state.cards.filter(card => loadOf(card) === loadOf(newest)).sort((a, b) => a.load_place - b.load_place);
+    state.cards.filter(card => loadOf(card) === loadOf(newest)).sort((a, b) => stackOrder(a) - stackOrder(b));
   const count = test => cards.filter(test).length;
   const unread = count(isUnread), look = count(needsLook);
   $("lastinfo").textContent = latest ? [loadName(latest),receiptLine(latest)].join(" · ") : [`${newest.batch}`, `${cards.length} ${cards.length === 1 ? "card" : "cards"}`, `scanned ${scannedAt(newest)}`,
@@ -249,6 +528,7 @@ function renderSelectBar() {
   bar.hidden = count === 0;
   if (!count) return;
   const ids = [...selectedIds];
+  const eligible = ids.filter(id => canBatchAIGrade(centerCards().get(id))).length;
   const shownIds = view.slice(0, shown).map(c => c.card_id);
   const allShownSelected = shownIds.length > 0 && shownIds.every(id => selectedIds.has(id));
 
@@ -272,7 +552,8 @@ function renderSelectBar() {
       h("button", { type: "button", className: "small gold", onclick: () => bulkTriage(ids, "evaluate") }, "Evaluate"),
       h("button", { type: "button", className: "small", onclick: () => bulkTriage(ids, "pass") }, "Pass"),
       h("button", { type: "button", className: "small ghost", onclick: () => bulkTriage(ids, "") }, "Clear triage"),
-      h("button", { type: "button", className: "small", onclick: () => bulkAiGrade(ids) }, "AI Grade"),
+      !state.mac_reader_only && h("button", { type: "button", className: "small", disabled: !eligible, onclick: () => bulkAiGrade(ids) },
+        eligible === count ? "AI Grade" : eligible ? "AI Grade (" + eligible + " of " + count + ")" : "AI grading paused"),
       ...(state.home?.storage ? [centerButton("Move cards", () => openStorage("move",{ids}))] : []),
       delBtn,
       h("button", {
@@ -292,9 +573,11 @@ async function bulkTriage(ids, value) {
 }
 
 async function bulkAiGrade(ids) {
-  if (!ids.length) return;
-  const started = await run("/api/ai_grade", { card_ids: ids });
-  if (started) toast(`Queued AI grading for ${ids.length} selected card${ids.length === 1 ? "" : "s"}`);
+  if (state.mac_reader_only) return;
+  const eligible = ids.filter(id => canBatchAIGrade(centerCards().get(id)));
+  if (!eligible.length) return;
+  const started = await run("/api/ai_grade", { card_ids: eligible });
+  if (started) toast(`Queued AI grading for ${eligible.length} selected card${eligible.length === 1 ? "" : "s"}`);
 }
 
 const pendingDeletions = new WeakMap();
@@ -376,16 +659,17 @@ function renderGrid() {
     if (!listed.has(lastSelectedId)) lastSelectedId = null;
   }
 
-  const grade = card => Number(card.own_grade || card.ai_grade || card.scan_grade || 0);
-  // (a card without an expected gain goes last)
+  // A held estimate cannot rank a card above a measured or personally graded copy.
   const netOf = card => expectedNet(card) ?? -1e12;
-  const gradeSource = card => card.own_grade ? 3 : card.ai_grade ? 2 : card.scan_grade ? 1 : 0;
-  const gradeSub = card => card.own_grade ? Number(card.own_grade) : card.ai_grade ? Number(card.ai_expected || card.ai_grade) : Number(card.scan_grade || 0);
+  const gradeSource = card => card.own_grade ? 3 : aiGradingPaused(card) ? 0 : card.ai_grade ? 2 : card.scan_grade ? 1 : 0;
+  const expected = card => aiGradingPaused(card) ? 0 : Number(card.ai_expected || card.ai_grade || 0);
+  const gradeSub = card => card.own_grade || !card.ai_grade ? primaryGrade(card) : expected(card);
   const physicalOrder = $("sort").value === "storage" ? storageOrder() : null;
   const sorts = {
     storage: (a,b) => (physicalOrder.get(a.card_id) ?? Infinity) - (physicalOrder.get(b.card_id) ?? Infinity),
     newest: (a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || Number(a.position || 0) - Number(b.position || 0),
     value: (a, b) => worth(b) - worth(a),
+    raw: (a, b) => (rawQuote(b) || 0) - (rawQuote(a) || 0),
     psa10: (a, b) => (gainTier(b) - gainTier(a)) || (gainScore(b) - gainScore(a)),
     net: (a, b) => netOf(b) - netOf(a),
     player: (a, b) => {
@@ -395,8 +679,8 @@ function renderGrid() {
       return a.player.localeCompare(b.player);
     },
     year: (a, b) => (a.year || "9999").localeCompare(b.year || "9999"),
-    grade: (a, b) => (grade(b) - grade(a)) || (gradeSource(b) - gradeSource(a)) || (gradeSub(b) - gradeSub(a)),
-    ai_grade: (a, b) => Number(b.ai_expected || b.ai_grade || 0) - Number(a.ai_expected || a.ai_grade || 0),
+    grade: (a, b) => (primaryGrade(b) - primaryGrade(a)) || (gradeSource(b) - gradeSource(a)) || (gradeSub(b) - gradeSub(a)),
+    ai_grade: (a, b) => expected(b) - expected(a),
     centering_best: (a, b) => {
       const ca = Number(a.centering_worst), cb = Number(b.centering_worst);
       if (!ca && !cb) return 0;
@@ -435,18 +719,49 @@ function renderGrid() {
   const sub = state.submission || { cards: 0 };
   $("submitbar").hidden = filter !== "submit" || !sub.cards;
   if (!$("submitbar").hidden) {
+    const queued = state.cards.filter(card => card.triage === "submit" && !isRescan(card) && card.grading_status !== "submitted");
+    // Use the same cards for the displayed gain and the evidence count, including on older servers.
+    let raw = 0, increase = 0, comparable = 0, manual = 0;
+    const unsupported = [];
+    for (const card of queued) {
+      const base = Math.round((rawQuote(card) || 0) * 100);
+      raw += base;
+      const selected = gain(card);
+      if (selected === null) {
+        if (!manualQueueComparison(card)) continue;
+        manual++;
+      } else if (!card.own_grade && (card.ai_ev || Object.keys(card.ai_prob_map || {}).length ||
+                 card.ai_expected || card.ai_model || card.review_summary?.interval) && !modelQuote(card)?.current) {
+        unsupported.push({grade:card.judged_grade, amount:Math.round(selected * 100)});
+        continue;
+      }
+      comparable++;
+      increase += Math.round(amount(card.judged_price) * 100) - base;
+    }
+    const fees = amount(sub.fees), net = increase - Math.round(fees * 100);
+    const perCard = quoteCents(state.settings?.fee), sameQueue = queued.length === sub.cards;
+    const current = sameQueue && Number.isFinite(fees) && fees >= 0 &&
+      perCard != null && perCard >= 0 && quoteCents(fees) === perCard * queued.length;
+    const excluded = current ? queued.length - comparable : 0;
     $("submitbar").replaceChildren(
-      h("b", {}, `${sub.cards} ${sub.cards === 1 ? "card" : "cards"} to send in for grading`),
-      ` \u00b7 fees ${money(sub.fees)} \u00b7 ungraded ${money(sub.raw_value)} \u00b7 graded, as each is judged, ${money(sub.graded_value)} \u00b7 `,
-      h("b", {}, `${amount(sub.net) < 0 ? "loses" : "earns"} ${money(Math.abs(amount(sub.net)))}`), " ",
-      h("a", { className: "btn primary small", href: "/api/submission.csv", download: "psa-submission.csv" }, "Export PSA CSV"));
+      h("b", {}, `${sub.cards} ${sub.cards === 1 ? "card" : "cards"} in the PSA queue`),
+      ` · Fees ${current ? money(sub.fees) : "—"} · Known raw prices ${sameQueue ? gradeCash(raw) : "—"} · `,
+      h("b", {}, current && comparable
+        ? `Change from raw at selected grades after fees ${gradeGain(net)}`
+        : "No supported gain estimate"),
+      current && unsupported.length === 1
+        ? ` · Hypothetical at grade ${unsupported[0].grade} only ${gradeGain(unsupported[0].amount)}. Check the model and prices.`
+        : current && unsupported.length ? ` · Review ${unsupported.length} model estimates.` : "",
+      current && manual > 0 ? ` · Includes ${manual} hypothetical owner comparison${manual === 1 ? "" : "s"}` : "",
+      excluded > 0 ? ` · ${excluded} awaiting evidence or prices. Only fees count for these cards. ` : " ",
+      h("a", { className: "btn primary small", href: libraryAssetUrl("/api/submission.csv"), download: "psa-submission.csv" }, "Export PSA CSV"));
   }
 
   $("bulk").hidden = filter !== "undecided" || !view.length;
   if (!$("bulk").hidden) $("bulk").replaceChildren(
-    `${view.length} card(s) look like an earlier card. If this was one stack that went through twice, decide them all at once: `,
-    h("button", { className: "small", onclick: () => askAll("rescan") }, "All are rescans"), " ",
-    h("button", { className: "small", onclick: () => askAll("copy") }, "All are other copies"));
+    cardsOf(view.length) + " to compare. Verify each physical copy before linking scans. ",
+    h("button", { className:"small", onclick:reviewPossibleCopies }, "Compare copies"), " ",
+    h("button", { className:"small", onclick:askKeepCopies }, "All are other copies"));
 
   const viewIds = view.map(card => card.card_id);
   const slice = view.slice(0, shown);
@@ -529,7 +844,7 @@ function renderTable(slice, viewIds) {
       h("th", {}, sortHdr("Card", "player")),
       h("th", {}, sortHdr("Grade", "grade")),
       h("th", {}, sortHdr("Centering", "centering_best")),
-      h("th", { className: "tbl-num" }, sortHdr("Raw", "value")),
+      h("th", { className: "tbl-num" }, sortHdr("Raw", "raw")),
       h("th", { className: "tbl-num" }, "PSA 9 / 10"),
       h("th", { className: "tbl-num" }, sortHdr("Est. Net", "net")),
       h("th", {}, "Triage")));
@@ -541,9 +856,11 @@ function renderTable(slice, viewIds) {
       onclick: event => { event.stopPropagation(); toggleCardSelection(card.card_id, event.shiftKey); }
     });
 
-    const review = card.grade_review;
+    const paused = aiGradingPaused(card);
+    const review = paused ? null : card.grade_review;
     const gradeCell = card.own_grade
       ? h("span", { className: "badge gold" }, `My ${card.own_grade}`)
+      : paused ? h("span", {className: "badge warn"}, card.protection ? "Protected" : "Review scans")
       : card.ai_grade
         ? h("span", { className: "badge " + (review?.level === "low" ? "warn" : Number(card.ai_grade) >= 9 ? "emerald" : "") },
             `AI ${card.ai_grade}` + (card.ai_expected ? ` (${Number(card.ai_expected).toFixed(1)})` : ""))
@@ -555,8 +872,8 @@ function renderTable(slice, viewIds) {
       ? [card.centering_left_right, card.centering_top_bottom].filter(Boolean).join(" \u00b7 ")
       : "\u2014";
 
-    const raw = worth(card);
-    const p9 = amount(card.price_psa9), p10 = amount(card.price_psa10);
+    const raw = rawQuote(card);
+    const p9 = priceAt(card, 9), p10 = priceAt(card, 10);
     const psaText = (p9 || p10)
       ? `${p9 ? moneyShort(p9) : "\u2014"} / ${p10 ? moneyShort(p10) : "\u2014"}`
       : "\u2014";
@@ -590,8 +907,9 @@ function renderTable(slice, viewIds) {
         h("div", {},
           h("button", { type: "button", className: "tbl-title" }, nice(card.player) || card.card_id),
           h("div", { className: "tbl-sub" }, [card.year, nice(card.brand), card.card_number && "#" + card.card_number, card.batch].filter(Boolean).join(" \u00b7 "))))),
-    h("td", {}, gradeCell, review && !card.own_grade
-      ? h("span", { className: "grade-hint " + review.level, title: review.advice },
+    h("td", {}, gradeCell, priceUnconfirmed(card) ? h("span", {className:"grade-hint low"}, "Check identity") :
+      paused && card.own_grade ? h("span", {className:"grade-hint low"}, "Review scans") : review && !card.own_grade
+      ? h("span", { className: "grade-hint " + review.level, title: captureAdvice(review.advice) },
           review.edge_status === "sensitive" ? "Check edges" : review.level === "unrated"
             ? "Unrated" : nice(review.level) + " confidence") : null),
     h("td", { className: "muted" }, centringText),
@@ -610,9 +928,11 @@ function renderTable(slice, viewIds) {
 
 // A tile of the gallery: the card on a clean stage, its grade at the top right, and at most two badges
 function tile(card, listIds, selectable = true, face = "front") {
+  const paused = aiGradingPaused(card);
   const review = card.grade_review;
   const floatGrade = card.own_grade
     ? h("span", { className: "float-grade mine", title: "My grade: " + card.own_grade }, "My " + card.own_grade)
+    : paused ? null
     : card.ai_grade
       ? h("span", {
           className: "float-grade ai" + (Number(card.ai_grade) >= 9 ? " top" : ""),
@@ -624,20 +944,22 @@ function tile(card, listIds, selectable = true, face = "front") {
 
   if (floatGrade && !card.own_grade && review) {
     floatGrade.classList.toggle("caution", review.level === "low");
-    floatGrade.title += " · " + nice(review.level) + " confidence. " + review.advice;
+    floatGrade.title += " · " + nice(review.level) + " confidence. " + captureAdvice(review.advice);
   }
   let floatLeft = null;
-  if (card.triage === "submit") floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
+  if (card.triage === "submit" && !hasRimChecks(card)) floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
+  else if (card.protection) floatLeft = h("span", {className: "float-tag", title: "Automatic grading paused"}, "Protected");
+  else if (paused) floatLeft = h("span", {className: "float-tag amber", title: "AI grading paused"}, "Review scans");
   else if (review?.edge_status === "sensitive" || review?.conflict)
-    floatLeft = h("span", { className: "float-tag amber", title: review.warnings.join(" ") },
+    floatLeft = h("span", { className: "float-tag amber", title: review.warnings.map(captureAdvice).join(" ") },
       review.edge_status === "sensitive" ? "Check edges" : "Check grade");
   else if (closerLook(card)) floatLeft = h("span", { className: "float-tag amber", title: "Closer look: " + card.closer_look }, "Look closer");
 
   // at most two badges: what most needs saying (no redundant PSA label if floatLeft already shows PSA), and value
   const badges = [];
   const net = expectedNet(card);
-  if (toSetAside(card)) badges.push(h("span", { className: "badge alert", title: card.set_aside }, "Set aside"));
-  else if (card.ai_ev && card.ai_ev.expected_net > 0) badges.push(h("span", { className: "badge emerald", title: `AI expected gain after fee: +${money(card.ai_ev.expected_net)}` }, `+${moneyShort(card.ai_ev.expected_net)} EV`));
+  if (toSetAside(card)) badges.push(h("span", { className: "badge alert", title: setAsideReason(card) }, "Set aside"));
+  else if (!card.own_grade && card.ai_ev && net > 0) badges.push(h("span", { className: "badge emerald", title: `AI estimate vs. raw after fees +${money(net)}` }, `+${moneyShort(net)} EV`));
   else if (worthGrading(card)) badges.push(h("span", { className: "badge gold", title: `Judged PSA ${card.judged_grade} (${money(parseFloat(card.judged_price))})` }, `+${moneyShort(gain(card))} grade`));
   else if (card.triage === "evaluate") badges.push(h("span", { className: "badge gold" }, "Evaluate"));
   else if (undecided(card)) badges.push(h("span", { className: "badge warn", title: "Looks like " + card.same_as }, "Duplicate?"));

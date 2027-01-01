@@ -1,6 +1,6 @@
 // The image, reference labels and boundary paths use source pixels. The coloured
 // runs are samples from the level image, so apply the inverse deskew exactly once.
-function defectInspector(data, refresh, photos = {}) {
+function defectInspector(data, refresh, photos = {}, card = {}) {
   const report = data.defects, [a, b, x, c, d, y] = report.matrix;
   const toSource = new DOMMatrix([a, c, b, d, x, y]);
   const map = (px, py) => {
@@ -15,8 +15,9 @@ function defectInspector(data, refresh, photos = {}) {
   const evidence = key => report.corners[key] || report.edges[key];
   const support = key => data.corner_support_pct[key] ?? data.edge_support_pct[key];
   const marks = key => data.corner_marks_pct[key] ?? data.edge_marks_pct[key];
-  const front = data.side === "front", baseline = report.ceiling;
-  const analyses = report.corner_analysis || {}, limits = report.limiters || [];
+  const rim = rimNotice(card, report);
+  const front = data.side === "front", baseline = rim ? null : report.ceiling;
+  const analyses = report.corner_analysis || {}, limits = rim ? [] : report.limiters || [];
   const limiting = key => limits.filter(limit => {
     const where = limit.location;
     const region = where.includes("-") ? where.split("-").map(s => s[0]).join("") : where;
@@ -67,6 +68,7 @@ function defectInspector(data, refresh, photos = {}) {
   const showTrial = totalShadow && baseline != null;
   const warning = feedEdgeWarning(data);
   $("wb-impact").replaceChildren(
+    ...(rim ? [rim] : []),
     heading("Scan ceiling", scope[report.scope]),
     h("div", { className: "wb-scores" }, score("Measured", baseline),
       showTrial ? score("Without possible shadows", report.without_shadows) : null),
@@ -93,7 +95,8 @@ function defectInspector(data, refresh, photos = {}) {
   $("wb-severity").open = false;
   $("wb-trials").replaceChildren();
   if (report.severity) severityPanel($("wb-trials"), report.severity, pick);
-  $("wb-coverage").textContent = data.corners_seen + " of 4 measured";
+  $("wb-coverage").textContent = data.corners_seen + " of 4 measured" +
+    (data.provisional_corners?.length ? " · " + data.provisional_corners.length + " to check" : "");
   $("wb-edge-title").textContent = front ? "Marked area" : "Outline support";
 
   // Highlight the largest isolated grade effect first. A tie can leave several
@@ -120,7 +123,7 @@ function defectInspector(data, refresh, photos = {}) {
   const comparison = faceComparison(data, photos, names, titles, pick, corners.slice().sort((i, j) => priority(j) - priority(i)));
   const buttons = new Map();
   const layers = {
-    wear: ["Wear", "#ff82da", data.corners_seen > 0],
+    wear: ["Wear", "#ff82da", data.corners_seen > 0 || !!data.provisional_corners?.length],
     contour: ["Contour", "#4cd5ff", Object.values(analyses).some(v => v.contour?.length)],
     marks: ["Corner marks", "#ff5265", hasMarks],
     edge: ["Edge marks", "#ab8cff", Object.keys(report.edges).length > 0],
@@ -164,6 +167,7 @@ function defectInspector(data, refresh, photos = {}) {
     const tip = data.corners[active], v = evidence(active), analysis = analyses[active];
     const label = names[active] + (tip ? " corner" : " edge");
     const details = [heading(label, support(active) == null ? "" : pct(support(active)) + " support")];
+    if (tip?.provisional) details.push(text(tipExplanation(data, tip)));
     const metric = (title, value, trial, cap) => {
       const change = trial != null && baseline != null && trial !== baseline;
       const binds = cap != null && cap < 10 && cap === baseline;
@@ -173,7 +177,7 @@ function defectInspector(data, refresh, photos = {}) {
           trial == null ? "—" : change ? "Cap " + trial : "No change")));
     };
     if (tip && !tip.point) {
-      details.push(text(BOUNDARY_REASONS[tip.reason]?.[1] || "This tip could not be measured."));
+      details.push(text(tipExplanation(data, tip) || "This tip could not be measured."));
     } else if (!tip && !v) {
       details.push(text(active === data.cut_edge ? "The feed edge was excluded." : front ?
         "The border strip could not be measured." : "The back is checked for shape and centering only."));
@@ -205,7 +209,8 @@ function defectInspector(data, refresh, photos = {}) {
         }
       }
       if (analysis && analysis.marks_cap == null && analysis.findings.length) details.push(text("Shape only. Color was not assessed."));
-      if (analysis && data.corners_seen > 1) details.push(text("Wear caps include the one-corner allowance."));
+      if (analysis?.wear_allowance === true)
+        details.push(text("This wear cap includes the one-corner allowance."));
       details.push(text("Each row tests one measurement. A tie can keep the ceiling unchanged."));
     }
     if (support(active) != null) details.push(text("The support percentage measures the edge fit. It does not predict a grade."));

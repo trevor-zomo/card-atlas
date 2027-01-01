@@ -57,6 +57,15 @@ def test_a_library_that_cannot_be_read_is_named(folder, command):
     arguments = {capture: "--batch box01 --from_folder scans --single_sided", backup: "--to disk"}.get(command, "")
     with pytest.raises(SystemExit, match=r"cards\.db could not be read"):
         command.main(["--library", "library", *arguments.split()])
+    assert (folder / "library" / "cards.db").read_bytes() == b"no database at all " * 100
+    assert not (folder / "library" / "cards.csv").exists()
+
+
+def test_empty_import_does_not_create_a_library(folder):
+    (folder / "empty").mkdir()
+    with pytest.raises(SystemExit, match="No scans found in empty"):
+        capture.main(["--library", "new", "--batch", "box01", "--from_folder", "empty"])
+    assert not (folder / "new").exists()
 
 
 def test_a_scan_that_cannot_be_read_does_not_keep_the_others_from_being_cut(folder, capsys):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
@@ -40,6 +41,25 @@ def load(library: Path, card_id: str, side: str, digest: str) -> dict:
     return {"revision": data["revision"], "decisions": data["decisions"]}
 
 
+def _display(report: dict, record: dict) -> dict:
+    """Return decisions keyed by the finding IDs presented in this view."""
+    sites = {item["site_id"]: item["id"] for item in report["findings"] if "site_id" in item}
+    if not sites:
+        return record
+    return record | {"decisions": {sites[k]: v for k, v in record["decisions"].items() if k in sites}}
+
+
+def present(report: dict, record: dict, context: str) -> dict:
+    """Bind each selection to the exact comparison without losing saved image annotations."""
+    findings = []
+    for item in report["findings"]:
+        site = item["id"]
+        selection = hashlib.sha256(f"{context}:{report['side']}:{site}".encode()).hexdigest()[:24]
+        findings.append(item | {"id": selection, "site_id": site})
+    view = report | {"findings": findings}
+    return view | _display(view, record)
+
+
 def validate(body: dict) -> None:
     if (body.keys() != {"side", "image_sha256", "revision", "finding_id", "decision"}
             or not all(isinstance(v, str) for v in body.values())
@@ -50,18 +70,20 @@ def validate(body: dict) -> None:
         raise ApiError("Choose a finding on this scan and a valid review decision")
 
 
-def save(library: Path, card_id: str, digest: str, report: dict, body: dict) -> dict:
+def save(library: Path, card_id: str, digest: str, report: dict, body: dict, *, before_save=None) -> dict:
     """Caller holds the catalogue lock and has re-read the image digest after inspection."""
     side = body["side"]
     if body["image_sha256"] != digest or report["image_sha256"] != digest or report["side"] != side:
         raise ApiError("The scan changed. Reload the findings before reviewing.", HTTPStatus.CONFLICT)
     key, decision = body["finding_id"], body["decision"]
-    if not any(item["id"] == key for item in report["findings"]):
+    item = next((entry for entry in report["findings"] if entry["id"] == key), None)
+    if item is None:
         raise ApiError("This finding is no longer on the scan. Reload the findings.", HTTPStatus.CONFLICT)
+    key = item.get("site_id", key)
     previous = load(library, card_id, side, digest)
     decisions = previous["decisions"]
     if decision == decisions.get(key, ""):
-        return previous  # idempotent after a dropped response
+        return _display(report, previous)  # idempotent after a dropped response
     if body["revision"] != previous["revision"]:
         raise ApiError("Another review was saved. Reload the findings to see it.", HTTPStatus.CONFLICT)
     if decision:
@@ -75,7 +97,9 @@ def save(library: Path, card_id: str, digest: str, report: dict, body: dict) -> 
     pending = path.parent / (review["revision"] + ".tmp")
     try:
         pending.write_text(json.dumps(record, allow_nan=False))
+        if before_save is not None:
+            before_save()
         pending.replace(path)
     finally:
         pending.unlink(missing_ok=True)
-    return review
+    return _display(report, review)

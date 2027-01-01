@@ -17,7 +17,7 @@ struct SubmissionQueueView: View {
     @State private var exportFailed: Bool = false
 
     private var submissionCards: [Card] { store.submissionQueueCards }
-    private var submissionKey: String { submissionCards.map(\.cardId).joined(separator: ",") }
+    @State private var exportedCards: [Card] = []
 
     var body: some View {
         NavigationStack {
@@ -26,6 +26,21 @@ struct SubmissionQueueView: View {
                     submissionSummaryStrip
                     submissionCardsList
                     let submitted = store.keptCards.filter { $0.gradingStatus == "submitted" }
+                    let disputed = store.keptCards.filter {
+                        store.activeGradingConflictIssue(for: $0) != nil && $0.gradingStatus != "submitted"
+                    }
+                    if !disputed.isEmpty {
+                        SectionCard {
+                            Text("Check PSA history").font(.headline)
+                            ForEach(disputed) { card in
+                                Button {
+                                    historyPage = .history(cardID: card.cardId)
+                                } label: {
+                                    Text(card.rescanTitle + " · " + card.cardId)
+                                }.buttonStyle(.tonal)
+                            }
+                        }
+                    }
                     if !submitted.isEmpty {
                         SectionCard {
                             Text("At PSA").font(.headline)
@@ -36,6 +51,9 @@ struct SubmissionQueueView: View {
                                     VStack(alignment: .leading) {
                                         Text(CardLogic.displayTitle(card)).font(.item.weight(.semibold))
                                         Text(CardLogic.displaySubtitle(card) + " · " + card.cardId).font(.note)
+                                        if store.activeGradingConflictIssue(for: card) != nil {
+                                            Text("Check PSA history").font(.note).foregroundStyle(AppColors.warn)
+                                        }
                                     }
                                     Spacer()
                                     Image(systemName: "chevron.right")
@@ -53,7 +71,7 @@ struct SubmissionQueueView: View {
             #endif
             .toolbar {
                 ToolbarItemGroup(placement: .automatic) {
-                    if !submissionCards.isEmpty {
+                    if !submissionCards.isEmpty && !store.submissionValuesHeld {
                         exportButton
                     }
                 }
@@ -62,12 +80,12 @@ struct SubmissionQueueView: View {
                         .keyboardShortcut(.escape, modifiers: [])
                 }
             }
-            .task(id: submissionKey) {
+            .task(id: store.submissionValuesHeld ? [] : submissionCards) {
                 cachedCSV = ""
                 exportFailed = false
                 #if os(iOS)
                 // The share sheet needs the file in hand before it opens.
-                if !submissionCards.isEmpty {
+                if !submissionCards.isEmpty && !store.submissionValuesHeld {
                     await loadCSV(notify: false)
                 }
                 #endif
@@ -86,20 +104,23 @@ struct SubmissionQueueView: View {
 
     private var submissionSummaryStrip: some View {
         // Every figure here is the server's own sum for the cards marked to submit.
-        let s = store.state.submission
-        let net = store.submissionNet
+        let summary = store.submissionSummary
+        let held = summary.isHeld
+        let net = summary.net
 
         return SectionCard {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("What the submission comes to")
+                    Text("Totals at selected grades")
                         .font(.heading)
-                    Text("At a fee of \(CardLogic.formatMoney(store.state.settings.fee)) a card")
+                    Text(store.state.settings.fee >= 0
+                        ? "At a fee of \(CardLogic.formatMoney(store.state.settings.fee)) a card"
+                        : "Fee unavailable")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
                 Spacer()
-                if !submissionCards.isEmpty {
+                if !submissionCards.isEmpty && !held {
                     exportButton
                 }
             }
@@ -107,43 +128,53 @@ struct SubmissionQueueView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 10)], spacing: 10) {
                 summaryMetric(
                     label: "Cards",
-                    value: "\(store.submissionCount)",
+                    value: "\(summary.cardCount)",
                     tint: .primary
                 )
                 summaryMetric(
                     label: "Fees",
-                    value: moneyText(s?.fees),
+                    value: summary.fees.map(CardLogic.formatMoney) ?? "\u{2014}",
                     tint: AppColors.muted
                 )
                 summaryMetric(
                     label: "As they are",
-                    value: moneyText(s?.rawValue),
+                    value: summary.rawValue.map(CardLogic.formatMoney) ?? "\u{2014}",
                     tint: .primary
                 )
                 summaryMetric(
                     label: "Graded",
-                    value: moneyText(s?.gradedValue),
+                    value: summary.gradedValue.map(CardLogic.formatMoney) ?? "\u{2014}",
                     tint: .primary
                 )
                 summaryMetric(
-                    label: "Net gain",
+                    label: held && net != nil ? "Fees only" : "Net vs. raw",
                     value: net.map { CollectorStyle.signedMoney($0) } ?? "\u{2014}",
                     // (green is money earned, red money lost; nothing either way is plain)
                     tint: net.map { $0 > 0.005 ? AppColors.good : ($0 < -0.005 ? AppColors.alert : AppColors.ink) } ?? AppColors.muted
                 )
             }
 
-            if exportFailed {
+            if held {
+                NoticeBanner(
+                    text: net == nil
+                        ? "Refresh the queue and check the grades, prices and fee. Totals and CSV export are paused."
+                        : "Only fees are shown. Check the scans before using grades or exporting the queue.",
+                    tone: .warn
+                )
+            } else if submissionCards.contains(where: { $0.submissionGainAmount == nil }) {
+                NoticeBanner(
+                    text: "Cards without a supported grade or the required prices count only toward fees.",
+                    tone: .neutral
+                )
+            }
+
+            if exportFailed && !held {
                 NoticeBanner(
                     text: "The PSA CSV could not be exported. Check the connection to the server and try again.",
                     tone: .warn
                 )
             }
         }
-    }
-
-    private func moneyText(_ money: String?) -> String {
-        money.flatMap(CardLogic.amount).map(CardLogic.formatMoney) ?? "\u{2014}"
     }
 
     private func summaryMetric(label: String, value: String, tint: Color) -> some View {
@@ -177,7 +208,7 @@ struct SubmissionQueueView: View {
         .controlSize(.small)
         .disabled(isExporting || submissionCards.isEmpty)
         #else
-        if cachedCSV.isEmpty {
+        if cachedCSV.isEmpty || exportedCards != submissionCards {
             // No file from the server yet: fetch it, and say so if that fails.
             Button {
                 Task { await loadCSV(notify: true) }
@@ -207,6 +238,7 @@ struct SubmissionQueueView: View {
     @ViewBuilder
     private var submissionCardsList: some View {
         let ids = submissionCards.map(\.cardId)
+        let held = store.submissionValuesHeld
         if submissionCards.isEmpty {
             SectionCard {
                 ContentUnavailableView {
@@ -229,7 +261,7 @@ struct SubmissionQueueView: View {
                     if index > 0 {
                         Divider().padding(.vertical, 8)
                     }
-                    queueCardRow(card: card, allIds: ids)
+                    queueCardRow(card: card, allIds: ids, held: held)
                 }
             }
         }
@@ -237,8 +269,8 @@ struct SubmissionQueueView: View {
 
     // MARK: - Card Row
 
-    private func queueCardRow(card: Card, allIds: [String]) -> some View {
-        let netGain = card.gradingGainAmount
+    private func queueCardRow(card: Card, allIds: [String], held: Bool) -> some View {
+        let presentation = store.queueRowPresentation(for: card, queueHeld: held)
 
         return HStack(spacing: 12) {
             Button {
@@ -270,22 +302,52 @@ struct SubmissionQueueView: View {
                             .lineLimit(1)
 
                         HStack(spacing: 6) {
-                            if !card.ownGrade.isEmpty {
-                                PillBadge(text: "My PSA \(card.ownGrade)", tone: .gold, compact: true)
-                            } else if let grade = card.aiGradeNumber {
-                                PillBadge(text: "AI \(grade)", tone: card.gradeReview?.level == "low" ? .warn :
-                                            (grade >= 9 ? .good : .accent), compact: true)
-                            } else if let est = CardLogic.scanEstimateLabel(card) {
-                                PillBadge(text: est.capitalized, tone: .neutral, compact: true)
-                            }
+                            if let holdBadge = presentation.holdBadge {
+                                let label: String = switch holdBadge {
+                                case .checkPositions: "Check positions"
+                                case .checkPSAHistory: "Check PSA history"
+                                case .checkScans: "Check scans"
+                                }
+                                PillBadge(text: label, tone: .warn, compact: true)
+                            } else {
+                                switch presentation.gradeBadge {
+                                case .own(let own):
+                                    PillBadge(text: "My grade \(own)", tone: .gold, compact: true)
+                                case .ai(let grade, let warn):
+                                    PillBadge(
+                                        text: "AI \(grade)",
+                                        tone: warn ? .warn : (grade >= 9 ? .good : .accent),
+                                        compact: true
+                                    )
+                                case .scan(let label):
+                                    PillBadge(text: label, tone: .neutral, compact: true)
+                                case nil:
+                                    EmptyView()
+                                }
 
-                            if let g = netGain {
-                                PillBadge(
-                                    text: "\(CollectorStyle.signedMoney(g, compact: true)) net",
-                                    tone: g >= 0 ? .good : .alert,
-                                    compact: true
-                                )
+                                switch presentation.outcomeBadge {
+                                case .checkIdentity:
+                                    PillBadge(text: "Check identity", tone: .warn, compact: true)
+                                case .issue(let text):
+                                    PillBadge(text: text, tone: .warn, compact: true)
+                                case .gain(let amount, let grade):
+                                    PillBadge(
+                                        text: "\(CollectorStyle.signedMoney(amount, compact: true)) at PSA \(grade)",
+                                        tone: amount >= 0 ? .good : .alert,
+                                        compact: true
+                                    )
+                                case .feeOnly:
+                                    PillBadge(text: "Fee only", tone: .neutral, compact: true)
+                                case nil:
+                                    EmptyView()
+                                }
                             }
+                        }
+                        if let modelAverage = presentation.modelAverage {
+                            Text("Model average \(CollectorStyle.signedMoney(modelAverage.expectedNet)) after the fee vs. \(modelAverage.basis).")
+                                .font(.fine)
+                                .foregroundStyle(AppColors.muted)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
 
@@ -303,7 +365,7 @@ struct SubmissionQueueView: View {
                     .foregroundStyle(AppColors.muted)
             }
             .buttonStyle(.plain)
-            .disabled(!store.connectionStatus.isOnline)
+            .disabled(card.hasPositionConflict || !store.connectionStatus.isOnline)
             .help("Remove from queue")
         }
     }
@@ -314,7 +376,11 @@ struct SubmissionQueueView: View {
     private func loadCSV(notify: Bool) async {
         isExporting = true
         defer { isExporting = false }
-        if let csv = await store.exportSubmissionCSV(notify: notify), !csv.isEmpty {
+        let cards = submissionCards
+        let csv = await store.exportSubmissionCSV(notify: notify)
+        guard !Task.isCancelled, cards == submissionCards, !store.submissionValuesHeld else { return }
+        if let csv, !csv.isEmpty {
+            exportedCards = cards
             cachedCSV = csv
             exportFailed = false
         } else {
@@ -326,7 +392,7 @@ struct SubmissionQueueView: View {
     #if os(macOS)
     private func exportCSVMac() async {
         await loadCSV(notify: true)
-        guard !cachedCSV.isEmpty else { return }
+        guard !cachedCSV.isEmpty, exportedCards == submissionCards, !store.submissionValuesHeld else { return }
         let csv = cachedCSV
 
         let panel = NSSavePanel()

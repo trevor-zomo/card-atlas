@@ -138,3 +138,78 @@ def test_clipped_tips_still_allow_real_backing_along_both_sides(angle):
     expanded = scans._with_margin(points, 2600, 1525, 12)
     assert np.allclose(expanded[:, 1], points[:, 1])
     assert np.allclose(expanded[:, 0] - points[:, 0], [-12, 12, 12, -12], atol=.01)
+
+
+def test_split_rejects_companion_images_before_saving_twice(tmp_path):
+    source, dest = tmp_path / "source", tmp_path / "out"
+    source.mkdir()
+    for name in ("a.png", "page_0001.tif", "PAGE_0001.jpg"):
+        six_card_scan().save(source / name)
+    with pytest.raises(SystemExit, match="same names"):
+        scans.main([str(source), "-o", str(dest)])
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("collision", ["other", "symlink", "hard_link", "dangling"])
+def test_split_preserves_previous_crops_and_aliases_to_originals(tmp_path, collision):
+    path, dest = tmp_path / "scan.png", tmp_path / "out"
+    six_card_scan().save(path)
+    original = path.read_bytes()
+    dest.mkdir()
+    target = dest / "scan_06.jpg"
+    if collision == "other":
+        target.write_bytes(b"another scan")
+    elif collision == "hard_link":
+        target.hardlink_to(path)
+    else:
+        target.symlink_to(path if collision == "symlink" else tmp_path / "missing")
+    with pytest.raises(ValueError, match="Cannot replace"):
+        scans.split_scan_file(path, dest)
+    assert path.read_bytes() == original and not (tmp_path / "missing").exists()
+    assert list(dest.iterdir()) == [target]
+    if collision == "other":
+        assert target.read_bytes() == b"another scan"
+
+
+def test_repeat_split_reuses_identical_crops_and_restores_missing_ones(tmp_path):
+    path, dest = tmp_path / "scan.png", tmp_path / "out"
+    six_card_scan().save(path)
+    assert scans.split_scan_file(path, dest) == (6, 0)
+    before = {p.name: p.read_bytes() for p in dest.iterdir()}
+    (dest / "scan_03.jpg").unlink()
+    assert scans.split_scan_file(path, dest) == (6, 0)
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == before
+
+
+def test_split_rejects_an_output_folder_mixed_with_its_sources(tmp_path):
+    path = tmp_path / "scan.png"
+    six_card_scan().save(path)
+    with pytest.raises(SystemExit, match="separate folder"):
+        scans.main([str(tmp_path), "-o", str(tmp_path)])
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_split_can_resume_after_running_out_of_disk_space(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    source, dest = tmp_path / "scan.png", tmp_path / "out"
+    six_card_scan().save(source)
+    original = Path.open
+
+    def full(path, mode="r", *args, **kwargs):
+        stream = original(path, mode, *args, **kwargs)
+        if mode == "xb" and path.name == "scan_03.jpg":
+            write = stream.write
+
+            def partial(data):
+                write(data[:1])
+                raise OSError("full disk")
+
+            stream.write = partial
+        return stream
+
+    with monkeypatch.context() as patch, pytest.raises(OSError, match="full disk"):
+        patch.setattr(Path, "open", full)
+        scans.split_scan_file(source, dest)
+    assert sorted(p.name for p in dest.iterdir()) == ["scan_01.jpg", "scan_02.jpg"]
+    assert scans.split_scan_file(source, dest) == (6, 0)

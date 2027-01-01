@@ -15,6 +15,10 @@ const calCurrent = r => (r.feed || "long") === calFeed() && !!r.flipped === calF
   !!r.capture_options?.detail === calOptions().detail && (r.capture_options?.double_feed || "default") === calOptions().double_feed;
 const calDirection = r => (r.feed === "short" ? "Vertical" : "Horizontal") + (r.flipped ? " · Flipped" : "");
 const calLabels = { clear: "Clear", contact: "At page start", thin: "Narrow margin", crop: "Tight crop", unknown: "Check scan" };
+const calClear = page => page.status === "clear" && page.corners === 4 && !page.pair_issue && !page.protection &&
+  (!page.reasons || Object.keys(page.reasons).length === 0);
+const calFaceLabel = page => page.pair_issue ? "Check pair" : page.protection ? "Protected" :
+  page.status === "clear" && !calClear(page) ? "Check corners" : calLabels[page.status] || "Check scan";
 const calDate = iso => new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
 const calProfile = id => calibrationData.profiles.find(p => p.id === id);
 const calSpeeds = { default: "Device default", fast: "Fast", slow: "Slow" };
@@ -41,8 +45,10 @@ const calProfiles = () => calibrationData.profiles.filter(p => !!p.card_mode ===
   (calSupports(p.card_mode) || calibrationData.runs.some(r => r.profile === p.id)));
 const calSlots = () => calProfiles().flatMap(p => ["A", "B"].map(e => calKey(p.id, e)));
 
+const usableCalibration = run => !!run?.usable && !run.sourceFailed && !calibrationData?.comparison?.paused;
+
 function nextCalibrationSlot() {
-  const completed = new Map(calibrationData.runs.filter(calCurrent).map(r => [calKey(r.profile, r.edge), r.usable]));
+  const completed = new Map(calibrationData.runs.filter(calCurrent).map(r => [calKey(r.profile, r.edge), usableCalibration(r)]));
   calSlot = calSlots().find(key => !completed.get(key) &&
     calSupports(calProfile(key.split("/")[0]).card_mode)) || "";
 }
@@ -126,11 +132,12 @@ function showCalibrationDevices(preferSession = false) {
   const session = calibrationData?.sessions.find(s => s.id === calibrationData.session);
   const previous = picker.value;
   const preferred = (preferSession && session?.device) || previous || session?.device || $("device").value;
-  const devices = detectedScanners.filter(s => s.preferred);
+  const devices = detectedScanners.filter(s => s.preferred === true);
   picker.replaceChildren(h("option", { value: "" }, !state.scanner ? "Scanner software unavailable" :
-    !scannersLoaded ? "Looking for scanners…" : devices.length ? "Choose a scanner" : "No Epson scanner detected"),
-    ...devices.map(s => h("option", { value: s.device }, s.label)));
-  picker.value = devices.some(s => s.device === preferred) ? preferred : devices.length === 1 ? devices[0].device : "";
+    !scannersLoaded ? "Select Refresh to find scanners" : devices.length ? "Choose a scanner" : "No Epson scanner detected"),
+    ...devices.map(s => h("option", { value: s.device }, scannerLabel(s))));
+  picker.value = devices.some(s => s.device === preferred) ? preferred :
+    !preferred && devices.length === 1 ? devices[0].device : "";
   if (calibrationData && !calLoading && picker.value !== previous) {
     // Discovery can finish after the saved test loads. Reconnecting the same
     // scanner must not switch to a different speed and restart at edge A.
@@ -140,23 +147,25 @@ function showCalibrationDevices(preferSession = false) {
 }
 
 function gateCalibration() {
-  const job = lanes.scan, busyNow = job?.state === "running" || calSubmitting;
+  const job = lanes.scan, busyNow = job?.state === "running" || !!calSubmitting || feedPosting || submitting;
   const active = calibrationData?.sessions.find(s => s.id === calibrationData.session);
   const wrongDevice = active && active.device !== $("cal-device").value;
-  const unavailable = calCardDriver() && !calibrationData?.card_driver;
+  const unavailable = calCardDriver() && (!calibrationData?.card_driver || (scannersLoaded && !pilotAvailable));
   const mode = calSlot && calProfile(calSlot.split("/")[0])?.card_mode;
   const unsupported = !calSupports(mode);
-  const needsEpson = calCount() === 10 && !/^epsonds:(net|libusb):.+/.test($("cal-device").value);
+  const device = listedScanner($("cal-device").value);
+  const needsEpson = (calCount() === 10 || calCardDriver()) && (!device || !pilotDevice(device));
   const noSpeed = calCardDriver() && $("cal-speed").value !== "default" &&
     !calCheck()?.speeds.includes($("cal-speed").value);
   const opts = calOptions(), check = calCheck();
   const noDetail = opts.detail && check?.formats && check.jpeg_range?.[1] !== 100;
   const noDetection = opts.double_feed !== "default" && check?.double_feed && !check.double_feed.includes(opts.double_feed);
   const checking = calSubmitting === "inspection" || (job?.state === "running" && job.kind === "inspection");
-  $("cal-inspect").disabled = busyNow || calLoading || !calibrationData?.card_driver ||
-    !/^epsonds:(net|libusb):.+/.test($("cal-device").value);
+  $("cal-inspect").disabled = busyNow || calLoading || !!feedReview || !calibrationData?.card_driver || !pilotAvailable || disconnected() ||
+    !device || !pilotDevice(device) || !!feedRecovery;
   $("cal-inspect").textContent = checking ? "Checking…" : "Check scanner";
-  $("cal-start").disabled = busyNow || calLoading || !calSlot || !$("cal-device").value || !!wrongDevice ||
+  $("cal-start").disabled = busyNow || disconnected() || !state.home?.source?.key || !!feedRecovery ||
+    !!protectedDraft() || calLoading || !calSlot || device?.preferred !== true || !!wrongDevice ||
     unavailable || !!unsupported || noSpeed || needsEpson || !!noDetail || !!noDetection;
   $("cal-speed").disabled = busyNow || calLoading;
   $("cal-quality").disabled = busyNow || calLoading;
@@ -165,14 +174,21 @@ function gateCalibration() {
   $("cal-session").disabled = busyNow || calLoading;
   $("cal-feed").disabled = busyNow || calLoading;
   $("cal-face").disabled = busyNow || calLoading;
-  $("cal-device").disabled = busyNow || calLoading || !calibrationData || !detectedScanners.some(s => s.preferred);
-  $("cal-refresh").disabled = busyNow || !state.scanner || $("refreshscanners").disabled;
+  $("cal-device").disabled = busyNow || calLoading || !calibrationData || !scannersLoaded ||
+    !detectedScanners.some(s => s.preferred === true);
+  $("cal-refresh").disabled = !!feedRecovery || busyNow || disconnected() || !state.scanner || !state.home?.source?.key || $("refreshscanners").disabled;
+  $("cal-review-draft").hidden = location.search !== "?calibration=1" || !protectedDraft();
   $("cal-hint").textContent = checking ? "Reading settings only. Leave the feeder empty."
     : busyNow ? "Wait for the feeder to finish before loading another card."
+    : feedRecovery ? "Check jobs and saved pages before continuing."
+    : protectedDraft() ? protectedDraftNote(protectedDraft())
+    : scannerError ? scannerError
+    : $("refreshscanners").disabled ? "Looking for scanners…"
     : unavailable ? "Saved card driver tests are available for review. The driver is missing on this computer."
+    : !$("cal-device").value && !$("cal-device").disabled ? "Choose the scanner for this pass. Check its address before confirming."
     : !$("cal-device").value ? "Switch on the Epson, connect it by Wi-Fi or USB, then refresh the scanner list."
     : wrongDevice ? "Choose the original scanner or start a new session."
-    : needsEpson ? "Choose an Epson scanner for a ten-card pass."
+    : needsEpson ? "Choose a compatible Epson scanner for this pass."
     : noSpeed ? "This speed is available for review only. Check the scanner or select Device default."
     : noDetail ? "This scanner did not report JPEG 100. Choose Native or check the scanner again."
     : noDetection ? "This sensitivity is available for review only. Choose Device default or check the scanner again."
@@ -181,10 +197,10 @@ function gateCalibration() {
     : mode === "overscan-end" ? "Requests overscan with paper end detection. Check both the leading and trailing edges."
     : mode === "overscan" ? "The driver checks overscan and the scan area before feeding. Measure the actual gap on both faces."
     : calCardDriver() ? "Card native keeps the rows reported by the scanner. Use Check scanner with the feeder empty to find overscan options."
-    : "One pass per press. Full area tests are optional and can use over " +
+    : "Confirm each pass separately. Full area tests are optional and can use over " +
       (calCount() === 10 ? "2 GB" : "200 MB") + " at 600 dpi.";
-  if (["calibration", "inspection"].includes(job?.kind) && job.state !== "running" && job.number !== calLastJob) {
-    calLastJob = job.number;
+  if (["calibration", "inspection"].includes(job?.kind) && job.state !== "running" && JSON.stringify(scanStamp(job)) !== calLastJob) {
+    calLastJob = JSON.stringify(scanStamp(job));
     if ($("calibration").open && job.state === "done") {
       if (job.kind === "inspection" && calibrationData) loadCalibration($("cal-session").value, true);
       else loadCalibration();
@@ -233,8 +249,39 @@ async function loadCalibration(session = "", keepSelection = false) {
 
 const feedBandName = { top: "Leading", right: "Right", bottom: "Trailing", left: "Left" };
 
+function calibrationOverlap(pair) {
+  // Older servers sent artwork matches as if they were confirmed physical copies.
+  const projection = pair.artwork_projection;
+  const positions = projection?.corner_positions ?? pair.unique_corners;
+  const sets = projection?.full_sets ?? pair.complete_cards;
+  const partial = projection?.partial_positions ?? pair.incomplete_cards;
+  const cards = pair.sides / 4;
+  if (!Number.isInteger(cards) || ![1,10].includes(cards) || !Number.isInteger(positions) ||
+      positions < 0 || positions > cards * 8 || !Number.isInteger(sets) || sets < 0 || sets > cards ||
+      !Array.isArray(partial) || partial.length !== cards - sets || new Set(partial).size !== partial.length ||
+      partial.some(n => !Number.isInteger(n) || n < 1 || n > cards) ||
+      positions < sets * 8 || positions > cards * 8 - partial.length) return "";
+  return "Artwork match only. If " + (cards === 1 ? "both passes used the same physical card" :
+    "each match is the same physical copy") + ", A and B would cover " + positions + " of " + (cards * 8) +
+    " corner positions." + (cards > 1 ? " " + sets + " of " + cards + " would have all eight." : "") +
+    (partial.length ? " Check card " + partial.join(", ") + "." : "") +
+    " Confirm the copies before combining scans in Rescan Center.";
+}
+
 function renderCalibration() {
-  const { runs, comparison } = calibrationData;
+  const {runs} = calibrationData;
+  // A failed file check can invalidate both a pair and the ranking of
+  // every other setting. Never substitute an older attempt silently.
+  const disputed = calibrationData.comparison?.paused || runs.some(r => r.sourceFailed);
+  const comparison = disputed ? {pairs:[], complementary:[], leaders:[]} : calibrationData.comparison;
+  const unfinished = calibrationData.unfinished || [];
+  $("cal-unfinished").hidden = !unfinished.length;
+  $("cal-unfinished-title").textContent = unfinished.length === 1
+    ? "1 unfinished calibration" : unfinished.length + " unfinished calibrations";
+  $("cal-unfinished-files").replaceChildren(...unfinished.map(r => h("p", {},
+    r.pages + " saved sides · " + r.incomplete + " incomplete · " + r.unassigned + " unassigned",
+    r.problem && h("span", {}, " · " + r.problem),
+    h("br"), h("small", {style:"overflow-wrap:anywhere"}, r.folder))));
   const latest = new Map(runs.filter(calCurrent).map(r => [calKey(r.profile, r.edge), r]));
   const grid = $("cal-grid");
   const slots = calSlots();
@@ -243,22 +290,23 @@ function renderCalibration() {
     grid.append(h("div", {}, h("strong", {}, profile.dpi + " dpi"), h("small", {}, calSetting(profile))));
     for (const edge of ["A", "B"]) {
       const slot = calKey(profile.id, edge), r = latest.get(slot);
-      const clear = r?.pages.every(p => p.status === "clear");
+      const clear = r?.pages.length === 2 * calCount() && r.pages.every(calClear);
       const empty = profile.card_mode ? "Select " + edge : "Pass " + (slots.indexOf(slot) + 1);
-      const label = !r ? empty : !r.usable ? "Retry" :
-        clear ? "Clear" : r.pages.some(p => p.status === "contact") ? "No gap" : "Narrow";
+      const label = !r ? empty : !usableCalibration(r) ? "Review" :
+        clear ? "Clear" : r.pages.some(p => p.status === "contact") ? "No gap" :
+        r.pages.some(p => p.corners !== 4) ? "Review" : "Narrow";
       const button = h("button", { type: "button", ariaLabel: calName(profile.id) + ", edge " + edge + ", " + label,
-        className: !r ? "" : clear && r.usable ? "cal-clear" : "cal-warn", onclick: () => {
+        className: !r ? "" : clear && usableCalibration(r) ? "cal-clear" : "cal-warn", onclick: () => {
           calSlot = slot;
           if (r) calShown = r.id;
           renderCalibration();
           grid.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
-        } }, label, r?.usable && h("span", {}, r.pages.reduce((n, p) => n + p.corners, 0) + "/" + (8 * calCount())));
+        } }, label, usableCalibration(r) && h("span", {}, r.pages.reduce((n, p) => n + p.corners, 0) + "/" + (8 * calCount())));
       button.setAttribute("aria-pressed", String(calSlot === slot));
       grid.append(button);
     }
   }
-  const completedSlots = slots.filter(key => latest.get(key)?.usable).length;
+  const completedSlots = slots.filter(key => usableCalibration(latest.get(key))).length;
   $("cal-progress").textContent = calCardDriver() ? "One pass at a time" : completedSlots + " of " + slots.length + " completed";
   const [profile, edge] = calSlot.split("/");
   const stack = calCount() === 10, vertical = calFeed() === "short";
@@ -281,10 +329,12 @@ function renderCalibration() {
   $("cal-guide").textContent = !calSlot ? "Select a result to inspect or repeat it." :
     (edge === "B" ? "Turn 180° from A. Feed the opposite " : "Feed the same ") + calFeed() +
     " edge first, " + (calFlipped() ? "opposite face up." : "original face up.");
-  $("cal-start").textContent = latest.has(calSlot) ? "Repeat this pass" : stack ? "Scan 10 cards" : "Scan one test card";
+  $("cal-start").textContent = latest.has(calSlot) ? "Review repeat pass" : stack ? "Review 10-card pass" : "Review one-card pass";
   const verdict = $("cal-verdict");
   verdict.replaceChildren();
-  const completed = [...new Map(runs.map(r => [calRunLabel(r), r])).values()].filter(r => r.summary);
+  if (disputed) verdict.append(h("p", {className:"notice warn"},
+    "Comparison paused. A saved pass could not be verified. Check its files and reload the session."));
+  const completed = disputed ? [] : [...new Map(runs.map(r => [calRunLabel(r), r])).values()].filter(r => r.summary);
   if (completed.length) {
     verdict.append(h("strong", {}, "Pass comparison"),
       h("p", {}, "Each clear side needs backing on all four edges before and after cropping. Latest pass per setting."));
@@ -309,17 +359,18 @@ function renderCalibration() {
       }
     }
   }
-  for (const pair of comparison.complementary || []) {
+  for (const pair of comparison.flipped_projections || comparison.complementary || []) {
+    const projection = calibrationOverlap(pair);
+    if (!projection) continue;
     verdict.append(h("h3", {}, "Opposite faces up · " + calName(pair.profile) + calExtra(pair.capture_options)),
-      h("p", {}, "A + B show " + pair.unique_corners + " of " + (pair.sides * 2) + " distinct corners. " +
-        pair.complete_cards + " of " + calCount() + " cards complete. The face changed, so these passes count for coverage only."));
+      h("p", {}, projection + " Face changes are excluded from the setting comparison."));
   }
   if (comparison.pairs.length) {
     const best = comparison.leaders;
     const pairName = p => calName(p.profile) + calExtra(p.capture_options) + " · " + calDirection(p);
     const winners = comparison.pairs.filter(p => best.includes(p.setting || p.profile)).map(pairName);
-    verdict.append(h("h3", {}, best.length > 1 ? "Tied for coverage · " + winners.join(", ") :
-      best.length ? "Best coverage so far · " + winners[0] :
+    verdict.append(h("h3", {}, best.length > 1 ? "Tied for observed coverage · " + winners.join(", ") :
+      best.length ? "Best observed pass coverage · " + winners[0] :
       comparison.pairs.length < 2 ? "Both edges tested" : "No setting cleared every side"),
       h("p", {}, best.length ? "Normal scan settings are unchanged." :
         comparison.pairs.length < 2 ? "Complete A and B at a second setting to compare." :
@@ -328,9 +379,8 @@ function renderCalibration() {
       verdict.append(h("div", { className: "cal-pair" },
         h("span", {}, pairName(pair)), h("span", {}, pair.clear + "/" + pair.sides + " clear sides · " +
           pair.corners + "/" + (pair.sides * 4) + " corner readings")));
-      if (pair.unique_corners != null) verdict.append(h("p", {}, "A + B show " + pair.unique_corners + " of " +
-        (pair.sides * 2) + " distinct corners. " + pair.complete_cards + " of " + calCount() + " cards complete." +
-        (pair.incomplete_cards.length ? " Check card " + pair.incomplete_cards.join(", ") + "." : "")));
+      const projection = calibrationOverlap(pair);
+      if (projection) verdict.append(h("p", {}, projection));
       for (const check of pair.band_checks || []) {
         const message = check.result === "page" ?
           "repeated on the same page edge after the turn. The edge shifted " + Math.abs(check.offset_px).toFixed(1) + " px." :
@@ -369,12 +419,73 @@ function renderChannelMargins(box, channels) {
     ...signs.flatMap(t => [h("br"), t])));
 }
 
+const calibrationLabels = { tl: "Leading left", tr: "Leading right", bl: "Trailing left", br: "Trailing right" };
+
+function calibrationEvidence(page) {
+  return !page.pair_issue && !page.protection && Number.isInteger(page.corners) && page.reasons &&
+    typeof page.reasons === "object" && !Array.isArray(page.reasons) && ["short", "long"].includes(page.feed) &&
+    Object.keys(page.reasons).length + page.corners === 4 &&
+    Object.entries(page.reasons).every(([key, reason]) => Object.hasOwn(calibrationLabels, key) &&
+      typeof reason === "string" && reason.trim());
+}
+
+function calibrationStrip(page, side, dpi) {
+  const { edges, available_px: margins, target_px: target, target_mm: mm } = page.surround || {};
+  const px = margins?.[side];
+  if (!Number.isInteger(px) || px < 0 || mm !== 10 || ![300, 600].includes(dpi) ||
+      target !== Math.ceil(mm * dpi / 25.4)) return "unknown";
+  if (edges?.[side] === "short" && px < target) return "short";
+  return edges?.[side] === "textured" && px >= target ? "textured" : "unknown";
+}
+
+function calibrationCorners(base, page) {
+  const grid = h("div", { className: "cal-corners" });
+  const panel = h("details", { className: "more" }, h("summary", {}, "Inspect original corners"), grid);
+  let loading = false;
+  panel.ontoggle = async () => {
+    if (!panel.open || loading) return;
+    loading = true;
+    grid.replaceChildren("Loading corners…");
+    const image = new Image();
+    image.src = libraryAssetUrl(base + "source_" + page.number + ".png");
+    try {
+      await image.decode();
+      if (!panel.isConnected) return;
+      const { width, height, size, origins } = page.corner_views;
+      if (image.naturalWidth !== width || image.naturalHeight !== height ||
+          !Number.isInteger(size) || size <= 0 || size > 512) throw Error("Source changed");
+      const turned = { tl: "tr", tr: "br", bl: "tl", br: "bl" };
+      const known = calibrationEvidence(page);
+      grid.replaceChildren(...Object.entries(calibrationLabels).map(([key, label]) => {
+        if (!Array.isArray(origins[key]) || origins[key].length !== 2) throw Error("Corner missing");
+        const [x, y] = origins[key];
+        if (![x, y].every(Number.isInteger) || x < 0 || y < 0 || x + size > width || y + size > height)
+          throw Error("Corner outside source");
+        const canvas = h("canvas", { width: size, height: size, ariaHidden: "true" });
+        canvas.getContext("2d").drawImage(image, x, y, size, size, 0, 0, size, size);
+        const reason = known && page.reasons[page.feed === "long" ? turned[key] : key];
+        const status = !known ? "Check manually" : !reason ? "Measured" :
+          ({ leading_edge: "Feed edge excluded", no_backing: "Backing missing", outside: "Outside image",
+            unstable: "Uncertain edge", no_outline: "Outline unclear", no_fit: "Fit unclear" })[reason] || "Unmeasured";
+        const title = "Page " + page.number + " · " + label + " · " + status;
+        return h("button", { type: "button", ariaLabel: title, onclick: () => openLightbox(canvas.toDataURL(), title) },
+          canvas, label, h("small", {}, status));
+      }));
+    } catch {
+      grid.replaceChildren("Could not verify the source view. Check the original TIFF.");
+      loading = false;
+    }
+  };
+  return panel;
+}
+
 function renderCalibrationReport() {
   const box = $("cal-report"), runs = calibrationData.runs;
   const r = runs.find(run => run.id === calShown);
   box.replaceChildren();
   if (!r) return;
   const base = "/api/calibration/" + r.session + "/" + r.id + "/";
+  const asset = name => libraryAssetUrl(base + name);
   const list = h("select", { ariaLabel: "Inspect a saved pass", onchange: event => {
     calShown = event.target.value;
     calPosition = 1;
@@ -382,8 +493,8 @@ function renderCalibrationReport() {
   } }, ...[...runs].reverse().map(run => h("option", { value: run.id }, calRunLabel(run) + " · " + calDate(run.captured))));
   list.value = r.id;
   box.append(h("div", { className: "cal-head" }, h("h3", {}, "Saved pass"),
-    h("a", { href: base + "report.json" }, "Download report")), list);
-  if (r.driver?.overscan_requested) {
+    h("a", { href: asset("report.json") }, "Download report")), list);
+  if (!r.sourceFailed && r.driver?.overscan_requested) {
     const area = r.driver.verified_window_px;
     const confirmation = area ? "Epson confirmed " + calModes[r.driver.mode] + " and a " +
       area[2] + " × " + area[3] + " px window." : "Overscan was requested. This pass has no saved confirmation.";
@@ -396,14 +507,14 @@ function renderCalibrationReport() {
   }
   if (r.notice) box.append(h("div", { className: "notice" }, r.notice));
   for (const issue of r.issues) box.append(h("div", { className: "notice warn" }, issue));
-  if (r.driver?.verified_dpi && r.capture_options) {
+  if (!r.sourceFailed && r.driver?.verified_dpi && r.capture_options) {
     const d = r.capture_options.double_feed;
     box.append(h("p", {}, "Epson confirmed " + r.driver.verified_dpi + " dpi on both axes, " +
       r.driver.verified_color_bits + "-bit color" + (r.capture_options.detail ? ", JPEG 100" : "") +
       (d !== "default" ? " and " + calDetection[d].toLowerCase() + " double-feed sensitivity" : "") + "."));
   }
-  renderChannelMargins(box, r.channels);
-  if (r.pages.some(p => p.tight_mm && !p.fit_overhang_px)) {
+  if (!r.sourceFailed) renderChannelMargins(box, r.channels);
+  if (r.pages.some(p => p.tight_mm)) {
     const review = h("button", { type: "button", className: "ghost small", disabled: !!r.checkingEdges,
       onclick: async () => {
         if (r.checkingEdges) return;
@@ -412,17 +523,25 @@ function renderCalibrationReport() {
         review.textContent = "Checking saved pages…";
         try {
           const data = await api(base + "edges.json");
+          if (!Array.isArray(data.pages) || data.pages.length !== r.pages.length ||
+              data.pages.some((p, i) => p?.number !== r.pages[i].number)) throw Error("Check the saved pass.");
           r.pages = data.pages;
           r.channels = data.channels;
+          r.sourceFailed = false;
         } catch (error) {
+          r.sourceFailed = true;
           toast(error.message);
         } finally {
           r.checkingEdges = false;
-          if (calShown === r.id && calibrationData.runs.includes(r)) renderCalibrationReport();
+          if (calibrationData?.runs.includes(r)) renderCalibration();
         }
       } }, r.checkingEdges ? "Checking saved pages…" : "Check saved edges");
     box.append(review, h("p", { className: "hint" },
       "Look for shadows and missing pixels in the saved TIFFs. The scanner stays idle and the report stays unchanged."));
+  }
+  if (r.sourceFailed) {
+    box.append(h("div", {className:"notice warn"}, "Couldn’t verify the original pages. Treat the report as historical. Check the saved TIFFs before using any measurements."));
+    return;
   }
   if (r.card_count === 10) {
     const positions = h("select", { id: "cal-position", onchange: event => {
@@ -433,7 +552,7 @@ function renderCalibrationReport() {
     for (let n = 1; n <= r.card_count; n++) {
       const pair = r.pages.slice(2 * n - 2, 2 * n);
       const label = pair[0]?.pair_issue ? "Check pair" : pair[0]?.miscut ? "Possible miscut" :
-        pair.map(p => calLabels[p.status]).join(" / ");
+        pair.map(calFaceLabel).join(" / ");
       const match = pair[0]?.card && pair[0].card !== n ? " · Card " + pair[0].card : "";
       positions.append(h("option", { value: String(n) }, "Position " + n + match + " · " + label));
     }
@@ -445,12 +564,23 @@ function renderCalibrationReport() {
   const cut = r.pages[start]?.miscut;
   if (cut) box.append(h("div", { className: "notice warn" }, r.pages[start].review_note ||
     "Possible miscut. Ink appears beyond the paper border on both sides. Check the physical card for adjacent artwork."));
-  for (const p of r.pages.slice(start, start + 2)) {
+  const pair = r.pages.slice(start, start + 2);
+  if (pair.length === 2 && pair.every(p => p.surround)) {
+    const wide = pair.filter(p => ["leading", "trailing", "left", "right"]
+      .every(side => calibrationStrip(p, side, r.dpi) === "textured")).length;
+    const count = pair.every(calibrationEvidence) ?
+      pair[0].corners + pair[1].corners + " of 8 corners measured" : "Corner count incomplete";
+    box.append(h("p", {}, h("strong", {}, count), h("br"),
+      wide + " of 2 faces show backing texture for 10 mm on every edge.",
+      pair.every(p => calibrationStrip(p, "leading", r.dpi) === "short") &&
+        " Both leading gaps are short. Extra rows at the end can’t restore the start."));
+  }
+  for (const p of pair) {
     const face = h("div", { className: "cal-face" }, h("div", { className: "cal-head" },
       h("strong", {}, "Page " + p.number + (p.side ? " · " + p.side : "")),
-      h("span", { className: "pill " + (p.status === "clear" ? "good" : "warn") }, calLabels[p.status])));
+      h("span", { className: "pill " + (calClear(p) ? "good" : "warn") }, calFaceLabel(p))));
     if (cut && p.flagged !== undefined) {
-      const src = base + "crop_" + p.number + ".jpg";
+      const src = asset("crop_" + p.number + ".jpg");
       const alt = "Full saved crop · Page " + p.number;
       face.append(h("button", { type: "button", className: "cal-card-view", onclick: () => openLightbox(src, alt) },
         h("img", { src, alt })));
@@ -458,7 +588,7 @@ function renderCalibrationReport() {
     if (p.raw) {
       for (const [image, measurement, label] of [["raw", p.raw, "Incoming page"], ["saved", p.saved, "Saved crop"]]) {
         if (image === "saved" && p.flagged === undefined) continue;
-        const src = base + image + "_" + p.number + ".png";
+        const src = asset(image + "_" + p.number + ".png");
         const value = measurement ? (measurement.tight_mm ?? measurement.mm).toFixed(2) + " mm" : "Unclear";
         const caption = "Page " + p.number + " · " + label + " · " + p.end + " end";
         face.append(h("div", { className: "cal-measure" }, label, h("strong", {}, value)),
@@ -480,15 +610,25 @@ function renderCalibrationReport() {
         ". Straightening can add black triangles there. View as scanned to check the original pixels."));
     }
     if (p.tight_mm) {
-      const mm = v => v == null ? "—" : v.toFixed(2);
+      const mm = v => Number.isFinite(v) ? v.toFixed(2) : "—";
       const table = h("table", { className: "cal-margins", ariaLabel: "Backing in millimetres on page " + p.number });
       const body = h("tbody");
       for (const side of ["leading", "trailing", "left", "right"]) {
-        body.append(h("tr", {}, h("th", { scope: "row" }, side[0].toUpperCase() + side.slice(1)),
-          h("td", {}, mm(p.tight_mm[side])), h("td", {}, mm(p.saved_mm?.[side]))));
+        const row = h("tr", {}, h("th", { scope: "row" }, side[0].toUpperCase() + side.slice(1)),
+          h("td", {}, mm(p.tight_mm[side])), h("td", {}, mm(p.saved_mm?.[side])));
+        if (p.surround) {
+          const status = calibrationStrip(p, side, r.dpi), px = p.surround.available_px?.[side];
+          row.append(h("td", {}, status === "short" ? px + " px · Short" :
+            status === "textured" ? px + " px · Texture" : "Check"));
+        }
+        body.append(row);
       }
-      table.append(h("thead", {}, h("tr", {}, ...["Edge (mm)", "Raw", "Saved"].map(s => h("th", { scope: "col" }, s)))), body);
+      const labels = ["Edge (mm)", "Raw", "Saved"];
+      if (p.surround) labels.push("10 mm target");
+      table.append(h("thead", {}, h("tr", {}, ...labels.map(s => h("th", { scope: "col" }, s)))), body);
       face.append(table);
+      if (p.surround) face.append(h("p", { className: "hint" },
+        "The 10 mm target needs " + Math.ceil(10 * r.dpi / 25.4) + " px per edge. We use the smaller gap at the paper edge or fitted corners. Texture means the strip resembles scanner backing. This check doesn’t change the 0.5 mm grading threshold."));
     } else if (p.margins_mm) {
       const mm = value => value == null ? "—" : value.toFixed(2);
       const m = p.margins_mm;
@@ -513,21 +653,25 @@ function renderCalibrationReport() {
       face.append(skew);
     }
     if (p.corners != null) face.append(h("strong", {}, p.corners + " of 4 corners measured"));
-    const pageFile = base + "page_" + String(p.number).padStart(4, "0");
+    if (p.corner_views) face.append(calibrationCorners(base, p));
+    const pageFile = "page_" + String(p.number).padStart(4, "0");
     const links = h("div", { className: "cal-links" },
-      h("a", { href: pageFile + ".tif" }, "Raw TIFF"));
+      h("a", { href: asset(pageFile + ".tif") }, "Raw TIFF"));
     if (p.raw) links.append(h("button", { type: "button", className: "ghost small", onclick: () =>
-      openLightbox(base + "source_" + p.number + ".png", "Page " + p.number + " · As scanned · Original angle and pixels")
+      openLightbox(asset("source_" + p.number + ".png"), "Page " + p.number + " · As scanned · Original angle and pixels")
     }, "View as scanned"));
-    const transfer = r.driver?.pages[p.number - 1];
+    if (p.surround) links.append(h("button", { type: "button", className: "ghost small", onclick: () =>
+      openLightbox(asset("surround_" + p.number + ".png"), "Page " + p.number + " · Up to 10 mm · Original pixels")
+    }, "View wider frame"));
+    const transfer = r.driver?.pages?.[p.number - 1];
     if (transfer?.transfer === "JPEG") {
-      links.append(h("a", { href: pageFile + ".jpg" }, "Scanner JPEG"));
+      links.append(h("a", { href: asset(pageFile + ".jpg") }, "Scanner JPEG"));
       if ("jpeg_table_match" in transfer) face.append(h("p", { className: "hint" },
         (transfer.jpeg_table_match ? "JPEG tables match quality " + transfer.jpeg_table_match : "Unrecognized JPEG tables") +
         (transfer.jpeg_sampling ? " · " + transfer.jpeg_sampling + " color sampling" : "")));
     }
-    if (p.flagged !== undefined) links.append(h("button", { type: "button", className: "ghost small",
-      onclick: () => openLightbox(base + "crop_" + p.number + ".jpg", "Page " + p.number + " · Saved crop") }, "View crop"));
+    if (p.flagged !== undefined || p.protection) links.append(h("button", { type: "button", className: "ghost small",
+      onclick: () => openLightbox(asset("crop_" + p.number + ".jpg"), "Page " + p.number + " · Saved crop") }, "View crop"));
     face.append(links);
     faces.append(face);
   }
@@ -539,7 +683,9 @@ function renderCalibrationReport() {
       "Legacy gaps estimate backing across 95% of the leading edge. ") + "Front and back labels are inferred."));
   const technical = h("details", { className: "more" }, h("summary", {}, "Scan details and timing"),
     h("p", {}, r.device + " · " + r.scan_seconds + " s total · " + r.crop_margin_mm + " mm crop margin"),
-    h("p", {}, "Page dimensions · " + [...new Set(r.pages.map(p => p.pixels.join(" × ")))].join(", ") + " px"));
+    h("p", {}, "Page dimensions · " + [...new Set(r.pages.map(p =>
+      Array.isArray(p.pixels) && p.pixels.length === 2 && p.pixels.every(n => Number.isInteger(n) && n > 0)
+        ? p.pixels.join(" × ") + " px" : "Unavailable"))].join(", ")));
   if (r.driver) {
     if (r.driver.backend === "epsonds-card-v1") {
       const area = r.driver.verified_window_px;
@@ -547,8 +693,10 @@ function renderCalibrationReport() {
         " · Speed request · " + calSpeeds[r.driver.speed || "default"] +
         (area ? " · Confirmed origin · " + area[0] + " px across, " + area[1] + " px down" : "")));
     }
-    for (const [index, p] of r.driver.pages.entries()) technical.append(h("p", {},
-      "Page " + (index + 1) + " · " + p.first_bytes_ms + " ms to first data · " + p.received_ms + " ms to receive"));
+    if (Array.isArray(r.driver.pages)) r.driver.pages.forEach((p, index) => {
+      if (Number.isFinite(p?.first_bytes_ms) && Number.isFinite(p.received_ms)) technical.append(h("p", {},
+        "Page " + (index + 1) + " · " + p.first_bytes_ms + " ms to first data · " + p.received_ms + " ms to receive"));
+    });
     technical.append(h("p", { className: "hint" }, "These times measure driver calls on the computer. The scanner’s physical trigger time is unknown."));
   }
   box.append(technical);
@@ -570,31 +718,40 @@ $("cal-speed").onchange = $("cal-feed").onchange = $("cal-face").onchange = () =
 };
 $("cal-session").onchange = () => loadCalibration($("cal-session").value);
 $("cal-inspect").onclick = async () => {
-  if ($("cal-inspect").disabled) return;
+  gateCalibration();
+  if ($("cal-inspect").disabled || feedReview || feedPosting) return;
   calSubmitting = "inspection";
   gateCalibration();
   try {
-    await run("/api/calibration/inspect", { device: $("cal-device").value });
+    const device = $("cal-device").value, discovery = scannerDiscovery;
+    await checkCaptureSupport({}, true, true);
+    if (discovery !== scannerDiscovery || device !== $("cal-device").value || !listedScanner(device) ||
+        document.hidden || disconnected() || busy("scan") || feedReview || feedPosting || feedRecovery)
+      throw new Error("Scanner setup changed. No hardware check was sent.");
+    trackJob(await requestJSON("/api/calibration/inspect/v1", {method:"POST", redirect:"error",
+      headers:{"Content-Type":"application/json"}, body:JSON.stringify({device})}));
+  } catch (error) {
+    toast(error.message);
   } finally {
     calSubmitting = false;
     gateCalibration();
   }
 };
-$("cal-start").onclick = async () => {
-  if ($("cal-start").disabled || !calSlot) return;
+function calibrationPass() {
+  gateCalibration();
+  if ($("view-scan").hidden || $("calibration").hidden || !$("calibration").open ||
+      $("cal-start").disabled || !calSlot || ![1, 10].includes(calCount())) return;
   const [profile, edge] = calSlot.split("/");
   const options = calOptions();
-  calSubmitting = true;
-  gateCalibration();
-  try {
-    await run("/api/calibration", { session: calibrationData.session, profile, edge, device: $("cal-device").value,
-      card_count: calCount(), feed: calFeed(), flipped: calFlipped(),
-      ...(options.detail || options.double_feed !== "default" ? { capture_options: options } : {}) });
-  } finally {
-    calSubmitting = false;
-    gateCalibration();
-  }
-};
+  const body = {session:calibrationData.session, profile, edge, device:$("cal-device").value,
+    card_count:calCount(), feed:calFeed(), flipped:calFlipped(),
+    ...(options.detail || options.double_feed !== "default" ? {capture_options:options} : {})};
+  return {purpose:"calibration", path:"/api/calibration/v1", body, count:body.card_count, title:"Calibration pass",
+    selection:$("cal-session").value, request:calRequest, privateDriver:calCardDriver(),
+    detail:calName(profile) + calExtra(options) + " · Duplex · " + nice(body.feed) + " edge " + edge +
+      " first · " + (body.flipped ? "Flipped" : "Original face up")};
+}
+$("cal-start").onclick = () => { if (!$("cal-start").disabled) reviewFeed(calibrationPass); };
 if (location.search === "?calibration=1") {
   document.body.classList.add("cal-only");
   document.title = "Scanner calibration · CardAtlas";

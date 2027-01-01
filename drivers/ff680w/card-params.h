@@ -212,13 +212,24 @@ card_set_parameters(epsonds_scanner *s, char *parameters, int len)
 {
 	struct card_parameters p = {.scanner = s};
 	s->card_check = -1;
+	/* A matching readback of a miscentered request is still the wrong
+	 * pilot window. Check the calculated ACQ before PARA, then compare
+	 * every coordinate again in the active RESA before TRDT. */
+	if (s->card_pilot &&
+	    (s->left != 1251 || s->top != 0 || s->params.pixels_per_line != 2592 ||
+	     s->params.lines != 2362 || s->val[OPT_RESOLUTION].w != 600 ||
+	     s->card_flags != (CARD_OVSN | CARD_PEDT) || !s->mode_jpeg ||
+	     !s->card_detail || s->card_speed || s->card_dfd)) {
+		s->card_check = -3;
+		return SANE_STATUS_INVAL;
+	}
 	SANE_Status status = esci2_cmd(s, "PARAx0000000", 12, parameters, len, &p, card_parameter_cb);
 	if (status != SANE_STATUS_GOOD)
 		return status;
 	if (!p.accepted)
 		return SANE_STATUS_INVAL;
 	s->card_check = 0;
-	if (!s->card_flags && !s->card_detail && !s->card_dfd)
+	if (!s->card_flags && !s->card_detail && !s->card_dfd && !s->card_speed)
 		return SANE_STATUS_GOOD;
 
 	/* The unit answers a filtered request with just #ADF and #ACQ.
@@ -232,6 +243,10 @@ card_set_parameters(epsonds_scanner *s, char *parameters, int len)
 		return status;
 	if (p.seen != p.required || !card_matching_adf(&p))
 		return SANE_STATUS_INVAL;
+	/* No DFL field and an explicit DFL0 carry different evidence. An
+	 * omitted speed flag says nothing about the physical Slow Mode lamp. */
+	s->card_applied_dfd = p.detection ? p.adf & (CARD_DFL1 | CARD_DFL2 | CARD_DFL3) : -1;
+	s->card_applied_speed = (p.adf & CARD_FAST) ? 1 : (p.adf & CARD_SLOW) ? 2 : 0;
 	s->card_check = 1;
 	return SANE_STATUS_GOOD;
 }

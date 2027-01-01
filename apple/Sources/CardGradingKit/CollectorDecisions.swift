@@ -57,8 +57,10 @@ public struct RepairSuggestion: Decodable, Sendable {
         public var id: String { target.id }
         public let sourceID, reason, year, brand, player, number, ungraded: String
         public let target: RepairScan
+        /// Older servers may have only the nested target. If both IDs are present, they must agree.
+        public var targetID: String?
         enum CodingKeys: String, CodingKey {
-            case sourceID = "source_id", reason, year, brand, player, number, ungraded, target
+            case sourceID = "source_id", targetID = "target_id", reason, year, brand, player, number, ungraded, target
         }
     }
     public let title, key, reason, missingID, displacedID: String
@@ -76,6 +78,7 @@ public struct GradeDecision: Identifiable, Decodable, Sendable {
     public struct Inspection: Decodable, Sendable {
         public static let areas = ["corners", "edges", "surface", "scratches", "creases", "gloss"]
         public let checks: [String: String]
+        public let handling: String?
         public let note: String
         public let stale: Bool
     }
@@ -114,7 +117,37 @@ public struct GradeDecision: Identifiable, Decodable, Sendable {
         }
     }
     public var canAdd: Bool { !queued && group != "hold" && group != "recorded" }
-    public func matches(_ key: String) -> Bool { key == "all" || (key == "focus" ? inFocus : key == group) }
+
+    /// A cached planner response may predate a missing scan, a new review or a price edit.
+    public func supportsProceeds(for card: Card) -> Bool {
+        guard card.id == id, !editVersion.isEmpty, card.editVersion == editVersion,
+              ["ready", "raw", "inspect"].contains(group), gain != nil, (0...100_000_000_000).contains(cost),
+              card.submissionEligible == true, card.hasSubmissionQuote, !card.aiGradingPaused,
+              (card.gradingStatus ?? "").isEmpty, let review = card.gradeReview, review.aiPaused == false,
+              !["verify", "rescan", "measure"].contains(review.action), !review.conflict,
+              review.frontCorners == 4, review.backCorners == 4, let ceiling = card.priceCeiling,
+              (1...10).contains(ceiling), let raw, raw == CardLogic.cents(card.rawQuoteAmount) else { return false }
+        return ladder.allSatisfy { row in
+            guard (1...10).contains(row.grade) else { return false }
+            let current = CardLogic.cents(CardLogic.amount(card.gradeQuotes[row.grade - 1]))
+            guard row.price == current, row.aboveLimit || row.grade <= ceiling else { return false }
+            if row.aboveLimit { return true }
+            guard let price = row.price else { return row.net == nil && row.gain == nil }
+            return price > 0 && row.net == price - cost && row.gain == price - cost - raw
+        }
+    }
+
+    public func aboveLimit(_ row: Scenario, for card: Card) -> Bool {
+        row.aboveLimit || row.grade > (card.priceCeiling ?? 10)
+    }
+
+    public func matches(_ key: String, card: Card? = nil, ownershipHeld: Bool = false) -> Bool {
+        if card?.hasGradingConflict == true || card?.hasPositionConflict == true
+            || card?.hasSharedImage == true || ownershipHeld || card?.gradeReview?.action == "verify" {
+            return key == "all" || key == "hold"
+        }
+        return key == "all" || (key == "focus" ? inFocus : key == group)
+    }
 }
 
 /// Amounts use integer cents. Missing quotes stay nil even if a lower grade is priced.
@@ -170,4 +203,204 @@ public enum GradingCenterAction: Sendable {
     case open, inspect(String, checks: [String: String], note: String)
     case costs(budget: Int, shipping: Int, insurance: Int)
     case add(String), remove(String), recheck(String), propose, queue([String])
+
+    public func affectedIDs(proposed: [String]) -> Set<String> {
+        switch self {
+        case .add(let id), .recheck(let id), .inspect(let id, _, _): [id]
+        case .propose: Set(proposed)
+        case .queue(let selected): Set(selected)
+        case .open, .costs, .remove: []
+        }
+    }
+
+    /// Recheck the current cards after a draft or confirmation has been shown.
+    public func blockedByGradingConflict(in cards: [Card], proposed: [String]) -> Bool {
+        let ids = affectedIDs(proposed: proposed)
+        guard !ids.isEmpty else { return false }
+        return cards.contains { ids.contains($0.cardId) && $0.hasGradingConflict }
+    }
+}
+
+/// Presentation state for one row in the Grading Center list or draft.
+public struct GradingRowPresentation: Equatable, Sendable {
+    public let group: String
+    public let held: Bool
+    public let reason: String
+    public let showQuoteSummary: Bool
+}
+
+/// Live copy-comparison projection for GradingDecisionView, discarding stale leaders,
+/// limits, measured counts and limit reasons whenever a member copy becomes held or changes.
+public struct CopyComparisonPresentation: Equatable, Sendable {
+    public struct Entry: Equatable, Sendable, Identifiable {
+        public let id: String
+        public let isCurrent: Bool
+        public let isLeader: Bool
+        public let ceiling: Int?
+        public let subtitle: String
+    }
+
+    public let title: String
+    public let leaders: [String]
+    public let limit: Int?
+    public let measuredCount: Int
+    public let totalCount: Int
+    public let entries: [Entry]
+}
+
+extension AppStore {
+    public func gradingBlockReason(for action: GradingCenterAction, proposed: [String]) -> String? {
+        let ids = action.affectedIDs(proposed: proposed)
+        guard !ids.isEmpty else { return nil }
+        if ids.contains(where: { activeGradingConflictIssue(for: $0) != nil }) {
+            return "Check the original PSA submission before changing this grading plan."
+        }
+        for id in ids {
+            if let issue = sharedImageIssue(for: id) { return issue }
+            if hasVerifyHold(for: id) {
+                return "Compare both faces in Scan repair before changing this grading plan."
+            }
+            if let issue = positionConflictIssue(for: id) { return issue }
+        }
+        return nil
+    }
+
+    public func decisionHoldReason(for id: String) -> String? {
+        decisionHoldReason(for: id, card: nil)
+    }
+
+    public func decisionHoldReason(for card: Card) -> String? {
+        decisionHoldReason(for: card.cardId, card: card)
+    }
+
+    private func decisionHoldReason(for id: String, card extraCard: Card?) -> String? {
+        let current = extraCard ?? card(withId: id)
+        if let issue = activePositionConflictIssue(for: id, card: extraCard) { return issue }
+        if let issue = activeGradingConflictIssue(for: id, card: extraCard) { return issue }
+        if let issue = extraCard.flatMap({ sharedImageIssue(for: $0) }) ?? sharedImageIssue(for: id) { return issue }
+        if hasVerifyHold(for: id, card: extraCard) {
+            if let current, current.gradeReview?.action == "verify" {
+                return current.gradeReviewAdvice
+            }
+            if let stored = card(withId: id), stored.gradeReview?.action == "verify" {
+                return stored.gradeReviewAdvice
+            }
+            return "Compare both images with the physical card before relying on these measurements."
+        }
+        return nil
+    }
+
+    public func hasDecisionHold(for id: String) -> Bool {
+        decisionHoldReason(for: id) != nil
+    }
+
+    public func hasDecisionHold(for card: Card) -> Bool {
+        decisionHoldReason(for: card) != nil
+    }
+
+    /// Evaluates a cached decision against the live library row (including cards moved out of
+    /// `keptCards` by a live position conflict) and store-linked ownership/verify/position holds.
+    public func matchesDecision(_ item: GradeDecision, group key: String) -> Bool {
+        let live = card(withId: item.id)
+        return item.matches(key, card: live, ownershipHeld: hasDecisionHold(for: item.id))
+    }
+
+    public func gradingRowPresentation(for item: GradeDecision, card: Card? = nil) -> GradingRowPresentation {
+        let live = self.card(withId: item.id) ?? card
+        let holdReason = live.flatMap { decisionHoldReason(for: $0) } ?? decisionHoldReason(for: item.id)
+        let held = holdReason != nil
+        let group = held ? "hold" : item.group
+        let reason: String
+        if let holdReason {
+            reason = FeederReview.displayAdvice(holdReason)
+        } else if let live, live.editVersion == item.editVersion, item.group == "inspect",
+                  live.review.comparison?.aboveLimit == true, let detail = live.gradeReview?.limiter,
+                  !detail.isEmpty {
+            reason = FeederReview.displayAdvice(live.currentEvidenceNote(detail))
+        } else {
+            reason = FeederReview.displayAdvice(live?.currentEvidenceNote(item.reason) ?? item.reason)
+        }
+        return GradingRowPresentation(
+            group: group,
+            held: held,
+            reason: reason,
+            showQuoteSummary: !held
+        )
+    }
+
+    public func copyComparisonPresentation(for copies: PhysicalCopies, currentCard: Card) -> CopyComparisonPresentation {
+        var liveMeasured = [String: Int]()
+        var entries = [CopyComparisonPresentation.Entry]()
+        for id in copies.cardIDs {
+            guard let other = card(withId: id) else { continue }
+            let otherHeld = hasDecisionHold(for: other)
+            var verifiedCeiling: Int?
+            if !otherHeld, !other.aiGradingPaused, !CardLogic.isRescan(other),
+               !other.hasInvalidMeasurementState, other.gradeReview?.conflict != true {
+                let scanCap = Int(other.scanGrade.trimmingCharacters(in: .whitespacesAndNewlines))
+                let reviewCap = other.gradeReview?.ceiling
+                if let ceiling = reviewCap ?? scanCap, (1...10).contains(ceiling),
+                   reviewCap == nil || scanCap == nil || reviewCap == scanCap {
+                    liveMeasured[id] = ceiling
+                    verifiedCeiling = ceiling
+                }
+            }
+            let limitNote = activeScanLimitReason(for: other)
+            let subtitle = [other.location?.title, limitNote.isEmpty ? nil : limitNote]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+            entries.append(CopyComparisonPresentation.Entry(
+                id: id,
+                isCurrent: id == currentCard.id,
+                isLeader: false,
+                ceiling: verifiedCeiling,
+                subtitle: subtitle
+            ))
+        }
+
+        let measuredCount = min(copies.measured, liveMeasured.count)
+        let validLeaders: [String]
+        let validLimit: Int?
+        if let limit = copies.limit, (1...10).contains(limit),
+           measuredCount >= 2, !copies.leaders.isEmpty,
+           Set(copies.leaders).count == copies.leaders.count,
+           Set(copies.leaders).isSubset(of: Set(copies.cardIDs)),
+           copies.leaders.allSatisfy({ liveMeasured[$0] == limit }),
+           liveMeasured.values.max() == limit,
+           Set(liveMeasured.filter { $0.value == limit }.keys) == Set(copies.leaders) {
+            validLeaders = copies.leaders
+            validLimit = limit
+        } else {
+            validLeaders = []
+            validLimit = nil
+        }
+
+        let leaderSet = Set(validLeaders)
+        let finalizedEntries = entries.map { entry in
+            CopyComparisonPresentation.Entry(
+                id: entry.id,
+                isCurrent: entry.isCurrent,
+                isLeader: leaderSet.contains(entry.id),
+                ceiling: entry.ceiling,
+                subtitle: entry.subtitle
+            )
+        }
+
+        let title: String
+        if let validLimit, !validLeaders.isEmpty {
+            title = validLeaders.count > 1 ? "Tied at \(validLimit)" : "Highest measured limit · \(validLimit)"
+        } else {
+            title = "Compare copies"
+        }
+
+        return CopyComparisonPresentation(
+            title: title,
+            leaders: validLeaders,
+            limit: validLimit,
+            measuredCount: measuredCount,
+            totalCount: copies.cardIDs.count,
+            entries: finalizedEntries
+        )
+    }
 }

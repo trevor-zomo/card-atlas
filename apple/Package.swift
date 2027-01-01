@@ -42,3 +42,9 @@ let package = Package(
         ),
     ]
 )
+
+#if os(macOS)
+// A standalone local process. The iOS and macOS app targets never link its entry point.
+package.products.append(.executable(name: "CardAtlasReader", targets: ["CardAtlasReader"]))
+package.targets.append(.executableTarget(name: "CardAtlasReader", dependencies: ["CardGradingKit"]))
+#endif

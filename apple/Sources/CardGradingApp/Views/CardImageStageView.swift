@@ -8,6 +8,7 @@ struct CardImageStageView: View {
 
     let card: Card
     let inspectGeometry: CardInspectGeometry?
+    let overlayNotice: String?
     @Binding var activeStageSide: String
     @Binding var stageMode: StageOverlayMode
     let onZoomSide: (String) -> Void
@@ -15,9 +16,11 @@ struct CardImageStageView: View {
 
     var body: some View {
         let hasBack = !card.backFile.isEmpty
-        let hasMeasuredGeometry = inspectGeometry?.measured == true
-            && (inspectGeometry?.width ?? 0) > 0
-            && (inspectGeometry?.height ?? 0) > 0
+        let shownSide = hasBack && card.frontFile.isEmpty ? "back" : hasBack ? activeStageSide : "front"
+        let measurementHeld = store.hasActiveMeasurementHold(for: card)
+        let verifiedGeometry = measurementHeld ? nil : inspectGeometry
+        let effectiveNotice = measurementHeld ? nil : overlayNotice
+        let hasMeasuredGeometry = verifiedGeometry?.canProjectGuides == true
 
         VStack(spacing: 12) {
             // Keep the side, overlay and original scan together.
@@ -43,68 +46,75 @@ struct CardImageStageView: View {
 
                     Spacer(minLength: 6)
 
-                    if stageMode == .centering, let geom = inspectGeometry, geom.measured {
+                    if stageMode == .centering, let geom = verifiedGeometry, geom.canProjectGuides {
                         centeringMethodBadge(geom)
                     }
                 }
 
-                // Stage Overlay Mode Picker
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(StageOverlayMode.allCases) { mode in
-                            let isSelected = (stageMode == mode)
-                            let isDisabled = (mode == .centering && !hasMeasuredGeometry)
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    if mode == .centering { activeStageSide = "front" }
-                                    stageMode = mode
+                if !card.isProtected {
+                    // Stage Overlay Mode Picker
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(StageOverlayMode.allCases) { mode in
+                                let isSelected = (stageMode == mode)
+                                let isDisabled = (mode == .centering && !hasMeasuredGeometry)
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        if mode == .centering { activeStageSide = "front" }
+                                        stageMode = mode
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: mode.systemImage)
+                                            .font(.fine.weight(.semibold))
+                                        Text(mode.label)
+                                            .font(.note.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    // (the chosen one is the stage turned round: light, with dark words)
+                                    .background(
+                                        isSelected ? Color.white.opacity(0.92) : Color.white.opacity(0.09),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(
+                                        isSelected
+                                            ? AppColors.stageBackground
+                                            : (isDisabled ? Color.white.opacity(0.32) : Color.white.opacity(0.74))
+                                    )
+                                    .contentShape(Capsule())
                                 }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: mode.systemImage)
-                                        .font(.fine.weight(.semibold))
-                                    Text(mode.label)
-                                        .font(.note.weight(.semibold))
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                // (the chosen one is the stage turned round: light, with dark words)
-                                .background(
-                                    isSelected ? Color.white.opacity(0.92) : Color.white.opacity(0.09),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(
-                                    isSelected
-                                        ? AppColors.stageBackground
-                                        : (isDisabled ? Color.white.opacity(0.32) : Color.white.opacity(0.74))
-                                )
-                                .contentShape(Capsule())
+                                .buttonStyle(.plain)
+                                .disabled(isDisabled)
+                                .help(isDisabled ? effectiveNotice ?? "Centering guides unavailable" : "Switch stage view to \(mode.label)")
+                            }
+                            Button(action: onFindings) {
+                                Label("Findings", systemImage: "scope")
+                                    .font(.note.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12).padding(.vertical, 6)
+                                    .background(Color.white.opacity(0.1), in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .disabled(isDisabled)
-                            .help(isDisabled ? "Centring border geometry not measured yet" : "Switch stage view to \(mode.label)")
+                            .disabled(card.frontFile.isEmpty && !hasBack)
                         }
-                        Button(action: onFindings) {
-                            Label("Findings", systemImage: "scope")
-                                .font(.note.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12).padding(.vertical, 6)
-                                .background(Color.white.opacity(0.1), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(card.frontFile.isEmpty && !hasBack)
+                    }
+                    if let effectiveNotice, shownSide == "front" {
+                        Text(effectiveNotice)
+                            .font(.note)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
 
             // Stage artwork presentation
-            let shownSide = hasBack && card.frontFile.isEmpty ? "back" : hasBack ? activeStageSide : "front"
             let shownPath = shownSide == "front" ? card.frontFile : card.backFile
             stageImagePanel(
                 side: shownSide,
                 path: shownPath,
-                geometry: (shownSide == "front" && stageMode == .centering) ? inspectGeometry : nil,
+                geometry: (shownSide == "front" && stageMode == .centering) ? verifiedGeometry : nil,
                 maxHeight: stageHeight
             )
 
@@ -168,13 +178,13 @@ struct CardImageStageView: View {
         maxHeight: CGFloat
     ) -> some View {
         let ratio: CGFloat? = {
-            guard let g = geometry, g.measured, g.width > 0, g.height > 0 else { return nil }
+            guard let g = geometry, g.canProjectGuides else { return nil }
             return CGFloat(g.width) / CGFloat(g.height)
         }()
 
         return ZStack {
             Group {
-                if let ratio, let g = geometry, g.measured {
+                if let ratio, let g = geometry, g.canProjectGuides {
                     CachedCardImage(
                         relativePath: path,
                         width: 960,
@@ -235,6 +245,7 @@ struct CardCornerLoupeSectionView: View {
         let effectiveSide = hasBack && (loupeSide == "back" || card.frontFile.isEmpty) ? "back" : "front"
         let corners: [CornerPosition] = [.tl, .tr, .bl, .br]
         let version = store.imageVersions[card.cardId] ?? 0
+        let loupe = store.cornerLoupePresentation(for: card)
 
         SectionCard {
             #if os(macOS)
@@ -248,11 +259,7 @@ struct CardCornerLoupeSectionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Corners, up close")
                         .font(.heading)
-                    let stats = [
-                        card.cornerWear.isEmpty ? nil : "Worst corner \(card.cornerWear) mm",
-                        card.borderShare.map { "Border marks \($0)" },
-                    ].compactMap { $0 }.joined(separator: " \u{00b7} ")
-                    Text(stats.isEmpty ? "Tap any corner to magnify" : stats)
+                    Text(loupe.subtitle)
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
@@ -261,12 +268,12 @@ struct CardCornerLoupeSectionView: View {
                 Spacer()
                 #endif
 
-                // How much of the front's corners a scan showed, as the server counted them.
-                if let seenText = CardLogic.cornersSeenText(card) {
+                // How much of the front's corners a scan showed, when measurements are available.
+                if let seenText = loupe.cornersSeenText {
                     PillBadge(
                         text: seenText,
-                        tone: card.cornersSeen == "4" ? .good : .warn,
-                        systemImage: card.cornersSeen == "4" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                        tone: loupe.cornersComplete ? .good : .warn,
+                        systemImage: loupe.cornersComplete ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
                         compact: true
                     )
                 }
@@ -339,49 +346,49 @@ struct CenteringOverlayShape: View {
             let imgW = CGFloat(max(1, geometry.width))
             let imgH = CGFloat(max(1, geometry.height))
 
-            let x1 = max(0, min(w, CGFloat(geometry.left) / imgW * w))
-            let x2 = max(x1, min(w, CGFloat(geometry.width - geometry.right) / imgW * w))
-            let y1 = max(0, min(h, CGFloat(geometry.top) / imgH * h))
-            let y2 = max(y1, min(h, CGFloat(geometry.height - geometry.bottom) / imgH * h))
-
-            let rect = CGRect(x: x1, y: y1, width: max(1, x2 - x1), height: max(1, y2 - y1))
+            let pw = geometry.paperWidth, ph = geometry.paperHeight
+            let x1 = geometry.left, x2 = pw - geometry.right
+            let y1 = geometry.top, y2 = ph - geometry.bottom
+            let point: (Int, Int) -> CGPoint = { x, y in
+                let src = geometry.sourcePoint(x: x, y: y)
+                return CGPoint(x: src.x / imgW * w, y: src.y / imgH * h)
+            }
             // (the green of what is well, as it is in the dark: the lines are drawn on a scan, on the dark stage)
             let lineColor = Color(hex: 0x40D69D)
 
             ZStack {
                 // Full-width & full-height subtle guide axes
                 Path { path in
-                    path.move(to: CGPoint(x: x1, y: 0))
-                    path.addLine(to: CGPoint(x: x1, y: h))
-                    path.move(to: CGPoint(x: x2, y: 0))
-                    path.addLine(to: CGPoint(x: x2, y: h))
-                    path.move(to: CGPoint(x: 0, y: y1))
-                    path.addLine(to: CGPoint(x: w, y: y1))
-                    path.move(to: CGPoint(x: 0, y: y2))
-                    path.addLine(to: CGPoint(x: w, y: y2))
+                    for x in [x1, x2] {
+                        path.move(to: point(x, 0))
+                        path.addLine(to: point(x, ph))
+                    }
+                    for y in [y1, y2] {
+                        path.move(to: point(0, y))
+                        path.addLine(to: point(pw, y))
+                    }
                 }
                 .stroke(lineColor.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
 
                 // Inner artwork rectangle
-                Rectangle()
-                    .path(in: rect)
-                    .stroke(lineColor, lineWidth: 1.75)
+                Path { path in
+                    path.move(to: point(x1, y1))
+                    path.addLine(to: point(x2, y1))
+                    path.addLine(to: point(x2, y2))
+                    path.addLine(to: point(x1, y2))
+                    path.closeSubpath()
+                }.stroke(lineColor, lineWidth: 1.75)
 
                 // L/R and T/B ratio badge at top-center
-                let lRaw = geometry.leftRatio <= 1.0 ? geometry.leftRatio * 100.0 : geometry.leftRatio
-                let tRaw = geometry.topRatio <= 1.0 ? geometry.topRatio * 100.0 : geometry.topRatio
-                let lPct = Int(lRaw.rounded())
-                let rPct = max(0, 100 - lPct)
-                let tPct = Int(tRaw.rounded())
-                let bPct = max(0, 100 - tPct)
-
-                Text("L/R \(lPct)/\(rPct)  \u{00b7}  T/B \(tPct)/\(bPct)")
+                // Use canonical Python splits when present so 52.5 -> 52/48, 60.5 -> 60/40
+                // and pre-rounded near-ties match saved centering exactly.
+                Text("L/R \(geometry.displayLeftRight)  \u{00b7}  T/B \(geometry.displayTopBottom)")
                     .font(.fine.weight(.bold).monospacedDigit())
                     .foregroundStyle(.white)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(Color.black.opacity(0.72), in: Capsule())
-                    .position(x: w / 2, y: max(16, min(h - 16, y1 + 18)))
+                    .position(x: w / 2, y: max(16, min(h - 16, point(pw / 2, y1).y + 18)))
             }
         }
         .allowsHitTesting(false)
@@ -408,6 +415,7 @@ struct ZoomableImageSheet: View {
     let geometry: CardInspectGeometry?
     let initialShowOverlay: Bool
     let rotation: Int
+    let requireCurrent: Bool
 
     @State private var scale: CGFloat = 1.0
     @State private var baseScale: CGFloat = 1.0
@@ -419,7 +427,8 @@ struct ZoomableImageSheet: View {
         version: Int,
         geometry: CardInspectGeometry?,
         initialShowOverlay: Bool,
-        rotation: Int = 0
+        rotation: Int = 0,
+        requireCurrent: Bool = false
     ) {
         self.relativePath = relativePath
         self.title = title
@@ -427,11 +436,12 @@ struct ZoomableImageSheet: View {
         self.geometry = geometry
         self.initialShowOverlay = initialShowOverlay
         self.rotation = rotation
+        self.requireCurrent = requireCurrent
         _showOverlay = State(initialValue: initialShowOverlay)
     }
 
     var body: some View {
-        let hasGeom = geometry?.measured == true && (geometry?.width ?? 0) > 0 && (geometry?.height ?? 0) > 0
+        let hasGeom = geometry?.canProjectGuides == true
 
         NavigationStack {
             ScrollView([.horizontal, .vertical]) {
@@ -442,7 +452,8 @@ struct ZoomableImageSheet: View {
                             width: nil,
                             version: version,
                             contentMode: .fit,
-                            darkStage: true
+                            darkStage: true,
+                            requireCurrent: requireCurrent
                         )
                         .aspectRatio(CGFloat(g.width) / CGFloat(g.height), contentMode: .fit)
                         .overlay { CenteringOverlayShape(geometry: g) }
@@ -452,7 +463,8 @@ struct ZoomableImageSheet: View {
                             width: nil,
                             version: version,
                             contentMode: .fit,
-                            darkStage: true
+                            darkStage: true,
+                            requireCurrent: requireCurrent
                         )
                     }
                 }

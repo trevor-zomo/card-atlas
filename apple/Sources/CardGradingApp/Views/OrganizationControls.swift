@@ -86,18 +86,25 @@ struct CatalogFace: View {
     let side: RepairSide
     var angle = 0
     var height: CGFloat = 240
+    var requireCurrent = false
     var availability: ((Bool) -> Void)?
     @State private var zoom = false
 
     private var path: String { side == .front ? card.frontFile : card.backFile }
     private var version: Int { store.imageVersions[card.id] ?? 0 }
 
+    private var imageIdentity: String {
+        guard requireCurrent else { return path }
+        return "\(path)|\(card.editVersion ?? "")|\(card.imageRevision ?? "")|\(card.scannedAt)|\(version)"
+    }
+
     var body: some View {
         Button { zoom = true } label: {
             GeometryReader { area in
                 let sideways = angle % 180 != 0
-                CachedCardImage(relativePath: path, width: 1080, version: version, onAvailability: availability)
-                    .id(path)
+                CachedCardImage(relativePath: path, width: 1080, version: version,
+                                requireCurrent: requireCurrent, onAvailability: availability)
+                    .id(imageIdentity)
                     .frame(width: sideways ? area.size.height : area.size.width,
                            height: sideways ? area.size.width : area.size.height)
                     .rotationEffect(.degrees(Double(angle)))
@@ -110,7 +117,8 @@ struct CatalogFace: View {
         .accessibilityLabel("Enlarge \(side.rawValue) of \(card.id)")
         .sheet(isPresented: $zoom) {
             ZoomableImageSheet(relativePath: path, title: "\(CardLogic.nice(side.rawValue)) · \(card.id)",
-                               version: version, geometry: nil, initialShowOverlay: false, rotation: angle)
+                               version: version, geometry: nil, initialShowOverlay: false, rotation: angle,
+                               requireCurrent: requireCurrent)
         }
     }
 }
@@ -119,6 +127,7 @@ struct CatalogPair: View {
     let card: Card
     var detail: IdentityDetail?
     var height: CGFloat = 240
+    var requireCurrent = false
     var availability: ((RepairSide, Bool) -> Void)?
 
     var body: some View {
@@ -126,7 +135,8 @@ struct CatalogPair: View {
             ForEach(RepairSide.allCases, id: \.self) { side in
                 VStack(spacing: 5) {
                     let angle = side == .front ? detail?.frontRotation : detail?.backRotation
-                    CatalogFace(card: card, side: side, angle: angle ?? 0, height: height) { availability?(side, $0) }
+                    CatalogFace(card: card, side: side, angle: angle ?? 0, height: height,
+                                requireCurrent: requireCurrent) { availability?(side, $0) }
                     Text(side == .front ? "Front" : "Back").font(.note).foregroundStyle(AppColors.muted)
                 }
             }

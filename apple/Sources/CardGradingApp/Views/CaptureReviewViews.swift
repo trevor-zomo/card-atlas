@@ -10,7 +10,7 @@ struct CaptureIssuesView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text([CardLogic.nice(issue.side), issue.title].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.item.weight(.semibold))
-                    Text(issue.advice).font(.reading).foregroundStyle(AppColors.muted)
+                    Text(FeederReview.displayAdvice(issue.advice)).font(.reading).foregroundStyle(AppColors.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -50,7 +50,7 @@ private struct LoadReviewSheet: View {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     Text("\(review.items.count) of \(Activity.cards(review.total)) flagged").font(.heading)
                     Text("This load is paused. Check the positions below against your stack.")
-                    Text(store.jobs.scan?.kind == "scan" ? "If you stop, the pages will be saved for retry." :
+                    Text(store.jobs.scan?.kind == "scan" ? "If you stop, look for the pages in Saved scans. Process those files without reloading the feeder." :
                          "If you stop, your original files stay in place.")
                         .foregroundStyle(AppColors.muted)
                     ForEach(review.items) { item in
@@ -86,12 +86,122 @@ private struct LoadReviewSheet: View {
     }
 }
 
+/// Present the exact destination that this tap would approve. A later library
+/// or preparation change invalidates the button as well as the original draft.
+struct CaptureConflictNotice: View {
+    @EnvironmentObject private var store: AppStore
+    @Binding var draft: CaptureDraft
+
+    var body: some View {
+        if let conflict = store.captureConflict(draft) {
+            Text(conflict).font(.note).foregroundStyle(AppColors.warn)
+                .fixedSize(horizontal: false, vertical: true)
+            if let update = store.updatedCaptureDraft(for: draft) {
+                let original = draft
+                let action = update.target.map { "Confirm rescan for \($0.cardID)" }
+                    ?? "Use \(update.destination?.label ?? "this device")"
+                Button(action) {
+                    guard draft == original, store.captureConflict(update) == nil else { return }
+                    draft = update
+                }.buttonStyle(.tonal)
+            }
+        }
+    }
+}
+
+/// No preselected answer. Each new selection owns its own choice.
+struct ImageHandlingPicker: View {
+    @Binding var selection: ImageHandling?
+    var group = false
+    var secondLook = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(group ? "What do all these images show?" : "What do these images show?").font(.item.weight(.semibold))
+            option(.loose, "Loose paper, no plastic")
+            option(.protectedOrUnsure, "Sleeve, holder or unsure")
+            if group {
+                Text("Add loose and protected cards in separate groups.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            }
+            if selection == .protectedOrUnsure && secondLook {
+                Text("Protected images can’t be used for a rescan. Turn off Second look or cancel the rescan and add them separately.")
+                    .font(.note).foregroundStyle(AppColors.warn)
+            } else if selection == .protectedOrUnsure {
+                Text("Keep the full images for identification and prices. Automatic grading stays paused.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            } else {
+                Text("Choose loose paper only if you can see the paper itself without plastic. If you can’t tell, choose Sleeve, holder or unsure to pause automatic grading.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func option(_ choice: ImageHandling, _ title: String) -> some View {
+        Button {
+            selection = choice
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: selection == choice ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selection == choice ? AppColors.accent : AppColors.muted)
+                    .accessibilityHidden(true)
+                Text(title).font(.reading).multilineTextAlignment(.leading)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selection == choice ? .isSelected : [])
+    }
+}
+
+/// Keep the replacement local until the collector checks this exact image and destination.
+struct ReplacementHandlingView: View {
+    let photo: Data
+    let title: String
+    let action: String
+    let protectedReason: String?
+    var looseReason: String?
+    let accept: (ImageHandling) -> Void
+    let cancel: () -> Void
+    @State private var handling: ImageHandling?
+
+    private var reason: String? {
+        guard let handling else { return nil }
+        return handling.protects ? protectedReason : looseReason
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.heading)
+            if let image = PlatformImage(data: photo) {
+                #if os(macOS)
+                Image(nsImage: image).resizable().scaledToFit().frame(height: 185)
+                #else
+                Image(uiImage: image).resizable().scaledToFit().frame(height: 185)
+                #endif
+                ImageHandlingPicker(selection: $handling)
+                if let reason { NoticeBanner(text: reason, tone: .warn) }
+                Button(action) {
+                    guard let handling, reason == nil else { return }
+                    accept(handling)
+                }.buttonStyle(.primary).disabled(handling == nil || reason != nil)
+            } else {
+                Text("This photo couldn’t be displayed. Choose another image.").foregroundStyle(AppColors.warn)
+            }
+            Button("Cancel replacement", action: cancel).buttonStyle(.tonal)
+        }
+    }
+}
+
 /// A suspended add still belongs to its original view. Swiping down always returns to its unsaved photos.
 @MainActor
 final class PhotoCheckController: ObservableObject {
     struct Prompt: Identifiable {
         let id = UUID()
         let cards: [CapturedCard]
+        let handling: ImageHandling
         let advice: CaptureAdvice
         let secondLook: Bool
         let target: RescanTarget?
@@ -101,7 +211,7 @@ final class PhotoCheckController: ObservableObject {
     private var waiting: CheckedContinuation<[CapturedCard]?, Never>?
     private var accepted: [CapturedCard]?
 
-    func review(_ cards: [CapturedCard], store: AppStore, secondLook: Bool = false,
+    func review(_ cards: [CapturedCard], store: AppStore, handling: ImageHandling, secondLook: Bool = false,
                 target: RescanTarget? = nil) async -> [CapturedCard]? {
         let source = store.collectionSource
         let advice = await store.captureAdvice(cards, secondLook: secondLook, target: target)
@@ -110,7 +220,7 @@ final class PhotoCheckController: ObservableObject {
         let result = await withCheckedContinuation { continuation in
             waiting = continuation
             accepted = nil
-            prompt = Prompt(cards: cards, advice: advice, secondLook: secondLook, target: target, source: source)
+            prompt = Prompt(cards: cards, handling: handling, advice: advice, secondLook: secondLook, target: target, source: source)
         }
         guard !Task.isCancelled, source == store.collectionSource else { return nil }
         return result
@@ -151,6 +261,13 @@ private struct PhotoCheckSheet: View {
     @State private var cards: [CapturedCard]
     @State private var advice: CaptureAdvice
     @State private var checking = false
+    private struct Replacement: Identifiable {
+        let id = UUID()
+        let index: Int
+        let side: RepairSide
+        let photo: Data
+    }
+    @State private var pending: Replacement?
     @State private var error: String?
     @State private var page: CollectionPage?
 
@@ -164,6 +281,31 @@ private struct PhotoCheckSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             CollectionHeader(title: "Check before adding", closeTitle: "Back", saving: checking)
+            if let pending {
+                ScrollView {
+                    let separate = "This photo doesn’t match the rest of the selection. Go back and add loose and protected images separately."
+                    ReplacementHandlingView(
+                        photo: pending.photo, title: "Card \(pending.index + 1) · \(pending.side.rawValue)",
+                        action: "Check replacement", protectedReason: prompt.handling.protects ? nil : separate,
+                        looseReason: prompt.handling.protects ? separate : nil,
+                        accept: { use(pending, as: $0) }, cancel: { self.pending = nil }
+                    ).id(pending.id).padding(16)
+                }
+            } else {
+                checks
+            }
+        }
+        .interactiveDismissDisabled(checking)
+        .background(AppColors.pageBackground)
+        .onChange(of: store.collectionSource) { _, _ in finish(nil) }
+        .sheet(item: $page) { $0 }
+        #if os(macOS)
+        .frame(minWidth: 510, idealWidth: 620, minHeight: 500, idealHeight: 680)
+        #endif
+    }
+
+    private var checks: some View {
+        VStack(spacing: 0) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     if !advice.checkedLibrary {
@@ -188,13 +330,21 @@ private struct PhotoCheckSheet: View {
                     .buttonStyle(.primary)
             }.padding(16).disabled(checking)
         }
-        .interactiveDismissDisabled(checking)
-        .background(AppColors.pageBackground)
-        .onChange(of: store.collectionSource) { _, _ in finish(nil) }
-        .sheet(item: $page) { $0 }
-        #if os(macOS)
-        .frame(minWidth: 510, idealWidth: 620, minHeight: 500, idealHeight: 680)
-        #endif
+    }
+
+    private func use(_ replacement: Replacement, as handling: ImageHandling) {
+        guard !checking, pending?.id == replacement.id, handling == prompt.handling,
+              store.collectionSource == prompt.source, cards.indices.contains(replacement.index) else { return }
+        pending = nil
+        checking = true
+        error = nil
+        if replacement.side == .front { cards[replacement.index].front = replacement.photo }
+        else { cards[replacement.index].back = replacement.photo }
+        Task {
+            defer { checking = false }
+            guard store.collectionSource == prompt.source else { return }
+            advice = await store.captureAdvice(cards, secondLook: prompt.secondLook, target: prompt.target)
+        }
     }
 
     private func flagged(_ item: CaptureReport.Item) -> some View {
@@ -224,14 +374,8 @@ private struct PhotoCheckSheet: View {
                 #endif
             }
             ReplaceOneFace(side: side, hasPhoto: true) { replacement in
-                guard !checking else { return }
-                if side == .front { cards[index].front = replacement } else { cards[index].back = replacement }
-                checking = true
-                error = nil
-                Task {
-                    advice = await store.captureAdvice(cards, secondLook: prompt.secondLook, target: prompt.target)
-                    checking = false
-                }
+                guard !checking, pending == nil else { return }
+                pending = Replacement(index: index, side: side, photo: replacement)
             } failed: { error = $0 }
         }.frame(maxWidth: .infinity)
     }

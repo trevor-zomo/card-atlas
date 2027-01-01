@@ -20,9 +20,11 @@ from card_grading import (
     pricedb,
     prices,
     rescan_center,
+    scan_backing,
     sets,
     storage,
 )
+from independent_faces import linked_reading
 
 CARD = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE")
 A, B, C = (f"box-{i:04d}" for i in (1, 2, 3))
@@ -201,7 +203,7 @@ def test_an_ai_estimate_and_the_entries_of_earlier_versions_can_be_undone(librar
     with pytest.raises(app.ApiError):
         undo(api, estimate)
     columns, rows = app.read_catalogue(api.library)
-    rows[0].update(ai_grade="9", ai_expected="8.90", ai_probs="8", ai_model="8")
+    rows[0].update(dict.fromkeys(grader.AI_GRADE_COLUMNS, "8"), ai_grade="9", ai_expected="8.90")
     app.write_catalogue(api.library, columns, rows)
     undo(api, estimate)
     assert read(api) == before
@@ -368,23 +370,46 @@ def test_the_mark_of_a_well_known_player_does_not_stop_undo(library):
     assert read(api)[C]["own_grade"] == before["own_grade"]
 
 
-def test_a_rescan_link_can_be_undone_once_its_measurement_was(library, monkeypatch):
+def _linked_measurement(library, monkeypatch, *, bound):
     api = library
     corners = "|".join(f"{side} {place} corner" for side in ("front", "back")
                        for place in ("top-left", "top-right", "bottom-left", "bottom-right"))
-    monkeypatch.setattr(app, "measured_row", lambda *_: dict(
+    monkeypatch.setattr(app, "measured_row", lambda *args: linked_reading(dict(
         centering_worst="52", condition_grade="8", corners_seen="4", back_corners_seen="4", measured_sites=corners,
-        feed_edge_ceilings="[]"))
+        feed_edge_ceilings="[]"), *args))
     columns, rows = app.read_catalogue(api.library)
     for row in rows[:2]:
         row.update(CARD, card_code=rows[0]["card_code"], corners_seen="2", back_corners_seen="2",
                    condition_grade="6", scan_grade="6", feed_edge_ceilings="[]", centering_worst="53")
+        # A reversible linked measurement starts from two verified individual readings.
+        if bound:
+            media = scan_backing.MEASURE_MEDIA
+            row[media] = grader.measurement_key(api.library, row)
+            assert row[media] and grader.measurement_binding(api.library, row) == (row[media], False)
     rows[1].update(same_as=A)
     app.write_catalogue(api.library, columns, rows)
     before = read(api)
     api.update_card(B, {"duplicate": "rescan"})
     link = latest(api)
     run = measurement_review.history(api.library)["runs"][0]
+    return before, link, run
+
+
+def test_linking_does_not_authorize_replacing_two_unverified_individual_readings(library, monkeypatch):
+    api = library
+    before, link, run = _linked_measurement(api, monkeypatch, bound=False)
+    assert link["kind"] == "link" and run["protected"] == 1 and run["pending"] == 0
+    linked = read(api)
+    with pytest.raises(app.ApiError, match="protected") as error:
+        measurement_review.decide(api, {"run_id": run["id"], "action": "apply", "card_ids": [A]})
+    assert error.value.status == 409 and read(api) == linked
+    undo(api, link)
+    assert read(api) == before
+
+
+def test_a_rescan_link_can_be_undone_once_its_measurement_was(library, monkeypatch):
+    api = library
+    before, link, run = _linked_measurement(api, monkeypatch, bound=True)
     assert link["kind"] == "link" and run["pending"] == 1
     for action in ("apply", "undo"):
         measurement_review.decide(api, {"run_id": run["id"], "action": action, "card_ids": [A]})

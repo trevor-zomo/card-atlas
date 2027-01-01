@@ -14,6 +14,7 @@ from card_grading import (
     measurement_review,
     specimens,
 )
+from independent_faces import independent_faces
 
 FIELDS = dict(year="1971", brand="TOPPS", card_number="690", player="BOB MOOSE")
 
@@ -23,7 +24,8 @@ def library(tmp_path, monkeypatch):
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
     monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
     Image.new("RGB", (240, 336), (35, 50, 72)).save(tmp_path / "test.jpg")
-    common = dict(front_file="test.jpg", back_file="test.jpg", scanned_at="old", batch="box", status="ok")
+    Image.new("RGB", (240, 336), (83, 72, 54)).save(tmp_path / "other.jpg")
+    common = dict(front_file="test.jpg", back_file="other.jpg", scanned_at="old", batch="box", status="ok")
     rows = [
         dict(card_id="read", identify_note="Check name"),
         dict(card_id="both", identify_note="Check name", capture_checks='[{"code":"pair","side":""}]'),
@@ -32,7 +34,9 @@ def library(tmp_path, monkeypatch):
         dict(card_id="hidden", duplicate="rescan", same_as="read", identify_note="Old"),
         dict(card_id="match", second_look="review", identify_note="Check"),
     ]
-    app.write_catalogue(tmp_path, [], [common | row for row in rows])
+    cards = [independent_faces(tmp_path, common | row) for row in rows]
+    assert not activity.shared_images(tmp_path, cards)
+    app.write_catalogue(tmp_path, [], cards)
 
     def queue(db):
         for cid in ("both", "corners", "hidden", "match"):

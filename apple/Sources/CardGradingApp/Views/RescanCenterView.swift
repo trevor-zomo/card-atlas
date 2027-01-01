@@ -33,6 +33,7 @@ struct RescanCenterLink: View {
     var body: some View {
         let items = store.state.rescanCenter ?? []
         let pulls = items.filter { $0.kind == .capture }
+        let groups = store.positionGroups.count
         let matches = items.count - pulls.count
         let pulled = pulls.filter(\.pulled).count
         let first = pulls.filter { $0.priority == 0 }.count
@@ -44,14 +45,16 @@ struct RescanCenterLink: View {
             first > 0 ? "\(pulls.count) to check · \(first) first" : "\(pulls.count) to check · Find cards by box"
         SectionCard(padding: 16) {
             Button {
-                page = sessionNote != nil ? .session : matches > 0 ? .matches : .pull
+                page = groups > 0 ? .matches : sessionNote != nil ? .session : matches > 0 ? .matches : .pull
             } label: {
                 HStack(spacing: 12) {
                     Image(systemName: "viewfinder").font(.title2).foregroundStyle(AppColors.accent)
                         .frame(width: 42, height: 42).background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Rescan Center").font(.heading).foregroundStyle(AppColors.ink)
-                        Text(sessionNote ?? (items.isEmpty ? "No cards waiting" : note)).font(.note).foregroundStyle(AppColors.muted)
+                        Text(groups > 0 ? "Review feeder positions · \(groups) waiting" :
+                                sessionNote ?? (items.isEmpty ? "No cards waiting" : note))
+                            .font(.note).foregroundStyle(AppColors.muted)
                     }
                     Spacer()
                     Image(systemName: "chevron.right").foregroundStyle(AppColors.muted)
@@ -67,6 +70,76 @@ struct RescanCenterLink: View {
     }
 }
 
+private struct PositionGroupView: View {
+    @EnvironmentObject private var store: AppStore
+    let card: Card
+    let back: () -> Void
+    let choose: (PositionDecision) -> Void
+    let open: (Card) -> Void
+
+    var body: some View {
+        Button("All matches", action: back).buttonStyle(.tonal)
+        Text("Review feeder positions").font(.heading)
+        NoticeBanner(text: card.positionIssue ?? "Review this group before grading.", tone: .warn)
+        Text("Different positions in one feeder pass cannot be the same physical card. Every scan stays saved. Grading is paused for this group.")
+            .font(.reading)
+        if let plan = card.positionReview, plan.complete {
+            Text("Group of \(plan.members.count) scans").font(.heading)
+            Text("Counted cards · \(plan.counted.count)").font(.heading)
+            Text("These count separately in feeder order.").font(.note).foregroundStyle(AppColors.muted)
+            rows(plan.counted)
+            Text("Unassigned scans · \(plan.unassigned.count)").font(.heading)
+            if !plan.unassigned.isEmpty {
+                Text("These stay out of totals and comparisons until reviewed separately.").font(.reading)
+                rows(plan.unassigned)
+            }
+        } else {
+            Text("A complete separation plan is unavailable. Check \(card.id) in the library and Activity.").font(.reading)
+            rows([card.id])
+        }
+        if let decision = store.positionDecision(for: card) {
+            Button("Separate this group…") { choose(decision) }.buttonStyle(.primary)
+                .disabled(store.reopeningPositions)
+            Text("This clears grades from combined scans and checks measurements again. All images stay saved. Separation cannot be undone.")
+                .font(.note).foregroundStyle(AppColors.muted)
+        } else {
+            if card.positionReview?.complete == true {
+                Text("Reconnect and refresh to verify every member before separating this group.").font(.reading)
+            }
+            Button("Refresh") { Task { await store.refresh() } }.buttonStyle(.tonal)
+        }
+    }
+
+    @ViewBuilder private func rows(_ ids: [String]) -> some View {
+        ForEach(ids, id: \.self) { id in
+            if let member = store.card(withId: id) {
+                SectionCard(padding: 12) {
+                    Text(member.id).font(.item.bold()).textSelection(.enabled)
+                    Text(member.rescanTitle).font(.note)
+                    CatalogPair(card: member, height: 165)
+                    Button("View card") { open(member) }.buttonStyle(.tonal)
+                }
+            } else {
+                Text("Missing record · \(id)").font(.reading).foregroundStyle(AppColors.warn)
+            }
+        }
+    }
+}
+
+private extension PositionReview {
+    var confirmation: String {
+        let held = unassigned.isEmpty ? "none" : unassigned.joined(separator: ", ")
+        return "Count \(counted.count) separately (\(counted.joined(separator: ", "))). Unassigned scans (\(unassigned.count)) · \(held). All images stay saved. This cannot be undone."
+    }
+}
+
+private extension PositionResult {
+    var summary: String {
+        let held = unassigned.isEmpty ? "none" : unassigned.joined(separator: ", ")
+        return "All scans saved. Counted separately (\(counted.count)) · \(counted.joined(separator: ", ")). Unassigned (\(unassigned.count)) · \(held)."
+    }
+}
+
 struct RescanCenterView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: AppStore
@@ -79,6 +152,8 @@ struct RescanCenterView: View {
     @State private var byBox = false
     @State private var savingIDs = Set<String>()
     @State private var errorMessage: String?
+    @State private var proposedPositions: PositionDecision?
+    @State private var separated: PositionResult?
     private let onPrepare: (() -> Void)?
 
     init(initial: RescanPage, onPrepare: (() -> Void)? = nil) {
@@ -101,7 +176,11 @@ struct RescanCenterView: View {
     }
 
     private var items: [RescanItem] { store.state.rescanCenter ?? [] }
-    private var pending: [RescanItem] { items.filter { $0.kind == .match } }
+    private var pending: [RescanItem] {
+        let lookup = cards
+        return items.filter { $0.kind == .match && lookup[$0.id]?.hasPositionConflict != true }
+    }
+    private var matchCount: Int { pending.count + store.positionGroups.count }
     private var cards: [String: Card] { Dictionary(store.state.cards.map { ($0.cardId, $0) }, uniquingKeysWith: { a, _ in a }) }
 
     var body: some View {
@@ -117,7 +196,7 @@ struct RescanCenterView: View {
                 Picker("Section", selection: Binding(get: { page.section }, set: { page = $0 })) {
                     Text("Pull list").tag(RescanPage.pull)
                     if store.state.rescanSession != nil || page == .session { Text("Session").tag(RescanPage.session) }
-                    Text(pending.isEmpty ? "Matches" : "Matches (\(pending.count))").tag(RescanPage.matches)
+                    Text(matchCount == 0 ? "Matches" : "Matches (\(matchCount))").tag(RescanPage.matches)
                     Text("History").tag(RescanPage.history)
                 }
                 .pickerStyle(.segmented).labelsHidden()
@@ -129,6 +208,7 @@ struct RescanCenterView: View {
                 if let errorMessage {
                     NoticeBanner(text: errorMessage, tone: .alert).padding(.horizontal)
                 }
+                if store.reopeningPositions { ProgressView("Separating this group…") }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         content
@@ -150,12 +230,42 @@ struct RescanCenterView: View {
                 }
             }
             #endif
-            .onChange(of: page) { _, _ in errorMessage = nil }
+            .onChange(of: page) { _, _ in
+                errorMessage = nil
+                proposedPositions = nil
+            }
+            .onChange(of: store.collectionSource) { _, _ in
+                errorMessage = nil
+                proposedPositions = nil
+                separated = nil
+            }
+            .onChange(of: store.state.cards) { _, _ in
+                if let decision = proposedPositions, case .pair(let id) = page,
+                   store.card(withId: id).flatMap(store.positionDecision) != decision {
+                    proposedPositions = nil
+                    errorMessage = "The group changed. Review the latest feeder positions before continuing."
+                }
+            }
+            .confirmationDialog("Separate these feeder positions?", isPresented: Binding(
+                get: { proposedPositions != nil }, set: { if !$0 { proposedPositions = nil } }
+            ), titleVisibility: .visible, presenting: proposedPositions) { decision in
+                Button("Separate this group", role: .destructive) { reopen(decision) }
+                Button("Cancel", role: .cancel) {}
+            } message: { decision in
+                Text(decision.plan.confirmation)
+            }
             .onChange(of: store.serverURLString) { _, _ in dismiss() }
             .sheet(item: $detail) { context in
                 CardDetailView(initialCardId: context.initialCardId, cardIds: context.cardIds)
             }
-            .sheet(item: $editing) { card in EditCardDetailsSheet(card: card) }
+            .sheet(item: $editing) { card in
+                if let issue = store.card(withId: card.id)?.positionIssue {
+                    VStack(spacing: 14) {
+                        NoticeBanner(text: issue, tone: .warn)
+                        Button("Review feeder positions") { editing = nil; page = .pair(card.id) }.buttonStyle(.tonal)
+                    }.padding()
+                } else { EditCardDetailsSheet(card: card) }
+            }
             .onChange(of: store.preparedTarget) { _, target in
                 if target != nil && detail != nil { dismiss(); onPrepare?() }
             }
@@ -170,7 +280,12 @@ struct RescanCenterView: View {
         case .pull: pullList
         case .session:
             if let session = store.state.rescanSession {
-                GuidedSessionView(session: session, open: open, edit: { editing = $0 }, navigate: { page = $0 })
+                if let item = session.current, let held = [item.cardID, item.scanID].compactMap({ $0 })
+                    .first(where: { store.card(withId: $0)?.hasPositionConflict == true }) {
+                    Button("Review feeder positions") { page = .pair(held) }.buttonStyle(.primary)
+                } else {
+                    GuidedSessionView(session: session, open: open, edit: { editing = $0 }, navigate: { page = $0 })
+                }
             } else {
                 Button("Return to pull list") { page = .pull }.buttonStyle(.tonal)
             }
@@ -182,7 +297,10 @@ struct RescanCenterView: View {
                                navigate: { page = $0 }, compareCopies: true)
             }
         case .pair(let id):
-            if let scan = store.card(withId: id), CardLogic.isRescan(scan) {
+            if let card = store.card(withId: id), card.hasPositionConflict {
+                PositionGroupView(card: card, back: { page = .matches },
+                                  choose: { proposedPositions = $0 }, open: open)
+            } else if let scan = store.card(withId: id), CardLogic.isRescan(scan) {
                 RescanPairView(scan: scan, item: pending.first { $0.cardID == id }, open: open,
                                edit: { editing = $0 }, navigate: { page = $0 })
             } else {
@@ -192,6 +310,25 @@ struct RescanCenterView: View {
         case .history: MeasurementHistoryView { page = $0 }
         case .preview(let scope): MeasurementPreviewView(scope: scope) { page = $0 }
         case .run(let id): MeasurementRunView(id: id, open: open, prepare: prepare, navigate: { page = $0 })
+        }
+    }
+
+    private func reopen(_ decision: PositionDecision) {
+        guard !store.reopeningPositions, let client = store.client else { return }
+        separated = nil
+        errorMessage = nil
+        Task {
+            do {
+                let result = try await store.reopenPositions(decision, confirmed: true)
+                guard store.isCurrent(client) else { return }
+                separated = result
+                page = .matches
+                store.showToast("Group separated. Check the results in Rescan Center.")
+            } catch {
+                if store.isCurrent(client) {
+                    errorMessage = error.localizedDescription + " Check the current library and Activity before trying again."
+                }
+            }
         }
     }
 
@@ -222,7 +359,7 @@ struct RescanCenterView: View {
         let storage = store.state.home?.storage
         let order = Dictionary(uniqueKeysWithValues: (storage?.orderedIDs ?? []).enumerated().map { ($1, $0) })
         let returned = Set(storage?.list(state: "returned").map(\.id) ?? [])
-        let all = items.filter { $0.kind == .capture }.compactMap { item in
+        let all = items.filter { $0.kind == .capture && lookup[$0.id]?.hasPositionConflict != true }.compactMap { item in
             lookup[item.cardID].map { PullRow(entry: item, card: $0, returned: returned.contains(item.id)) }
         }
         let locations = Dictionary(all.map { ($0.container, $0.location) }, uniquingKeysWith: { saved, _ in saved })
@@ -264,7 +401,7 @@ struct RescanCenterView: View {
                 if !available.contains(box) { box = "" }
             }
             if store.state.guidedRescans, !rows.isEmpty || store.state.rescanSession != nil {
-                SessionLaunch(items: rows.map(\.entry)) { page = $0 }
+                SessionLaunch(items: rows.filter { store.canPrepareRescan($0.card) }.map(\.entry)) { page = $0 }
             }
             if rows.isEmpty {
                 ContentUnavailableView(all.isEmpty ? "No cards need a rescan" : "No cards match this filter",
@@ -289,18 +426,22 @@ struct RescanCenterView: View {
 
     private func pullRow(_ row: PullRow) -> some View {
         let item = row.entry, card = row.card
+        let sharedIssue = store.sharedImageIssue(for: card)
         return SectionCard(padding: 14, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
                 RescanThumb(card: card, open: open)
                 VStack(alignment: .leading, spacing: 4) {
                     Button(card.rescanTitle) { open(card) }.font(.item.weight(.semibold)).buttonStyle(.plain)
                     Text(card.physicalLocation).font(.fine).foregroundStyle(AppColors.muted)
-                    Text(item.reason).font(.note).fixedSize(horizontal: false, vertical: true)
+                    Text(FeederReview.displayAdvice(item.reason)).font(.note).fixedSize(horizontal: false, vertical: true)
                     if !item.locations.isEmpty {
                         Text(item.locationSummary).font(.note.weight(.medium))
                             .foregroundStyle(AppColors.accent).fixedSize(horizontal: false, vertical: true)
                     }
                 }
+            }
+            if let sharedIssue {
+                NoticeBanner(text: sharedIssue, tone: .warn)
             }
             FlowLayout(spacing: 8) {
                 Button {
@@ -312,6 +453,7 @@ struct RescanCenterView: View {
                 .disabled(savingIDs.contains(item.id) || !store.connectionStatus.isOnline)
                 .accessibilityLabel("\(item.pulled ? "Return to box" : "Mark pulled") \(card.rescanTitle)")
                 Button("Prepare rescan") { prepare(card) }.buttonStyle(.primary)
+                    .disabled(!store.canPrepareRescan(card) || store.isScanLaneBusy)
             }
         }
     }
@@ -327,11 +469,32 @@ struct RescanCenterView: View {
 
     private var matches: some View {
         let lookup = cards
-        let linked = store.state.cards.filter { $0.duplicate == "rescan" }.reversed()
+        let groups = store.positionGroups
+        let linked = store.state.cards.filter { !$0.hasPositionConflict && $0.duplicate == "rescan" }.reversed()
         return Group {
+            if let separated {
+                SectionCard(padding: 14) {
+                    Text("Group separated").font(.heading)
+                    Text(separated.summary).font(.reading).textSelection(.enabled)
+                    if !separated.unassigned.isEmpty {
+                        Text("Review unassigned scans here before counting them.").font(.note)
+                    }
+                    Button("Dismiss") { self.separated = nil }.buttonStyle(.tonal)
+                }
+            }
+            if !groups.isEmpty {
+                Text("Feeder positions · grading paused").font(.heading)
+                ForEach(groups) { card in
+                    if let plan = card.positionReview, plan.complete {
+                        matchLine(card, reason: "\(plan.counted.count) counted · \(plan.unassigned.count) unassigned · Review this group")
+                    } else {
+                        matchLine(card, reason: "Check the saved records before separating these scans.")
+                    }
+                }
+            }
             Text("Compare both sides before combining scans. A separate card keeps its own grade and price.")
                 .font(.note).foregroundStyle(AppColors.muted)
-            if pending.isEmpty {
+            if pending.isEmpty && groups.isEmpty {
                 Text("No matches waiting for confirmation.").font(.heading)
             }
             ForEach(pending) { item in
@@ -373,19 +536,32 @@ struct RescanCenterView: View {
                 Button("Compare side by side") { page = .compareCopies(id) }.buttonStyle(.tonal)
             }
             ForEach(copies) { card in
+                let sharedIssue = store.sharedImageIssue(for: card)
+                let limitReason = store.scanLimitReason(for: card)
+                let positionTarget = store.positionConflictTargetID(for: card)
                 SectionCard(padding: 14) {
                     HStack(alignment: .top, spacing: 12) {
                         RescanThumb(card: card, open: open)
                         VStack(alignment: .leading, spacing: 5) {
                             Text(card.copyLabel.isEmpty ? card.cardId : card.copyLabel).font(.heading)
                             Text(card.boxLocation).font(.fine).foregroundStyle(AppColors.muted)
-                            Text(card.scanSummary).font(.item.weight(.medium))
-                            Text(card.gradeReview?.limiter ?? card.conditionNote).font(.note)
+                            Text(store.scanSummary(for: card)).font(.item.weight(.medium))
+                            if sharedIssue == nil && !limitReason.isEmpty {
+                                Text(limitReason).font(.note)
+                            }
                         }
+                    }
+                    if let sharedIssue {
+                        NoticeBanner(text: sharedIssue, tone: .warn)
                     }
                     FlowLayout(spacing: 8) {
                         Button("Open card") { open(card) }.buttonStyle(.tonal)
-                        Button("Prepare rescan") { prepare(card) }.buttonStyle(.primary)
+                        if let positionTarget {
+                            Button("Review feeder positions") { page = .pair(positionTarget) }.buttonStyle(.tonal)
+                        } else if !store.hasVerifyHold(for: card) && store.canPrepareRescan(card) {
+                            Button("Prepare rescan") { prepare(card) }.buttonStyle(.primary)
+                                .disabled(store.isScanLaneBusy)
+                        }
                     }
                 }
             }
@@ -408,16 +584,6 @@ extension Card {
 
     var boxLocation: String {
         [storageTitle, cardId].filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    var scanSummary: String {
-        var facts = [String]()
-        if !ownGrade.isEmpty { facts.append("Your grade \(ownGrade)") }
-        if !aiGrade.isEmpty { facts.append("AI estimate \(aiGrade)") }
-        facts.append(scanGrade.isEmpty ? "No scan limit" : "Scan limit \(scanGrade)")
-        if !cornersSeen.isEmpty { facts.append("\(cornersSeen)/4 front corners") }
-        if let back = gradeReview?.backCorners { facts.append("\(back)/4 back corners") }
-        return facts.joined(separator: " · ")
     }
 }
 

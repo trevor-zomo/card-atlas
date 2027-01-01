@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import io
 import json
 import secrets
@@ -15,17 +16,20 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import capture, duplicates, identity_drafts, match_evidence, scans
+from card_grading import capture, duplicates, identity_drafts, match_evidence, page_identity, scanner_evidence, scans
 from card_grading.app_settings import MAX_UPLOAD_CARDS, SCAN_LANE, ApiError, read_catalogue
 from card_grading.loads import load_key
 
 PAIR = "The two sides may not belong together. Check the names and number on the physical card."
+MISSING_FEED_PAGE = ("Stop. A page may be missing. Do not reload. Check count and order against saved originals. "
+                     "No automatic retry. Each pass needs fresh confirmation.")
 GUIDANCE = {
     "blur": ("Soft detail", "Hold the camera steady and tap to focus on the printed name."),
     "glare": ("Possible glare", "Move the light to one side or tilt the sleeve away from it."),
     "edge": ("Check the edges", "Step back until there is space around all four edges."),
     "corner": ("A corner may be missing", "Keep all four corners visible against a plain background."),
     "pair": ("Check both sides", PAIR),
+    "reuse": ("A file appears on different cards", capture.REUSED_PAGE),
     "miscut": ("Possible miscut", "Check both faces for adjacent artwork. Keep the full border for review."),
     "duplicate": ("Possible duplicate", "Compare the copies before adding another scan."),
     "missing": ("Missing image", "Retake this side or add it later in Scan repair."),
@@ -39,8 +43,17 @@ def issue(code, side="", *, advice="", card_id="") -> dict:
     return dict(code=code, side=side, title=title, advice=advice or tip, card_id=card_id)
 
 
-def decode_image(encoded: object, label: str) -> bytes:
-    """The identical EXIF correction and format checks run during preview and import."""
+def protected_import(options: dict) -> bool:
+    requested = options.get("protected", False)
+    if not isinstance(requested, bool):
+        raise ApiError("Choose whether all images show protected cards.")
+    if requested and (options.get("second_look") or options.get("rescan_target") or options.get("rescan_step")):
+        raise ApiError("Import protected cards separately from second looks.")
+    return requested
+
+
+def decode_image(encoded: object, label: str, *, source: bool = False) -> bytes:
+    """Validate uploaded pixels. Import can keep original bytes and apply EXIF once in _crop_page."""
     if not isinstance(encoded, str) or not encoded.strip():
         raise ApiError(f"{label}: image data is required")
     text = encoded.strip()
@@ -52,8 +65,14 @@ def decode_image(encoded: object, label: str) -> bytes:
         raise ApiError(f"{label}: invalid base64 image data") from error
     try:
         with Image.open(io.BytesIO(raw)) as img:
+            if getattr(img, "n_frames", 1) != 1:
+                raise ApiError(f"The {label} contains multiple images. Export one file per side in page order.")
             dpi = scans.stated_dpi(img)
             img.load()
+            if source:
+                if img.format not in capture.SOURCE_EXTENSIONS:
+                    raise ApiError(f"Choose an original JPEG, TIFF, PNG, BMP or WebP file for the {label}.")
+                return raw
             capture.turn_as_held(img)
             return jpeg(img.convert("RGB"), dpi=(dpi, dpi) if dpi else None)
     except Image.DecompressionBombError as error:
@@ -64,13 +83,36 @@ def decode_image(encoded: object, label: str) -> bytes:
 
 def jpeg(image: Image.Image, *, dpi=None) -> bytes:
     out = io.BytesIO()
-    image.save(out, "JPEG", quality=95, **({"dpi": dpi} if dpi else {}))
+    # Pillow otherwise copies an input JPEG comment to the preview or
+    # replacement crop. Only the four exact CardAtlas edge markers belong here.
+    comment = image.info["comment"] if scans.feed_edge(image) else b""
+    image.save(out, "JPEG", quality=95, comment=comment, **({"dpi": dpi} if dpi else {}))
     return out.getvalue()
 
 
-def photo(encoded, label: str) -> tuple[Image.Image, str]:
-    with Image.open(io.BytesIO(decode_image(encoded, label))) as image:
-        return capture.isolate_photo(image)[:2]
+def photo(encoded, label: str, *, declared: bool = False) -> tuple[Image.Image, str]:
+    raw = decode_image(encoded, label, source=True)
+    return cropped_photo(raw, declared=declared)[:2]
+
+
+def cropped_photo(raw: bytes, *, declared: bool = False,
+                  pair: list[capture.PrefixPage] | None = None,
+                  rasters: list[str] | None = None) -> tuple[Image.Image, str, bool]:
+    """Preview and repair the same pixels as an upload, with EXIF applied once."""
+    with Image.open(io.BytesIO(raw)) as image:
+        probes = ()
+        key = page_identity.raster(image) if rasters is not None else ""
+        if pair is not None and (scans.feed_edge(image) or not scans._from_camera(image)):
+            image.load()
+            probes = capture.prefix_probes(image)
+        capture.turn_as_held(image)
+        analysis = capture.PageAnalysis(image, declared=declared)
+        card, note, _ = analysis.photo()
+        if pair is not None and probes and not analysis.protected:
+            pair.append(capture.PrefixPage(raw, probes))
+        if rasters is not None and key:
+            rasters.append(key)
+        return card, note, analysis.protected
 
 
 def _around(grey: np.ndarray, patch: np.ndarray, share: int, start: int = 0) -> list[float]:
@@ -241,9 +283,16 @@ def inspect_pair(library: Path, images: dict, notes: dict, known, *, second=Fals
     for side, image in images.items():
         flags = visual(image, side, notes.get(side, "")) if image else [issue("missing", side)]
         for flag in flags:
-            if feeder and flag["code"] in ("edge", "corner", "blur"):
-                flag["advice"] = ("Clean the scanner glass and feed this card flat." if flag["code"] == "blur"
-                                  else "Check the guides and feed the opposite edge first.")
+            if not feeder:
+                continue
+            if flag["code"] == "missing":
+                flag["advice"] = MISSING_FEED_PAGE + " Add a missing side from a file in Scan repair."
+            elif flag["code"] == "glare":
+                flag["advice"] = ("Check the saved original for glare. Keep sleeves, holders and all plastic out of "
+                                  "the feeder. Use photos or files for protected cards.")
+            elif flag["code"] in ("edge", "corner", "blur"):
+                flag["advice"] = ("Check the saved original for clear detail and all four corners. "
+                                  "Use a photo or existing file in Scan repair if needed.")
         issues.extend(flags)
     a, b = (duplicates.fingerprint(images[s]) if images.get(s) else "" for s in SIDES)
     distance, match = nearest(a, known)
@@ -284,32 +333,63 @@ def scan_pairing(options: dict, cards: list) -> str:
 
 def check(app, options: dict) -> dict:
     """Check unsaved photos locally. Never ask a remote model to read them."""
+    declared = protected_import(options)
     cards = options.get("cards")
     if not isinstance(cards, list) or not 1 <= len(cards) <= MAX_UPLOAD_CARDS:
         raise ApiError(f"Choose between 1 and {MAX_UPLOAD_CARDS} cards.")
-    known = index(app.library, read_catalogue(app.library)[1])
+    rows = read_catalogue(app.library)[1]
+    known = index(app.library, rows)
     pairing = scan_pairing(options, cards) if "scan_pairing" in options else ""
+    pairs = []
+    decoded = {}
+    older = pairing and page_identity.unarchived(rows)
+    repeated = []
     scores = []
     results = []
     for number, card in enumerate(cards, 1):
         if not isinstance(card, dict):
             raise ApiError("Choose a front image for each card.")
-        images, notes = {}, {}
+        images, notes, digests, rasters = {}, {}, {}, []
+        legacy = {}
+        pair = [] if pairing and card.get("back") and not (declared or card.get("replacement")) else None
         for side in SIDES:
             if side == "front" or card.get(side):
-                images[side], notes[side] = photo(card.get(side), f"card {number} {side}")
+                raw = decode_image(card.get(side), f"card {number} {side}", source=True)
+                images[side], notes[side], _ = cropped_photo(
+                    raw, declared=declared, pair=pair, rasters=rasters if pairing else None)
+                if pairing:
+                    digests[side] = hashlib.sha256(raw).hexdigest()
+                    if older and (old := page_identity.before_metadata(raw)):
+                        legacy[old] = digests[side]
+        if pairing:
+            pairs.append((digests["front"], digests.get("back", "")))
+            if len(rasters) == len(digests):
+                decoded.update(zip(digests.values(), rasters, strict=True))
+                decoded.update({old: decoded[key] for old, key in legacy.items()})
         if pairing == "alternating":
             scores.append(tuple(capture.picture_score(images[s]) if s in images else None for s in SIDES))
         flags = inspect_pair(app.library, images, notes, known, second=bool(options.get("second_look")),
                              expected=options.get("rescan_target") or "", number=number)
+        if pair and len(pair) == 2 and not any(w["code"] == "pair" for w in flags) and capture.repeated_prefix(*pair):
+            repeated.append(number - 1)
         results.append({"index": number, "issues": flags})
     start = 0 if pairing == "split_odd" else None
     if scores:
         start = capture._mispaired_from(scores, odd=not cards[-1].get("back"))
+    if pairs:
+        code = "reuse" if pairing == "named" else "pair"
+        for i in page_identity.conflicts(app.library, pairs[:start], rows, decoded):
+            if not any(w["code"] == code for w in results[i]["issues"]):
+                results[i]["issues"].append(issue(code, advice=capture.REUSED_PAGE))
     if start is not None:
         for result in results[start:]:
             if not any(w["code"] == "pair" for w in result["issues"]):
                 result["issues"].append(issue("pair", advice="A page may be missing. Check the scan order."))
+    # Keep specific advice for conflicts with other pairs and missing pages.
+    for i in repeated:
+        flags = results[i]["issues"]
+        if not any(w["code"] == "pair" for w in flags):
+            flags.append(issue("pair", advice=capture.REPEATED_PREFIX))
     return {"items": results}
 
 
@@ -318,8 +398,18 @@ def load_review(app, job, options):
     if not options.get("check_before_add"):
         return None
 
+    saved = job.kind == "import" and bool(job.recovery_id)
+    feeder = job.kind == "scan" or saved
+
     def review(loaded, swaps, mispaired):
-        known = index(app.library, read_catalogue(app.library)[1])
+        rows = read_catalogue(app.library)[1]
+        known = index(app.library, rows)
+        previous = capture.known_pairs(rows)
+        pairing = next((p.pairing for pages in loaded for p in pages if p and p.pairing), "")
+        numbered = any(page and page.source and scanner_evidence.PAGE.fullmatch(page.source.name)
+                       for pages in loaded for page in pages)
+        contested = capture.conflicting_pairs(loaded, rows) if numbered else (
+            capture.folder_conflicts(app.library, loaded, rows, mispaired) if pairing else set())
         flagged = {}
         for i, (pages, swapped) in enumerate(zip(loaded, swaps, strict=True), 1):
             if job.stop.is_set() or app._closed.is_set():
@@ -336,10 +426,20 @@ def load_review(app, job, options):
                     with Image.open(page.path) as image:
                         images[side] = image.convert("RGB")
                     notes[side] = page.note
-            issues = inspect_pair(app.library, images, notes, known, number=i, feeder=job.kind == "scan",
+            issues = inspect_pair(app.library, images, notes, known, number=i, feeder=feeder,
                                   second=bool(options.get("second_look")), expected=options.get("rescan_target") or "")
+            reused = i - 1 in contested and pairing == "named"
+            if reused:
+                issues.append(issue("reuse"))
+            warning = capture.pair_warning(pages, {} if pairing and not numbered else previous) or (
+                capture.REUSED_PAGE if i - 1 in contested and not reused else "")
+            if warning:
+                if not any(w["code"] == "pair" for w in issues):
+                    issues.append(issue("pair", advice=warning))
             if mispaired is not None and i - 1 >= mispaired:
-                issues.append(issue("pair", advice="A page may be missing. Check the order of this load."))
+                tip = (MISSING_FEED_PAGE if feeder
+                       else "A page may be missing. Check the order of this load.")
+                issues.append(issue("pair", advice=tip))
             if (job.kind != "upload" and not any(w["code"] == "pair" for w in issues)
                     and capture.possible_miscut(pages)):
                 issues.append(issue("miscut"))
@@ -348,14 +448,18 @@ def load_review(app, job, options):
         if not flagged or job.kind == "upload":
             return flagged
         job.at("review", len(flagged), len(loaded))
+        stopped = ("Stopped before adding cards. Original files kept in Saved scans. Do not reload."
+                   if saved else "Stopped before adding cards. Original files kept.")
         job.quality_review = {"token": secrets.token_hex(16), "total": len(loaded),
+                              **({"second_look": True, "rescan_target": options.get("rescan_target") or ""}
+                                 if options.get("second_look") else {}),
                               "items": [{"index": n, "issues": items} for n, items in flagged.items()]}
         try:
             while not job.keep_load.wait(0.25):
                 if job.stop.is_set() or app._closed.is_set():
-                    raise capture.ReviewStopped("Stopped before adding cards. Original files kept.")
+                    raise capture.ReviewStopped(stopped)
             if job.stop.is_set():
-                raise capture.ReviewStopped("Stopped before adding cards. Original files kept.")
+                raise capture.ReviewStopped(stopped)
         finally:
             job.quality_review = None
         return flagged
@@ -380,8 +484,7 @@ def decide(app, options: dict) -> dict:
 
 def pair_flagged(row: dict) -> bool:
     """Persisted intake evidence also survives edits made with an older client."""
-    return (capture.MISSING_PAGE in (row.get("note") or "")
-            or bool(row.get("capture_checks") and any(i["code"] == "pair" for i in recorded(row))))
+    return capture.pair_flagged(row)
 
 
 def retain_pair_warning(row: dict) -> None:

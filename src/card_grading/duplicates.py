@@ -16,7 +16,9 @@ card differ by less than two scans of one copy do.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -35,12 +37,139 @@ SECOND_LOOK_COLUMN = "second_look"
 SECOND_LOOK_WAITING, SECOND_LOOK_REVIEW, SECOND_LOOK_NONE = "yes", "review", "none"
 
 
+def _moved_target(row: dict) -> str:
+    """Return the original card ID still holding transferred owner fields from a suspended link."""
+    raw = row.get(MOVED_COLUMN)
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return ""
+    if isinstance(parsed, list) and len(parsed) == 2 and isinstance(parsed[0], str):
+        return parsed[0].strip()
+    return ""
+
+
+def copy_groups(rows: list[dict]) -> dict[str, set[str]]:
+    """Connected physical-copy groups across confirmed rescans and suspended owner transfers.
+
+    Hints (undecided look-alikes, confirmed separate copies, and pending targets/suggestions
+    without a suspended owner transfer) are never linked.
+    """
+    edges: dict[str, set[str]] = {}
+    for row in rows:
+        cid = (row.get("card_id") or "").strip()
+        if not cid:
+            continue
+        if row.get(DUPLICATE_COLUMN) == RESCAN:
+            target = (row.get(SAME_AS_COLUMN) or "").strip()
+            if target and target != cid:
+                edges.setdefault(cid, set()).add(target)
+                edges.setdefault(target, set()).add(cid)
+        if target := _moved_target(row):
+            if target != cid:
+                edges.setdefault(cid, set()).add(target)
+                edges.setdefault(target, set()).add(cid)
+    groups: dict[str, set[str]] = {}
+    for start in edges:
+        if start in groups:
+            continue
+        group, pending = set(), [start]
+        while pending:
+            current = pending.pop()
+            if current not in group:
+                group.add(current)
+                pending.extend(edges.get(current, ()))
+        for member in group:
+            groups[member] = group
+    return groups
+
+
+def linked_owners(rows: list[dict], card_ids: set[str]) -> set[str]:
+    """Expand ``card_ids`` across confirmed rescans and suspended owner transfers."""
+    if not card_ids:
+        return set()
+    groups = copy_groups(rows)
+    if not groups:
+        return set(card_ids)
+    present = {cid for row in rows if (cid := (row.get("card_id") or "").strip())}
+    expanded = set(card_ids)
+    for cid in card_ids:
+        if group := groups.get(cid):
+            expanded.update(member for member in group if member in present)
+    return expanded
+
+
 def pending(row: dict) -> bool:
     return row.get(SECOND_LOOK_COLUMN) in (SECOND_LOOK_WAITING, SECOND_LOOK_REVIEW)
 
 
 def original(row: dict) -> bool:
     return row.get(DUPLICATE_COLUMN) != RESCAN and not pending(row)
+
+
+def _comparison_files(row: dict) -> bool:
+    """Only ordinary archived pairs with receipts for both displayed images."""
+    if (row.get("recovery_position") or row.get("capture_source") == "photo"
+            or not (row.get("source_digest") or row.get("folder_originals") == "yes"
+                    or row.get("scan_pairing") == "direct")):
+        return False
+    for side in ("front", "back"):
+        crop = row.get(side + "_crop_sha256")
+        if (not row.get(side + "_original") or not row.get(side + "_file")
+                or not isinstance(crop, str) or not re.fullmatch("[0-9a-f]{64}", crop)):
+            return False
+    return row["front_crop_sha256"] != row["back_crop_sha256"]
+
+
+def file_comparisons(rows: list[dict], *, holds: dict[str, str]) -> dict[str, str]:
+    """For display only, name the first scan with the same two original files.
+
+    Pass the whole catalogue in order and its current, full evidence_checks.holds result,
+    which checks both archived pages and working files. Never persist these hints or use
+    them as link targets. Replaying the same files cannot confirm a physical copy.
+    """
+    from card_grading import match_evidence
+
+    seen, excluded = {}, set(holds)
+    for row in rows:
+        cid, target = row["card_id"], row.get(SAME_AS_COLUMN)
+        if not cid or cid in seen:
+            return {}
+        if row.get(DUPLICATE_COLUMN) or pending(row):
+            excluded.update((cid, target, row.get("rescan_target"), row.get("rescan_suggestion")))
+        if row.get("protection") or (target and (target not in seen or seen[target].get(SAME_AS_COLUMN))):
+            excluded.add(cid)
+        seen[cid] = row
+
+    first, hints = {}, {}
+    for row in rows:
+        cid, target = row["card_id"], row.get(SAME_AS_COLUMN)
+        pair = row.get("front_input_sha256"), row.get("back_input_sha256")
+        if pair[0] == pair[1] or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in pair):
+            continue
+        # Never substitute another member when the earliest recorded pair is ineligible.
+        earlier = first.setdefault(pair, row)
+        if (earlier is row or not target or {cid, target, earlier["card_id"]} & excluded
+                or (earlier.get(SAME_AS_COLUMN) or earlier["card_id"]) != target):
+            continue
+        if (not _comparison_files(row) or not _comparison_files(earlier)
+                or any(row[key] != earlier[key] for key in ("front_crop_sha256", "back_crop_sha256"))):
+            continue
+        group = (seen[target], earlier, row)
+        if (len({scan.get("card_code") or "" for scan in group}) == 1
+                and not any(match_evidence.identity_conflict(a, b) for a, b in combinations(group, 2))):
+            hints[cid] = earlier["card_id"]
+    return hints
+
+
+def waiting_targets(rows: list[dict], saved: Iterable[dict] = ()) -> set[str]:
+    """Defer only a specific, unchanged original. A suggested match can be a different copy."""
+    targets = {(row.get("rescan_target"), row.get("rescan_stamp")) for row in rows if pending(row)}
+    targets.update((meta.get("rescan_target"), meta.get("rescan_stamp")) for meta in saved)
+    return {row["card_id"] for row in rows if row.get("scanned_at")
+            and (row["card_id"], row["scanned_at"]) in targets}
 
 
 def hold(row: dict, reason: str) -> None:
@@ -188,6 +317,8 @@ def mark_same_codes(rows: list[dict]) -> set[str]:
     what their fingerprint said. Return the IDs of scans separated from a confirmed group so
     callers can replace measurements that depended on a different physical card.
     """
+    from card_grading import match_evidence
+
     codes = {row["card_id"]: row.get("card_code") or "" for row in rows}
     originals = {row["card_id"]: row for row in rows if original(row)}
     detached = set()
@@ -199,7 +330,8 @@ def mark_same_codes(rows: list[dict]) -> set[str]:
         if row.get(DUPLICATE_COLUMN) == RESCAN:
             # Correcting an identity must never silently transfer a rescan to another physical copy.
             target = row.get(SAME_AS_COLUMN)
-            if target not in originals or codes.get(target) != code:
+            if (target not in originals or codes.get(target) != code
+                    or match_evidence.identity_conflict(originals[target], row)):
                 row.update(rescan_target=target or "", rescan_stamp=originals.get(target, {}).get("scanned_at") or "",
                            rescan_code=codes.get(target) or "")
                 hold(row, "The card identity changed. Check both scans before linking them again.")

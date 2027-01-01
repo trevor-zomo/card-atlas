@@ -12,12 +12,12 @@ import signal
 import tempfile
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from PIL import Image
 
-from card_grading import calibration, capture, card_driver, epson_trial, sane_client
+from card_grading import calibration, capture, card_driver, epson_trial, sane_client, scanner_guard
 
 PLUGIN = Path(__file__).with_name("_epsonds_lead_trial_v1.so")
 DETAIL = card_driver.Options(detail=True)
@@ -67,7 +67,7 @@ def _same_window(driver: dict) -> bool:
 
 
 def reference(library: Path, session: str = "", *, run: str = "") -> tuple[dict, str]:
-    history = calibration.history(library, session)
+    history = calibration.history(library, session, include_references=True)
     for report in reversed(history["runs"]):
         if run and report["id"] != run:
             continue
@@ -149,6 +149,7 @@ def _capture(lib, handle, folder: Path):
     if settings.get("resolution") != 600 or settings.get("adf-crp") or settings.get("adf-skew"):
         raise RuntimeError("Unconfirmed resolution or scanner edits")
     receipt = card_driver.prepare(lib, handle, MODE, settings, options=DETAIL)
+    sane_client._verify_profile(lib, handle, options, "ADF Duplex", "Color", 600)
     requested = time.monotonic()
     code = lib.sane_start(handle)
     started = time.monotonic()
@@ -176,7 +177,7 @@ def _journal(path: Path, data: dict):
         os.close(directory)
 
 
-def restore(pending: Path):
+def restore(pending: Path, *, confirmed: bool = False):
     """Read again before restoring. A lost reply is not evidence that a change failed."""
     data = json.loads(pending.read_text())
     if (data.get("original") != list(ZERO) or data.get("trial") not in (list(SHIFT), list(LEGACY_SHIFT))
@@ -186,6 +187,8 @@ def restore(pending: Path):
     folder = pending.parent / data["id"]
     if folder.is_symlink() or not folder.is_dir():
         raise RuntimeError("Unexpected recovery folder")
+    if confirmed is not True:
+        raise RuntimeError("Confirm this restoration separately before contacting the scanner.")
     # A second Ctrl+C must not interrupt a restore already in progress. Recovery
     # uses only fresh readings and never replays a failed write to a channel.
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
@@ -232,12 +235,14 @@ def _run(root: Path, pending: Path, baseline: dict, scanner_id: str) -> dict:
                 raise RuntimeError("Missing duplex, overscan, paper end or JPEG 100 support")
             _journal(pending, {"id": run, "reference": baseline["id"], "device": device, "scanner_id": scanner_id,
                                "original": list(current), "trial": list(SHIFT)})
+            scanner_guard.trial_pending(pending)
             armed = True
             outcome = lib.sane_epsonds_trial_move_v2(handle, False, SHIFT[0])
             if outcome in (NO_WRITE, NOT_READY):
                 # A concurrent adjustment observed at the last check is not ours to undo.
                 armed = False
                 pending.replace(folder / "untouched.json")
+                scanner_guard.trial_finished(pending)
                 if outcome == NOT_READY:
                     raise RuntimeError("Live feeder status did not confirm readiness. No adjustment or scan started.")
                 raise RuntimeError("The final position check failed before any adjustment. No scan started.")
@@ -249,7 +254,8 @@ def _run(root: Path, pending: Path, baseline: dict, scanner_id: str) -> dict:
             report["scan_seconds"] = _capture(lib, handle, folder)
     finally:
         if armed:
-            restore(pending)
+            restore(pending, confirmed=True)
+            scanner_guard.trial_finished(pending)
     return report
 
 
@@ -266,7 +272,46 @@ def _textured_start(path: Path) -> bool:
         return card_driver.textured_rows(page.crop((0, 0, page.width, TARGET_ROWS + 1)))
 
 
-def _analyse(folder: Path, report: dict, baseline: dict, scanner_id: str) -> dict:
+def _review(folder: Path, stage: Path, report: dict, baseline: dict, driver: dict) -> dict:
+    """Export the original frames for inspection without changing a scored result."""
+    dest = folder / "frame-review"
+    if dest.exists() or dest.is_symlink():
+        raise ValueError(f"Review output already exists. Left unchanged: {dest}")
+    frames = stage / "frames"
+    frames.mkdir()
+    manual = epson_trial.review_frames(folder, frames, report["trial_top_codes"], driver)
+    faces = calibration.analyse_pair(frames, 600)
+    match = calibration._match(baseline["pages"], faces)
+    if (not match or match[1] not in ([False, False], [True, True])
+            or not all(calibration._distinct(p) for p in faces)
+            or calibration._match(baseline["pages"], faces[::-1])):
+        raise ValueError("Both faces must identify the same card and feed direction")
+    if not all(p["status"] == "clear" and p.get("corners") == 4 and p.get("size") == "standard"
+               and p["feed"] == "short" and p["raw"]["tight_px"] >= TARGET_ROWS
+               and _textured_start(frames / f"page_{p['number']:04d}.tif") for p in faces):
+        raise ValueError("Full frames did not confirm clear edges and eight corners")
+
+    # Only the two TIFFs belong in an import folder. Publish together after
+    # measuring both, never by linking to the original scanner files.
+    export = stage / "export"
+    pages = export / "pages"
+    pages.mkdir(parents=True)
+    for n in (1, 2):
+        source = frames / f"page_{n:04d}.tif"
+        source.rename(pages / source.name)
+    summary = {"review_only": True, "trial": folder.name, "reference": baseline["id"],
+               "requested_edge": report["edge"], "observed_edge": "B" if match[1][0] else "A",
+               "original_tiff_rows": [p["received_lines"] for p in driver["pages"]],
+               "paper_end_rows": [p["expected_lines"] for p in driver["pages"]],
+               "full_frame_rows": WINDOW[3], "manual_channels": manual,
+               "target_rows": TARGET_ROWS, "captured": _margins({"pages": faces}),
+               "notice": "Inspect both full frames before import. The official calibration verdict is unchanged."}
+    (export / "review.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
+    export.rename(dest)
+    return {**summary, "folder": str(dest / "pages")}
+
+
+def _analyse(folder: Path, report: dict, baseline: dict, scanner_id: str, *, review: bool = False) -> dict:
     """Finish a verified pass, including one restored later. No scanner access."""
     if any((folder / name).is_symlink() for name in ("restored.json", "sane.json", "report.json")):
         raise ValueError("Invalid trial record path")
@@ -287,6 +332,8 @@ def _analyse(folder: Path, report: dict, baseline: dict, scanner_id: str) -> dic
     # Stage all derived files first. Never use a partial or mismatched pair to overwrite a completed result.
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         stage = Path(tmp)
+        if review:
+            return _review(folder, stage, report, baseline, driver)
         pages = epson_trial.stage_pages(folder, stage, codes, driver)
         result = calibration.analyse_run(stage, report, pages, [baseline])
         issues = result["issues"].copy()
@@ -305,7 +352,7 @@ def _analyse(folder: Path, report: dict, baseline: dict, scanner_id: str) -> dic
         return summary
 
 
-def _saved_trial(library: Path, folder: Path) -> dict:
+def _saved_trial(library: Path, folder: Path, *, review: bool = False) -> dict:
     if (folder.is_symlink()
             or (folder / "request.json").is_symlink() or not (folder / "restored.json").is_file()):
         raise ValueError("Choose a restored trial by its run ID")
@@ -316,10 +363,12 @@ def _saved_trial(library: Path, folder: Path) -> dict:
         saved = json.loads(previous.read_text())
         if "scan_seconds" in saved:
             report["scan_seconds"] = saved["scan_seconds"]
-    return _analyse(folder, report, baseline, scanner_id)
+    return _analyse(folder, report, baseline, scanner_id, review=review)
 
 
-def execute(library: Path, action: str, session: str = "", *, run: str = "") -> dict:
+def execute(library: Path, action: str, session: str = "", *, run: str = "",
+            confirm_device_adjustment: int | None = None, confirm_loose: bool = False,
+            confirm_restore: bool = False) -> dict:
     root = calibration._root(library) / "lead-trials"
     pending = root / "pending.json"
     if root.is_symlink() or pending.is_symlink() or (root / "trial.lock").is_symlink():
@@ -329,40 +378,64 @@ def execute(library: Path, action: str, session: str = "", *, run: str = "") -> 
         return {"action": "offline", "reference": baseline["id"], "recovery_pending": pending.exists(),
                 "trial_top_codes": list(SHIFT),
                 "target_mm": capture.EXTRACT_SURROUND_MM, "target_rows": TARGET_ROWS, "baseline": _margins(baseline)}
-    if action not in ("one-card-trial", "restore", "analyse"):
+    if action not in ("one-card-trial", "restore", "analyse", "review"):
         raise ValueError("Unknown FF-680W trial action")
     root.mkdir(mode=0o700, exist_ok=True)
-    with (root / "trial.lock").open("a") as lock:
+    transport = (scanner_guard.session(recovery=pending if action == "restore" else None)
+                 if action in ("one-card-trial", "restore") else nullcontext())
+    with transport, (root / "trial.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == "restore":
             if not pending.is_file():
+                if confirm_restore is True and scanner_guard.completed_trial(pending):
+                    scanner_guard.trial_finished(pending)
+                    return {"action": "archived receipt confirmed", "device_contacted": False}
                 raise RuntimeError("No pending recovery. Scanner left untouched.")
-            restore(pending)
+            if confirm_restore is True:
+                scanner_guard.trial_pending(pending)
+            restore(pending, confirmed=confirm_restore)
+            scanner_guard.trial_finished(pending)
             return {"verified_top_codes": list(ZERO)}
         if pending.exists():
             raise RuntimeError("Restore the pending trial before another feed or analysis")
-        if action == "analyse":
+        if action in ("analyse", "review"):
             if not calibration.ID.fullmatch(run):
                 raise ValueError("Choose a restored trial by its run ID")
-            return _saved_trial(library, root / run)
+            return _saved_trial(library, root / run, review=action == "review")
+        if (type(confirm_device_adjustment) is not int or confirm_device_adjustment != SHIFT[0]
+                or confirm_loose is not True):
+            raise RuntimeError("Confirm this adjustment and the new loose-card load separately. No feed started.")
         baseline, scanner_id = reference(library, session)
-        report = _run(root, pending, baseline, scanner_id)
+        scanner_guard.claim_launch()
+        try:
+            report = _run(root, pending, baseline, scanner_id)
+        finally:
+            if pending.exists() or pending.is_symlink():
+                scanner_guard.trial_pending(pending)
         return _analyse(root / report["id"], report, baseline, scanner_id)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--library", type=Path, required=True, help="Folder containing the calibration directory")
     parser.add_argument("--session", default="", help="Saved calibration session, defaults to the most recent")
-    parser.add_argument("action", nargs="?", default="plan", choices=("plan", "one-card-trial", "restore", "analyse"))
-    parser.add_argument("--run", default="", help="ID of a restored trial to analyse offline")
+    parser.add_argument("action", nargs="?", default="plan",
+                        choices=("plan", "one-card-trial", "restore", "analyse", "review"))
+    parser.add_argument("--run", default="", help="ID of a restored trial to analyse or review offline")
     parser.add_argument("--confirm-device-adjustment", type=int, choices=[SHIFT[0]],
                         help="Confirm the temporary top code for both channels and restore after one card")
+    parser.add_argument("--confirm-loose", action="store_true",
+                        help="Confirm one inexpensive, undamaged, flat, loose uncoated paper card is ready")
+    parser.add_argument("--confirm-restore", action="store_true", help="Approve only the pending restoration")
     args = parser.parse_args(argv)
-    if bool(args.run) != (args.action == "analyse"):
-        parser.error("Only analyse requires --run")
+    if bool(args.run) != (args.action in ("analyse", "review")):
+        parser.error("Only analyse and review require --run")
     if (args.confirm_device_adjustment is not None) != (args.action == "one-card-trial"):
         parser.error("Only one-card-trial requires --confirm-device-adjustment")
+    if args.confirm_loose != (args.action == "one-card-trial"):
+        parser.error("Only one-card-trial requires fresh --confirm-loose confirmation")
+    if args.confirm_restore != (args.action == "restore"):
+        parser.error("Only restore requires separate --confirm-restore approval")
 
     def interrupt(*_):
         raise KeyboardInterrupt
@@ -371,7 +444,9 @@ def main(argv=None):
         signal.signal(sig, interrupt)
     os.umask(0o077)
     try:
-        print(json.dumps(execute(args.library, args.action, args.session, run=args.run), indent=2))
+        print(json.dumps(execute(args.library, args.action, args.session, run=args.run,
+                                 confirm_device_adjustment=args.confirm_device_adjustment,
+                                 confirm_loose=args.confirm_loose, confirm_restore=args.confirm_restore), indent=2))
     except (KeyboardInterrupt, OSError, ValueError, KeyError, TypeError, RuntimeError,
             AttributeError, capture.CaptureError) as error:
         message = str(error) or "Trial interrupted"

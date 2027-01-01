@@ -45,8 +45,9 @@ def sample(tmp_path, monkeypatch):
             Image.new("RGB", (100, 130), (60 * n, channel, 5)).save(tmp_path / r[f])
 
     def measure(library, row):
-        return {"centering_worst": "51", "condition_grade": "8", "feed_edge_ceilings": "[]",
-                "corners_seen": "3" if row["card_id"] == "id1" else "4", "back_corners_seen": "4"}
+        return {"centering_worst": "51", "condition_grade": "8",
+                "feed_edge_ceilings": "[8]" if row["card_id"] == "id1" else "[]",
+                "corners_seen": "4", "back_corners_seen": "4"}
 
     monkeypatch.setattr(gc.app_cards, "measured_row", measure)
     return rows

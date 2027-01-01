@@ -14,13 +14,19 @@ struct GradingDraftView: View {
     private var offline: Bool { !store.connectionStatus.isOnline }
 
     var body: some View {
+        let selection = plan.ids.isEmpty ? plan.proposed : plan.ids
+        let draftIssue = store.gradingBlockReason(for: .queue(selection), proposed: [])
+        let disputed = draftIssue != nil
         SectionCard(padding: 16) {
             Text("Submission draft").font(.heading)
             GradeFacts([("Budget", gradeCash(plan.budget)), ("Total cost", gradeCash(plan.total)),
                         ((plan.remaining ?? 0) < 0 ? "Over budget" : "Remaining", gradeCash(plan.remaining.map(abs))),
-                        ("Est. vs. raw", gradeCash(plan.gain, signed: true))])
+                        ("Est. vs. raw", gradeCash(disputed ? nil : plan.gain, signed: true))])
             Text("\(plan.ids.count) × \(gradeCash(data.fee)) grading fee · \(gradeCash(plan.shipping)) shipping · \(gradeCash(plan.insurance)) insurance")
                 .font(.reading).foregroundStyle(AppColors.muted)
+            if let draftIssue {
+                NoticeBanner(text: draftIssue, tone: .warn)
+            }
             costs
         }
         if plan.ids.isEmpty { suggestions }
@@ -29,10 +35,10 @@ struct GradingDraftView: View {
             Button("PSA queue", action: queue).buttonStyle(.tonal)
             if !plan.ids.isEmpty {
                 Button("Review queue changes", action: confirm)
-                    .buttonStyle(.primary).disabled(!plan.canQueue || dirty || offline)
+                    .buttonStyle(.primary).disabled(!plan.canQueue || dirty || offline || disputed)
             } else if !plan.proposed.isEmpty {
                 Button("Use \(plan.proposed.count) suggested") { request(.propose) }
-                    .buttonStyle(.primary).disabled(dirty || offline)
+                    .buttonStyle(.primary).disabled(dirty || offline || disputed)
             }
             Button("Choose cards", action: choose).buttonStyle(.tonal)
         }
@@ -128,10 +134,10 @@ struct GradingReturnsView: View {
 
     var body: some View {
         SectionCard(padding: 16) {
-            Text("PSA returns").font(.heading)
+            Text("Historical PSA returns").font(.heading)
             GradeFacts([("Returned", results.comparisons.count.formatted()), ("AI exact", results.exact.formatted()),
                         ("AI too high", results.high.formatted()), ("AI too low", results.low.formatted())])
-            Text("Compare the returned grade with the prediction saved when you logged that copy as submitted.")
+            Text("These comparisons belong to the original submissions. The current card or scans may have changed.")
                 .font(.reading).foregroundStyle(AppColors.muted)
             if results.comparisons.isEmpty {
                 Text("No returns yet. Open a card’s PSA history to log its submission and eventual grade.")
@@ -153,7 +159,7 @@ struct GradingReturnsView: View {
                         result.cardID].filter { !$0.isEmpty }.joined(separator: " · ")
             let estimate = result.predicted.map { "AI \($0)" } ?? "No saved estimate"
             let difference = result.difference.map { "Difference " + ($0 > 0 ? "+" : "") + $0.formatted() } ?? ""
-            let note = [result.date, result.model, estimate, "PSA " + result.actual, difference]
+            let note = [result.date, result.model, estimate, "Historical PSA grade " + result.actual, difference]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
             SectionCard(padding: 14) {
                 OrganizerLink(symbol: "clock.arrow.circlepath", title: name, subtitle: note) {

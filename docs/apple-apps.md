@@ -20,15 +20,31 @@ A native multiplatform SwiftUI client for **macOS 14+** and **iOS / iPadOS 17+**
 
 ## Mac App (`CardAtlas.app`)
 
-Build and launch the standalone release bundle from the repository root:
+Build the standalone app from the repository root. A normal launch can connect to the saved server or the default NAS. For local reading without that first connection, start with the Mac reader instructions below.
 
 ```bash
 ./apple/scripts/build_macos_app.sh
-open apple/build/CardAtlas.app
 ```
 
 > [!TIP]
 > `build_macos_app.sh` ad-hoc signs the bundle locally (`codesign --sign -`). If macOS prompts on first launch, right-click `CardAtlas.app` → **Open**. After building, run `git status` and make sure no `xcuserdata/` files are staged or committed. Never run `apple/scripts/generate_xcodeproj.py`—add new Swift files directly to `apple/CardGrading.xcodeproj/project.pbxproj` to preserve signing and Xcode settings.
+
+### Read and price saved pairs on one Mac
+
+Use a stopped, independent library copy with the local guides for a rehearsal. Keep the normal app closed. If it is already running, finish any jobs first. The Python program and the Apple Vision helper must come from the same checkout.
+
+```bash
+swift build --package-path apple -c release --product CardAtlasReader
+open apple/build/CardAtlas.app --args --setup-mac-reader
+```
+
+This setup launch selects **This Mac** and saves **Mac reader only for local starts**. It waits for you to start the server. If you are already in a normal session, selecting the reader option in **Tools → Server** changes the next local start. It leaves the current session connected. Selecting **This Mac** with that option on gives you time to choose the folder and program.
+
+1. In **Tools → Server**, choose the **Library folder**. For **Server program**, enter the full path to this checkout’s `.venv/bin/card-grading-app`. Check both paths before starting. Use a separate folder for rehearsals. Do not point a second process at an active library.
+2. Choose **Start Mac reader server**. An occupied port will block this start. Leave the other service alone. Wait for **Mac reader mode confirmed** and the online indicator, then check the library and box. This mode binds the child to this Mac and suppresses sharing, external models, automatic model jobs and price downloads. The saved library settings are preserved. It still allows local work, including the separate feeder workflow.
+3. Choose **Identify cards**. Review both sides, then choose **Read & price this card on Mac** or the count of unread pairs for the selected box. Each request covers at most 500 eligible pairs. This reads saved files with the release helper and looks up supported matches in the local guide. It does not feed paper. The on-device suggestions and corrections are separate actions.
+4. Check held pairs and missing prices. Verify the printed number, season, set, variant and subject. Identical printings can be separate physical copies. If the queue changed, refresh before making a new selection. After an interruption, check **Jobs** and the saved rows before selecting the remaining unread pairs.
+5. Finish or stop active jobs in **Jobs** before stopping the owned server. When you want the usual sharing and model settings again, turn off **Mac reader only for local starts** and check the folder and settings before a regular local start.
 
 ### Connecting & Adding Cards on Mac
 
@@ -37,7 +53,8 @@ open apple/build/CardAtlas.app
 - **Single photos:** Open **Add cards → Add from a card photo**, inspect the card in Card Show Mode, and select **Add to Library**. Dropping a single image never pulls in the rest of its folder.
 - **Folder imports:** Choose or drop one folder, verify the path and pairing order, and confirm. When sending a Mac folder to a remote server, update the server first—the Mac app transmits scanner files along with their pairing order so the server can detect skipped sides and apply calibrated physical dimensions when DPI is reliable.
 - **Rescans:** Opening photo or folder import from a prepared rescan keeps the chosen target physical copy attached.
-- **Feeder scanning:** **Add cards** also drives a connected duplex feeder directly when using a local or scanner-connected server.
+- For sleeves, plastic holders and other protected cards use non-feeding photography or protected image import. Never put them through rollers. Keep the protection marked so the plastic boundary is excluded from automated paper grading.
+- For eligible loose paper, follow [controlled intake and recovery](controlled-intake.md). Every physical pass requires a fresh confirmation. Account for the stack and inspect the originals before deciding whether another pass is justified.
 
 ---
 

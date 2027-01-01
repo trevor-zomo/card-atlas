@@ -9,7 +9,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageStat
 
 from card_grading import capture, card_driver, rgb, scans
 
@@ -27,6 +27,11 @@ def crosses_paper_end(image: Image.Image, end: int) -> bool:
     if (image.mode != "RGB" or image.size != tuple(WINDOW[2:]) or end < image.height // 2
             or not card_driver._backing_after_end(image, stop)):
         return False
+    return _single_crossing(image, end)
+
+
+def _single_crossing(image: Image.Image, end: int) -> bool:
+    stop = end + ADVANCE_ROWS
     # An earlier optical start can move the card through the marker while
     # the marker stays fixed. No fill or repeated JPEG block may pad the join.
     depth = round(DPI * capture.TIP_SPAN_MM / 25.4)
@@ -56,19 +61,65 @@ def crosses_paper_end(image: Image.Image, end: int) -> bool:
                 and x + width <= right[0] + depth)
 
 
-def stage_pages(folder: Path, stage: Path, codes: list[int], driver: dict) -> list[Path]:
-    """Use verified JPEG data only. Never shrink a page or edit an original transfer."""
+def _persistent_line(image: Image.Image, x: int, start: int) -> bool:
+    """Distinguish a fixed dark column from a short patch in the paper shadow."""
+    radius = round(DPI * capture.TIP_DEPTH_MM / 25.4)
+    rows = round(DPI * capture.TIP_SPAN_MM / 25.4)
+    strip = np.asarray(image.crop((x - radius, start, x + radius + 1, image.height)).convert("L"))
+    # Compare to the darker flank so the edge of a wide band cannot
+    # establish a line. The shadow can change both flanks together.
+    flank = np.minimum(np.median(strip[:, :radius], axis=1), np.median(strip[:, radius + 1:], axis=1))
+    contrast = np.median(np.lib.stride_tricks.sliding_window_view(flank - strip[:, radius], rows), axis=1)
+    # Use the same eight-level tolerance as the backing rail comparison.
+    return bool(contrast.min() > 8 and np.ptp(contrast) <= 8)
+
+
+def _review_streak(image: Image.Image, end: int) -> bool:
+    """For manual review only, localize a dark mark beyond a verified card crossing.
+
+    A narrow streak can trip the extrema check in the first millimetre.
+    A longer one must stay in one column, including through the clean
+    second half of the backing. Never erase the mark.
+    """
+    stop = end + ADVANCE_ROWS
+    if image.mode != "RGB" or image.size != tuple(WINDOW[2:]) or end < image.height // 2:
+        return False
+    limit = stop + round(DPI / 25.4)
+    extended = not card_driver._backing_after_end(image, limit)
+    if extended:
+        halfway = (stop + image.height) // 2
+        if halfway <= limit or not card_driver._backing_after_end(image, halfway):
+            return False
+        limit = halfway
+    width = image.width // 50
+    rails = np.array([ImageStat.Stat(image.crop((x, 0, x + width, stop))).median
+                      for x in (0, image.width - width)])
+    band = rgb.pixels(image.crop((0, stop, image.width, limit)))
+    mask = rgb.outside_mask(band, rails[0], capture.BACKING_MIN_CONTRAST)
+    mask |= rgb.outside_mask(band, rails[1], capture.BACKING_MIN_CONTRAST)
+    x, y, span, _ = cv2.boundingRect(mask)
+    if not 0 < span < 3 or x < width or x + span > image.width - width or band.max() >= 250:
+        return False
+    marks = band[mask != 0]
+    if (marks.min() < capture.FEEDER_BACKING_MIN or (marks >= rails.min(axis=0)).any()
+            or np.ptp(marks, axis=1).max() > 28):
+        return False
+    if extended and (y != 0 or span != 1 or not _persistent_line(image, x, stop)):
+        return False
+    return _single_crossing(image, end)
+
+
+def _verified_frames(folder: Path, codes: list[int], driver: dict):
+    """Keep the two decoded originals open one at a time, after checking their receipts and saved pixels."""
     expected = {f"page_{n:04d}.{ext}" for n in (1, 2) for ext in ("jpg", "tif")}
     if {p.name for p in folder.glob("page_*") if p.suffix in (".jpg", ".tif")} != expected:
         raise ValueError("Expected exactly one saved trial pair")
-    pages = []
     for number, page in enumerate(driver["pages"], 1):
         source = folder / f"page_{number:04d}.tif"
         jpeg = source.with_suffix(".jpg")
         if (source.is_symlink() or jpeg.is_symlink() or not source.is_file() or not jpeg.is_file()
                 or jpeg.stat().st_size != page["bytes"] or not 0 < page["bytes"] <= card_driver.MAX_BYTES):
             raise ValueError("Missing or changed trial images")
-        target = stage / source.name
         end = page["expected_lines"]
         with Image.open(jpeg, formats=["JPEG"]) as image, Image.open(source, formats=["TIFF"]) as saved:
             if (image.mode != "RGB" or image.size != tuple(WINDOW[2:])
@@ -84,14 +135,39 @@ def stage_pages(folder: Path, stage: Path, codes: list[int], driver: dict) -> li
                         and crosses_paper_end(image, end))
             if saved.height > end and not crossing and not card_driver._backing_after_end(image, end):
                 raise ValueError("Unverified trial rows beyond the paper end")
-            if crossing:
-                page.update(received_lines=image.height, card_crosses_paper_end=True,
-                            initial_lines=end, backing_checked_from=end + ADVANCE_ROWS)
-            if crossing and saved.height == end:
-                image.save(target, format="TIFF", compression="raw", dpi=(DPI, DPI))
-            else:
-                # Calibration only reads pages. Keep intact originals byte for byte.
-                os.link(source, target)
+            yield source, image, page, crossing
+
+
+def review_frames(folder: Path, frames: Path, codes: list[int], driver: dict) -> list[int]:
+    """Write independent copies to scratch space. Return channels that need manual review."""
+    if tuple(codes) != EARLY_CODES:
+        raise ValueError("Only an earlier-start trial can be reviewed in full frame")
+    manual = []
+    for n, (source, image, page, crossing) in enumerate(_verified_frames(folder, codes, driver), 1):
+        if page["received_lines"] < image.height and not crossing:
+            if not _review_streak(image, page["expected_lines"]):
+                raise ValueError("Could not verify the full frame for manual review")
+            manual.append(n)
+        with (frames / source.name).open("xb") as out:
+            image.save(out, format="TIFF", compression="raw", dpi=(DPI, DPI))
+    return manual
+
+
+def stage_pages(folder: Path, stage: Path, codes: list[int], driver: dict) -> list[Path]:
+    """Use verified JPEG data only. Never shrink a page or edit an original transfer."""
+    pages = []
+    for source, image, page, crossing in _verified_frames(folder, codes, driver):
+        target = stage / source.name
+        end = page["expected_lines"]
+        expand = crossing and page["received_lines"] == end
+        if crossing:
+            page.update(received_lines=image.height, card_crosses_paper_end=True,
+                        initial_lines=end, backing_checked_from=end + ADVANCE_ROWS)
+        if expand:
+            image.save(target, format="TIFF", compression="raw", dpi=(DPI, DPI))
+        else:
+            # Calibration only reads pages. Keep intact originals byte for byte.
+            os.link(source, target)
         pages.append(target)
     (stage / "sane.json").write_text(json.dumps(driver, indent=2))
     return pages

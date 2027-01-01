@@ -12,6 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from PIL import Image
 
+from synthetic_surround import scanner_surround
+
 cv2 = pytest.importorskip("cv2")
 
 from card_grading import app, capture, grader, rgb  # noqa: E402
@@ -155,6 +157,36 @@ def test_expected_value_distinguishes_lower_grade_sales_from_fallbacks():
     assert (ev["expected_value"], ev["expected_net"], ev["p_covered"]) == (11, 2, 1)
     ev = grader.expected_grading_ev({2: .25, 3: .75}, row, fee=5)
     assert ev["expected_value"] == 8.50 and ev["p_covered"] == .75
+    assert ev["fully_quoted"] is False
+
+
+@pytest.mark.parametrize("tail", [.0005, .0004, .00001, 1e-10])
+def test_unpriced_tail_survives_storage_and_cannot_borrow_a_zero_weight_grade(tail):
+    model = {8: 1 - tail, 10: tail}
+    stored = grader.parse_probs(grader.format_probs(model))
+    assert stored[10] == tail
+    row = {"price_ungraded": "10.00", "price_psa8": "34.00", "price_psa9": "5000.00"}
+    partial = grader.expected_grading_ev(stored, row, fee=25)
+    assert partial["fully_quoted"] is False and partial["p_covered"] == pytest.approx(1 - tail)
+    complete = grader.expected_grading_ev(stored, row | {"price_psa10": "100"}, fee=25)
+    assert complete["fully_quoted"] is True and complete["p_covered"] == 1 and complete["expected_net"] < 0
+
+
+@pytest.mark.parametrize("p", [.9995, .9998, 1.0])
+def test_complete_rounded_mass_always_reports_the_actual_sale(p):
+    row = {"price_ungraded": "10", "price_psa8": "150"}
+    ev = grader.expected_grading_ev({8: p}, row, fee=25)
+    assert ev["fully_quoted"] and ev["p_covered"] == ev["p_profitable"] == ev["p_8_plus"] == 1
+    assert ev["expected_value"] == 150 and ev["expected_net"] == 115
+
+
+def test_normalized_sale_and_grade_fee_round_half_cents_independently():
+    row = {"price_ungraded": "10.00", "price_psa8": "100", "price_psa9": "100.01"}
+    ev = grader.expected_grading_ev({8: .5002, 9: .5002}, row, fee=25.005)
+    assert ev["expected_value"] == 100.01 and ev["fee"] == 25.01 and ev["expected_net"] == 65
+    assert ev["p_9_plus"] == .5 and ev["fully_quoted"] is True
+    for invalid in ({8: .999}, {8: True}, {8: .5, 11: .5}, {7: 0.5, 8: float("nan")}):
+        assert grader.expected_grading_ev(invalid, row) is None
 
 
 def test_grader_client_transport_downscaling_and_errors(tmp_path):
@@ -211,8 +243,14 @@ def test_app_endpoints_settings_and_batch_ai_grade(tmp_path, serve_library):
     scans = tmp_path / "scans"
     scans.mkdir()
     for i in range(1, 4):
-        _make_scan(scans / f"c{i}.jpg", size=(1800, 1260))
-        _make_scan(scans / f"c{i}_b.jpg", size=(1800, 1260))
+        # This test needs usable, distinct faces. A duplicate solid page now correctly
+        # stops before contacting the remote grader, including for direct requests.
+        for suffix, color in (("", (35, 90, 155)), ("_b", (168, 102, 37))):
+            card = Image.new("RGB", (1800, 1260), (239, 231, 215))
+            card.paste(color, (65, 70, 1700, 1190))
+            card.paste((28, 31, 35), (110, 120, 1000 + 40 * i, 225))
+            page = scanner_surround(card, 32, f"{i}{suffix}")
+            page.save(scans / f"c{i}{suffix}.jpg", quality=98, dpi=(600, 600))
     library = tmp_path / "library"
     capture.import_folder(scans, library, "box01")
     app.save_settings(library, {"auto": False, "notify": False})
@@ -238,6 +276,13 @@ def test_app_endpoints_settings_and_batch_ai_grade(tmp_path, serve_library):
         status, updated_settings = _call(base + "/api/settings", {"grader_url": gurl + "/"})
         assert status == 200
         assert updated_settings["grader_url"] == gurl
+
+        # Unassessed pages must be checked locally before either model route can send them.
+        assert _call(base + "/api/card/box01-0001/ai_grade", {})[0] == 409
+        assert not gstate.requests
+        for i in range(1, 4):
+            status, measured = _call(base + f"/api/card/box01-000{i}/measure", {})
+            assert status == 200 and not measured["grade_review"]["ai_paused"]
 
         # Give box01-0001 prices and single-card AI grade it
         status, _ = _call(
@@ -320,7 +365,9 @@ def test_offline_preparation_respects_exif_and_non_rgb_without_rewriting(tmp_pat
     exif[274] = 6
     image.save(front, exif=exif)
     original = front.read_bytes()
-    payload = grader.prepare_grade_images(front, tmp_path / "missing.jpg", release_views=release)
+    with pytest.raises(grader.ScanPreparationError, match="missing.jpg"):
+        grader.prepare_grade_images(front, tmp_path / "missing.jpg", release_views=release)
+    payload = grader.prepare_grade_images(front, release_views=release)
     assert "back_b64" not in payload
     assert ("corners_b64" in payload) is release
     with Image.open(io.BytesIO(base64.b64decode(payload["front_b64"]))) as view:

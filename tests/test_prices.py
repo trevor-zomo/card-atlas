@@ -94,7 +94,11 @@ def test_two_matching_faces_require_the_full_player_even_without_a_code(code):
     assert result["price_ungraded"] == "4.56" and result["price_note"] == ""
     # Unrelated old readings are no reason to override the ordinary lookup rules.
     for stale in ({"read_number": "10"}, {"read_back": "DAVE FROST"}, {"player": "RICK JACKSON"}):
-        assert prices.guide_prices(row | stale, [wrong])["price_ungraded"] == "1.23"
+        # A coded full name still has to match. Without a code the ordinary number fallback remains.
+        result = prices.guide_prices(row | stale, [wrong])
+        expected = "" if code and "player" not in stale else "1.23"
+        assert result["price_ungraded"] == expected
+        assert prices.guide_prices(row | stale | {"player": "RICK JACKSON"}, [wrong])["price_ungraded"] == "1.23"
 
 
 def test_a_misread_card_number_does_not_get_another_cards_prices(tmp_path):

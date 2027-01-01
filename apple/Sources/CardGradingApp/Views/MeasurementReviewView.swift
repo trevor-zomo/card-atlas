@@ -28,7 +28,7 @@ private struct PreviewProgress: View {
                 .font(.note).foregroundStyle(AppColors.muted)
             if job.cancellable {
                 Button("Stop preview") {
-                    if store.jobs.work?.number == job.number { Task { await store.cancelJob(in: .work) } }
+                    Task { await store.cancelJob(in: .work, matching: job) }
                 }.buttonStyle(.tonal)
             }
         }
@@ -40,7 +40,7 @@ struct MeasurementPreviewView: View {
     let scope: MeasurementScope
     let navigate: (RescanPage) -> Void
     @State private var started = false
-    @State private var number: Int?
+    @State private var previewJob: JobStatus?
     @State private var message: String?
 
     var body: some View {
@@ -48,7 +48,7 @@ struct MeasurementPreviewView: View {
             if let message {
                 NoticeBanner(text: message, tone: .warn)
                 Button("Measurement history") { navigate(.history) }.buttonStyle(.tonal)
-            } else if let job = store.jobs.work, job.number == number {
+            } else if let previewJob, let job = store.jobs.work, job.sameRun(as: previewJob) {
                 PreviewProgress(job: job)
             } else {
                 ProgressView("Starting preview…")
@@ -60,13 +60,13 @@ struct MeasurementPreviewView: View {
             do {
                 let job = try await store.startMeasurementPreview(scope)
                 guard !Task.isCancelled else { return }
-                number = job.number
+                previewJob = job
                 finish(job)
             } catch { message = error.localizedDescription }
         }
         .onChange(of: store.jobs.work) { _, job in
-            guard let number else { return }
-            if let job, job.number == number { finish(job) }
+            guard let previewJob else { return }
+            if let job, job.sameRun(as: previewJob) { finish(job) }
             else { navigate(.history) }
         }
     }
@@ -184,6 +184,9 @@ struct MeasurementRunView: View {
             } message: { _ in
                 Text("Your own grades, prices and decisions stay the same.")
             }
+            .onChange(of: batch.flatMap { store.measurementDecisionIssue($0.action, cardIDs: $0.ids) }) { _, issue in
+                if let issue { batch = nil; failure = issue }
+            }
             if let failure { NoticeBanner(text: failure, tone: .alert) }
             if let message { NoticeBanner(text: message, tone: .good) }
             if let data, data.id == id {
@@ -196,6 +199,9 @@ struct MeasurementRunView: View {
 
     @ViewBuilder private func results(_ run: MeasurementRun) -> some View {
         let changes = run.changes ?? []
+        let held = Set(store.state.cards.filter {
+            $0.hasPositionConflict || $0.gradeReview?.action == "verify" || store.sharedImageIssue(for: $0) != nil
+        }.map(\.id))
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = changes.filter {
             (status == nil || $0.state == status) &&
@@ -214,11 +220,13 @@ struct MeasurementRunView: View {
         } else {
             if status == nil && search.isEmpty {
                 FlowLayout(spacing: 8) {
-                    if run.pending > 1 {
-                        Button("Apply \(run.pending) changes") { request(.apply, changes, .pending) }.buttonStyle(.primary)
+                    if run.pending > 1 && !changes.contains(where: { $0.state == .pending && held.contains($0.id) }) {
+                        if !changes.contains(where: { $0.state == .pending && !$0.canApply }) {
+                            Button("Apply \(run.pending) changes") { request(.apply, changes, .pending) }.buttonStyle(.primary)
+                        }
                         Button("Keep all current") { request(.dismiss, changes, .pending) }.buttonStyle(.tonal)
                     }
-                    if run.saved > 1 {
+                    if run.saved > 1 && !changes.contains(where: { $0.state == .saved && held.contains($0.id) }) {
                         Button("Undo \(run.saved) saved") { request(.undo, changes, .saved) }.buttonStyle(.tonal)
                     }
                 }.disabled(saving || !store.connectionStatus.isOnline)
@@ -252,23 +260,51 @@ struct MeasurementRunView: View {
                     Text(card?.rescanTitle ?? CardLogic.nice(change.player)).font(.item.weight(.semibold))
                     Text("\(change.cardID) · \(change.state.title)").font(.fine).foregroundStyle(AppColors.muted)
                     Text(change.limits).font(.item.weight(.semibold)).foregroundStyle(AppColors.accent)
-                    if !result.reason.isEmpty { Text(result.reason).font(.note) }
+                    if !result.reason.isEmpty { Text(FeederReview.displayAdvice(result.reason)).font(.note) }
                     Text(result.facts).font(.fine).foregroundStyle(AppColors.muted)
                     if !result.more.isEmpty {
                         DisclosureGroup(result.label) {
                             ForEach(result.more.indices, id: \.self) { index in
-                                Text(result.more[index]).font(.note)
+                                Text(FeederReview.displayAdvice(result.more[index])).font(.note)
                             }
                         }.font(.note)
                     }
                 }.fixedSize(horizontal: false, vertical: true)
             }
-            if change.state == .protected, let card, !CardLogic.isRescan(card) {
+            if let card, card.hasPositionConflict {
+                Button("Review feeder positions") { navigate(.pair(card.id)) }.buttonStyle(.tonal)
+            } else if let issue = card.flatMap({ store.sharedImageIssue(for: $0) }) ?? store.sharedImageIssue(for: change.cardID) {
+                NoticeBanner(text: issue, tone: .warn)
+                FlowLayout(spacing: 8) {
+                    if change.state == .pending {
+                        Button("Keep current") { request(.dismiss, [change], .pending) }.buttonStyle(.tonal)
+                    }
+                    if change.state == .saved {
+                        Button("Undo") { request(.undo, [change], .saved) }.buttonStyle(.tonal)
+                    }
+                }.disabled(saving || !store.connectionStatus.isOnline)
+            } else if let card, card.gradeReview?.action == "verify" {
+                NoticeBanner(text: "Compare both faces in Scan repair before applying measurements.", tone: .warn)
+                FlowLayout(spacing: 8) {
+                    if change.state == .pending {
+                        Button("Keep current") { request(.dismiss, [change], .pending) }.buttonStyle(.tonal)
+                    }
+                    if change.state == .saved {
+                        Button("Undo") { request(.undo, [change], .saved) }.buttonStyle(.tonal)
+                    }
+                }.disabled(saving || !store.connectionStatus.isOnline)
+            } else if change.state == .protected, let card, store.canPrepareRescan(card) {
                 Button("Prepare rescan") { prepare(card) }.buttonStyle(.tonal)
+                    .disabled(store.isScanLaneBusy)
             } else {
                 FlowLayout(spacing: 8) {
                     if change.state == .pending {
-                        Button("Apply") { request(.apply, [change], .pending) }.buttonStyle(.primary)
+                        if change.canApply {
+                            Button("Apply") { request(.apply, [change], .pending) }.buttonStyle(.primary)
+                        } else if change.keepOnly != true, let card, !CardLogic.isRescan(card),
+                                  store.canMeasureCard(card) {
+                            Button("Preview saved scans") { navigate(.preview(.card(card.id))) }.buttonStyle(.primary)
+                        }
                         Button("Keep current") { request(.dismiss, [change], .pending) }.buttonStyle(.tonal)
                     }
                     if change.state == .saved {
@@ -292,6 +328,9 @@ struct MeasurementRunView: View {
         failure = nil
         message = nil
         do {
+            if let issue = store.measurementDecisionIssue(decision.action, cardIDs: decision.ids) {
+                throw APIError.httpError(409, issue)
+            }
             _ = try await client.decideMeasurements(decision.action, runID: id, cardIDs: decision.ids)
             await store.refresh()
             await load()

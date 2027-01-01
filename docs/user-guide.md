@@ -7,6 +7,7 @@ This guide covers everyday collection workflows in the CardAtlas web app (and sh
 ## Contents
 
 - [Try One Card in a Browser](#try-one-card-in-a-browser)
+- [Cards in sleeves or holders](#cards-in-sleeves-or-holders)
 - [How the Two-Lane Pipeline Works](#how-the-two-lane-pipeline-works)
 - [Web App Views & Grading Desk](#web-app-views--grading-desk)
   - [Check a duplex batch](#check-a-duplex-batch)
@@ -18,6 +19,7 @@ This guide covers everyday collection workflows in the CardAtlas web app (and sh
 - [Guided Cleanup](#guided-cleanup)
 - [Scan Repair](#scan-repair)
 - [Pre-Add Quality Checks](#pre-add-quality-checks)
+  - [Recover a stopped or uncertain pass](#recover-a-stopped-or-uncertain-pass)
 - [Activity History, Conflicts & Recovery](#activity-history-conflicts--recovery)
 
 ---
@@ -29,7 +31,7 @@ This guide covers everyday collection workflows in the CardAtlas web app (and sh
    card-grading-app --library ./my_cards
    ```
 2. Keep the default box name **`box01`** or enter your own (for example, `1981-Fleer`). Box names must start with a letter or digit and may contain letters, digits, single dots, dashes, and underscores.
-3. Select **Photos** and choose a JPG or PNG of the card's front with all four edges and corners visible. Choose **Add back** to attach the reverse side. Each selected photo starts a separate card unless you enable **Pair fronts and backs**. Check the preview before saving.
+3. Select **Photos** and choose a JPG or PNG of the card's front with all four edges and corners visible. Choose **Add back** to attach the reverse side. Each selected photo starts a separate card unless you enable **Pair fronts and backs**. Check the preview before saving. Choose **Loose paper only** for verified uncovered paper. Use **Protected or unsure** for everything else.
 4. Select **Add 1 card**, then **Review import**. Select the card's picture to open it, inspect the scans and magnify a corner. Use **Add details** to enter player, year, maker, and card number by hand (**Edit** opens the same fields on an already-identified card). Changes save automatically when you leave each field.
 5. Find the card again in **Cards**. Use `#58` for an exact card number match, or combine queries like `Ryan #58`.
 
@@ -37,22 +39,31 @@ This guide covers everyday collection workflows in the CardAtlas web app (and sh
 > **Browser upload behavior & limits:**
 > - Photos stay in the browser until you choose to add them. The connected library validates the selection before saving; if a photo is flagged, replace that side or choose **Add anyway**.
 > - A single browser upload supports up to **40 cards** and **37 MB** of images.
-> - If the network drops mid-upload, retry the same selection in the same tab. The server tracks the upload ID to prevent duplicate cards. Closing or reloading the tab clears the pending selection.
+> - For a **photo upload** with a lost response, check the library first. If needed, retry the same selection in the same tab to reuse its upload ID. Closing or reloading the tab clears that selection. A feeder interruption requires [a different recovery check](#recover-a-stopped-or-uncertain-pass).
+
+---
+
+## Cards in sleeves or holders
+
+**Never put plastic or a protected card through the feeder.** This includes penny sleeves, top loaders, rigid or magnetic holders, slabs and other covers. Keep valuable, graded, thick, coated, damaged and uncertain stock out as well. Choose a photograph or existing image files. If protection hides the paper boundary, its visible rim cannot establish card condition.
+
+1. Open **Add cards** and choose **Photos** or **Folder**. Use a photo of each face or files you already have. Leave space around the whole holder so you can check the crop.
+2. On the web choose **Protected or unsure**. On Apple choose **Sleeve, holder or unsure**. This applies to the whole import. Include thin sleeves, reflections or tight crops where the edge is uncertain. Plastic may be invisible in a photo. Import verified uncovered paper separately using **Loose paper only** on the web or **Loose paper, no plastic** on Apple.
+3. Check the paired faces and add the cards. In **Cards**, filter by **Protected cards**. Compare the working crop with **Original front** or **Original back**. If the matching set is uncertain, choose **Review identity** and check the printed maker and number before confirming. You can check prices and record your own grade.
+4. For an existing card, open **Details** and choose **Mark as protected**. This clears automatic measurements and AI estimates. A later edit cannot recover source pixels that were never imported. On Apple devices use **Edit protection** or **Edit details → Image protection**.
+
+A protected image can hide wear or reflect a light that looks like damage. The app leaves it out of automatic grading, measurement comparisons and calibration results. It also keeps it separate from second looks. If both saved faces really show a loose card and detection was mistaken, choose **Confirm loose card** (Apple apps use **Loose card**). Removing the holder after taking the photo does not change what the saved image shows.
+
+Check protection again when processing saved files. If the library server lacks protection support, leave the files intact and update it before importing. Never turn protection off to unlock a feeder, grading or rescan action. For storage, batch behavior and command-line imports, see [Protected images](scanning-and-hardware.md#protected-images).
 
 ---
 
 ## How the Two-Lane Pipeline Works
 
-CardAtlas separates physical ingestion from slower analysis into two independent background lanes so scanning never waits on AI models:
+1. The **Scanner lane** handles a confirmed feeder pass, a folder import or a photo upload. Review prompts can hold the job before it adds cards. A finished job still needs a check against the physical load.
+2. The **Label & score lane** can measure eligible scans, read printed details, consult local guides and request an AI grade when the required evidence is available. Tools jobs also run here. Missing evidence, unavailable models or an uncertain match can leave individual steps unfinished.
 
-1. **Scanner lane (Intake):** *Scan feeder*, folder imports, and photo uploads crop and save cards into the library immediately. As soon as extraction finishes, the lane is free for the next stack.
-2. **Label & score lane (Background analysis):** Every waiting card is measured (centring, corners, borders), read by the vision model, matched against set checklists, priced locally, flagged if it should be set aside, and scored by the AI grader.
-   - Starts automatically when new cards arrive (controlled by the library-wide `auto` setting).
-   - Prioritizes the most recently scanned stack.
-   - Yields during AI grading (the slowest step) whenever a fresh stack arrives.
-   - Tools triggered from **Tools** also run sequentially in this lane.
-
-If a model server is unreachable, unread/ungraded cards remain queued and retry automatically (after 1 minute, then with exponential backoff, surviving restarts). Both the web UI and Apple apps display how many cards are waiting, what step they are waiting on, and why.
+If a model is unavailable, check the pending work and retry status. Automatic analysis retries never repeat a physical scan. If a price is missing, verify the identity and its entry in the local guide. Neither an unpriced card nor a delayed analysis job calls for refeeding.
 
 ---
 
@@ -62,24 +73,27 @@ The interface is organized around five primary views:
 
 | View | Purpose |
 | --- | --- |
-| **Home** | Resume a review or rescan, flip the featured card, check the latest import and find physical copies. Totals count each physical card once and show how many have prices. |
-| **Add cards** | Intake via **Photos**, **Scanner**, or **Folder** using the active box name. Also hosts **Scanner settings**, calibration, **Automatically identify and grade cards** toggle, and quick strips for **Recently added**, **Set aside**, **Closer look**, and failed scans ready to retry. |
+| **Home** | Resume a review or rescan, flip the featured card, check the latest import and find physical copies. Linked rescans count toward the original copy. Possible duplicates count separately until resolved. |
+| **Add cards** | Intake via **Photos**, **Scanner**, or **Folder** using the active box name. Also hosts **Scanner settings**, calibration, **Automatically identify and grade cards**, **Recently added**, **Set aside**, **Closer look**, and **Saved scans** for file recovery. |
 | **Cards** | Switch between **Fronts**, **Backs** and **Table**. Search by text or exact `#number`, filter by box, set, grade, condition, confidence or PSA status, select cards for bulk actions and export the PSA submission queue. |
 | **Sets** | Search by year or maker; sort by owned count, completion %, value, or year. Jump to **Cards**, **Duplicates**, **Check numbers** (entries outside the checklist), or **Missing** (filterable by player or exact number like `#58A`, with filtered copy/export). |
 | **Tools** | **Label & score** controls (**Measure**, **Read**, **Price**, **AI grade**), model server settings, Measurement history, Quick Review, Guided cleanup, Scan repair, Rescan Center, Grading center, and library settings. |
 
 ### Check a duplex batch
 
-1. Open **Cards**, choose the box and sort by **Scan order**. On a phone, open **Filters** to see those controls.
-2. Switch between **Fronts** and **Backs**. Each card keeps its place, and your filters and selections stay active. Open a back and use **Next** to walk through the stack.
-3. If a back is missing, choose **No back** above the gallery or **No back scan** in the filter menu. Switch to **Fronts** with that filter still on to find the physical cards that need another scan.
+For any physical pass, see [Controlled intake](controlled-intake.md) and [media limits](scanning-and-hardware.md#before-any-feeder-pass) first. The **FF-680W pilot** checks a selected count at 600 dpi duplex. **Standard** can run until the feeder is empty. Calibration creates separate test reports. Never switch modes to get around a blocked pass.
 
-Changing views leaves the image files and pairings untouched. If a back belongs to a different player, compare both cards with the originals before using [Scan Repair](#scan-repair).
+1. Keep the physical cards in order. Compare the input and output counts with **Latest import**, the job and **Saved scans**. For each duplex card expect two pages. A matching total alone cannot rule out a double feed, duplicate page or shifted back. Stop immediately for resistance, bending, jams, misfeeds, missing cards or new damage.
+2. In **Cards**, select the box and sort by **Scan order**. On a phone, open **Filters**. Compare **Fronts** and **Backs** with each physical copy from first to last. Use **No back** or **No back scan** to find missing sides. Check [Scan Repair](#scan-repair) before changing a pairing.
+3. Inspect both faces, all eight corner views, edge guides, backing and warnings. Compare the saved originals when a guide crosses artwork, a streak or a shadow. A corner count alone cannot establish a clear margin. Missing pixels, rotation fill and plastic provide no evidence of wear or soundness.
+4. Use **Tools → Rescan Center** for cards with unresolved evidence. First check existing files and the [recovery steps](#recover-a-stopped-or-uncertain-pass). For an eligible card that still needs a new pass, prepare the exact physical copy. A pilot **Second look** is one card. For a separately approved pass, keep the same face up and turn the card 180° flat so the opposite edge goes first. Confirm that exact load before transport. For unsuitable cards, use photos or files.
+
+Check both images, the physical copy and any distinguishing wear before linking. The same player, set and number can describe two copies. Leave an uncertain match open. Repeated views of one tip count once. Compare the proposed measurements with the saved ones before applying changes.
 
 ### Intake & Scoped Tool Notes
 
-- **Folder import** expects a path accessible on the computer hosting the library. Choose **Fronts only** for single-sided scans. `card.jpg` pairs with `card_b.jpg` (FastFoto exports) and `front1.jpg` with `back1.jpg`; otherwise files pair in filename order (`Scan.jpeg` before `Scan 1.jpeg`). A side whose other side is missing becomes a card of its own, to be looked at. Save HEIC and WebP pictures as JPEG first, in the same folder if you like: a folder that holds one without its JPEG adds nothing, because the pairs after a skipped file would be wrong.
-- When a page is missing from a folder that pairs in filename order, the cards from there on are marked for review. Two missing pages look much like a pile that was turned over and cannot always be told from it, so compare the number of files with the number of cards.
+- **Folder** in the web app expects a path on the library computer. Choose **Fronts only** for single-sided files. FastFoto names such as `card.jpg` and `card_b.jpg` pair together. Another option is `front1.jpg` and `back1.jpg`. Keep the original images and any scanner receipts together. For HEIC or WebP, prepare JPEG copies for import and keep the originals.
+- For alternating files, check the entire sequence against the physical order. Ambiguous names or gaps in numbered pages can block import. Missing sides in other layouts can still create incomplete or incorrect pairs even with an even file count. Never renumber a partial transfer to close a gap.
 - Turning off **Automatically identify and grade cards** still measures new scans while pausing automatic reading, pricing, and AI grading.
 - In **Tools → Label & score**, select a specific box before running **Run all steps**, a measurement preview, or a price lookup. **Look up prices** preserves hand-entered values; **Replace hand-entered prices too** asks for confirmation of the scope (**All boxes** applies to the entire library).
 
@@ -88,9 +102,9 @@ Changing views leaves the image files and pairings untouched. If a back belongs 
 Open a card from **Cards** to start on the face you picked. To work through a stack, filter and sort the gallery, then choose **Review** with the remaining count. The stack keeps that order and skips cards with a decision. Close and start again to resume. Once every card in the current view has a decision, **Review again** opens the whole selection.
 
 1. **Check the scans.** Use **Front**, **Back** or **Both**. Click any image for full resolution. In **Both**, the selected face determines which corners and rotation controls you see. A missing back shows the front without changing the preferred face for the next card. If the faces may belong to different cards, [check the pair](#scan-repair) before comparing grades and prices.
-2. **Read the result.** **Review** shows the AI estimate, the highest grade supported by the scan, and the raw value when available. Select **Why?** to see the confidence and evidence, with the limiting factors first. When a named corner sets the limit, select the explanation to open the correct face and magnify that tip. Turn guides off to check the actual paper.
+2. **Read the result.** **Review** can show a scan-based limit, an AI estimate and a raw value where available. Select **Why?** to see confidence and limiting evidence. If a corner sets the limit, select the explanation to magnify it. Turn guides off to check the paper. A visible flaw can limit a grade even when other sites are unknown. An estimate cannot certify a professional grade.
 3. **Check what the scanner saw.** Select **Outline** to trace detected edges, or **Inspect** for centering, findings and the [physical-edge inspector](inspection-and-diagnostics.md). A feed-edge label means that tip was excluded from measurement. Check both faces and the physical card before treating missing print as damage or a miscut. Centering pauses during cut review.
-4. **Compare passes.** The count for this image can differ from the saved result. For example, opposite feeds can each measure two tips and together cover all four. Use **Compare rescans** beside the corners to see separate readings for each scan. On small screens the button reads **Compare**. Select a corner row to enlarge both views together. Use **Turn right image** if the second scan needs a half turn. This changes only the comparison.
+4. **Compare passes.** Opposite feeds can each measure two tips on a face and together cover all four. A linked assessment may cover eight sites while AI grading stays paused because the pair sent to the model lacks full evidence. Use **Compare rescans** (or **Compare** on small screens) to see each reading. Select a corner row to enlarge both views. **Turn right image** changes only the comparison.
 5. **Check the cost.** Open **Prices** for the fee, break-even price and price by grade. **Set my grade** lets you try your judgment in place of the AI estimate. Clear your grade to use the estimate again. The scan limit alone never selects a sale price.
 6. **Make a decision.** **Evaluate** marks a card for another look, **PSA queue** adds it to your shortlist, and **Pass** records a decision to skip grading. **Clear** removes the decision. **Auto-next** starts on for a new review and off for ordinary browsing. Your selection is remembered. In a review it advances to the next undecided card after a successful save, returning to any you skipped. A failed save keeps the card open. Arrows browse the original order and the strip on wide screens lets you jump back. With Auto-next off, use **Next** beside the remaining count to find the next undecided card. **Done** closes a completed stack.
 
@@ -122,13 +136,15 @@ Open **Home** in a browser or **Discover** on Mac, iPhone, or iPad. Check the li
 
 ### Finish a Stack (Import Summary)
 
-1. After scanning or uploading cards, open **Latest import** (**All imports** opens earlier stacks, including separate scans into the same box). The summary updates live as measuring, reading, pricing, and AI grading complete—you can start reviewing immediately.
+On the web, **Captures** includes each pass. **Cards added** excludes linked rescans. **Identified**, **Priced**, **Held for review**, **Rescan needed**, **Protected** and **Scan artifacts** can overlap. Select a count to see the cards. A dash for artifacts means no findings have been reviewed. Compare the **Front** and **Back** rows. **Missing** means zero to three measured corners, and **Unknown** means no saved count. Protected cards are excluded from those rows. Check **Incomplete backing** and **Backing unknown** separately even when both rows show all four corners.
+
+1. After scanning or uploading cards, open **Latest import**. **All imports** opens earlier loads, including separate scans into the same box. Review the counts and pending steps as the summary updates.
 2. Select **Continue reviewing** inside the summary to stay scoped to that import. Verify printed details on both sides before confirming suggested names, or use **Check details** to edit. For conflicting scans, compare against the physical card and use **Verify identity** or repair the scans first.
 3. For possible duplicates, compare side by side:
    - Choose **Separate copy** if you own both physical cards.
    - Choose **Same card** and confirm the rescan if you scanned one copy twice. Your own grade, value, PSA queue mark, and storage place on the later scan move to the original unless it has its own, and return when the scans are separated again. When several originals match, compare them and pick the exact physical copy.
    - The next check opens automatically; **Undo** brings back the previous comparison.
-4. Return to **Import summary** to view total cards added, current value (linked rescans add no extra copy or value), set-aside count, and remaining checks. **Review complete** means no open checks remain, even if AI grading is still finishing.
+4. Return to **Import summary** to check added copies, value, cards set aside and remaining checks. Linked rescans add no extra copy or value. An empty review inbox can coexist with incomplete evidence, missing backing or pending processing.
 
 ### Quick Review
 
@@ -162,7 +178,7 @@ Open **Guided cleanup** from Tools for a focused pass over scan pairs, uncertain
 
 1. **Check the scan pair** against the physical card. OCR/VLM captions can be wrong. **Compare with the checklist** suggests a match when a printed name or number points to a single entry in the box's dominant set—nothing is auto-selected. Use **Compare and repair** to inspect neighboring scans or fix a side; choose **Verify identity** only after checking both faces.
 2. **Check details** against printed name, set, year, and number. Confirm or edit; **Undo** restores prior details and reopens the check.
-3. **Start rescan** only with the exact physical copy in hand. Compare proposed measurements with existing ones before changing a protected measurement.
+3. Use **Start rescan** only with the exact copy in hand. Review the capture source and proposed measurements before changing the saved result. Keep protected images separate. Preparing a rescan gives no permission to feed a card.
 
 **Pause** makes the cleanup pass resumable on any connected device. **Skip for now** keeps a check open; **Revisit** cycles back through skipped cards; **Finish cleanup** closes the pass at the end. Reload before acting if another device advanced the pass.
 
@@ -185,12 +201,18 @@ Open **Guided cleanup** from Tools for a focused pass over scan pairs, uncertain
 
 ## Pre-Add Quality Checks
 
-Before saving new captures, CardAtlas checks for blur, glare, clipped edges, missing corners, possible duplicates, and mismatched sides:
+Quality checks can flag blur, glare, clipping, missing corners, possible duplicates or mismatched sides. They cannot verify the identity of a physical copy on their own.
 
-- Offline, the Apple apps check photo quality and duplicates within the current selection; checking against the full library requires a server connection.
-- A flagged folder or feeder load pauses before importing any cards. Choose **Later** to leave it paused, **Review scans** to resume, or **Stop before adding** to cancel (folder files stay untouched; feeder pages are saved for retry).
-- If a prepared feeder rescan fails before capturing a page, retry with the same card or cancel the rescan. Saved feeder pages can be retried from **Add cards** (and cannot be discarded while a retry is running).
+- Offline, the Apple apps check photo quality and duplicates within the selection. Comparing against the library requires a connection.
+- When a folder or feeder job pauses, choose **Later** to leave it open, **Review scans** to resume, or **Stop before adding** to cancel. Check the original folder or **Saved scans** before taking any new action.
 - Dismissing a quality reminder on a saved card can be undone in **Activity**. Missing sides and pair conflicts remain open for review.
+
+### Recover a stopped or uncertain pass
+
+1. **Do not reload or resubmit.** A lost response or an empty job list can follow a real feed. Keep the input and output in order. Count every card and check for damage. Return to the same library. Choose **Check jobs and saved pages** on the web or **Check jobs and saved scans** in the Apple app. Check the job, tray, recent imports and **Add cards → Saved scans**. Acknowledging the reminder only clears it.
+2. For a complete saved load that has yet to be added, use **Retry import** on the web or **Process files…** on Apple. Choose the material again for that load. Use **Protected or unsure** on the web or **Protected · pause grading** on Apple if there is any doubt. If the library changes, the files change or an older server cannot verify that choice, stop and recheck the original load with a current server. These actions read files and leave the feeder idle. **Set aside** keeps an eligible load in Originals, and **Restore** returns it to Saved scans for review. Avoid **Discard** on older loads because it can delete files.
+3. For an interrupted pilot, use **Check positions** when available. Verified file pairs still need a physical comparison. If **Compare cards** appears, check every expected position, including cards with missing pages. Confirm only loose copies in hand with no prior library association. Identify the front and orient both images of each complete pair. Only consecutive verified pairs from position one can be added this way. Keep all remaining cards separate and preserve the files and receipt.
+4. Stop and check the original library again if anything disagrees, a page is unassigned or an addition has an uncertain result. Verified pages can still be blocked by an earlier import. Use **Check addition** on the web if offered. After a reload or on Apple, use **Check positions → Compare cards** to look up the saved card IDs. [Check the receipt and both originals](controlled-intake.md#if-a-pass-stops-or-the-result-is-uncertain). Never move pages across gaps, discard evidence or submit the load a second time. For an interrupted calibration, review its [saved session](scanning-and-hardware.md#scanner-calibration) separately.
 
 ---
 

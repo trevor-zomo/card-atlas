@@ -17,7 +17,7 @@ from statistics import mean
 
 from PIL import Image, ImageOps
 
-from card_grading import app_cards, app_settings, grader
+from card_grading import app_cards, app_settings, confidence, grader
 
 LEVELS = ("high", "moderate", "low")
 SCHEMA = "physical-grades-v1"
@@ -53,7 +53,7 @@ def candidates(rows: list[dict], match: dict, excluded: set[str], seed: str) -> 
     pool = [
         r for r in rows if all(r[k] == v for k, v in match.items())
         and r["status"] == "ok" and r["card_id"] and r["card_id"] not in excluded
-        and grader.batch_eligible(r) and r["back_file"] and r["position"].isdigit() and r["player"].strip()
+        and not confidence.pair_issue(r) and r["position"].isdigit() and r["player"].strip()
         and not r["player"].strip().upper().startswith("CHECKLIST")
         and r["card_number"].isdigit() and copies[design(r)] == 1
         and not any(r.get(k) for k in ("duplicate", "same_as", "own_grade", "psa_grade", "ai_grade"))
@@ -72,12 +72,21 @@ def _hashes(front: Path, back: Path) -> dict:
     return {"front_sha256": _digest(front.read_bytes()), "back_sha256": _digest(back.read_bytes())}
 
 
+def measured_candidate(library: Path, row: dict) -> dict:
+    """Keep source checks while replacing every old measurement, including any missing result."""
+    measured = app_cards.measured_row(library, row)
+    fresh = row | dict.fromkeys(app_cards.MEASURE_COLUMNS, "") | measured
+    if not measured or not grader.batch_eligible(fresh):
+        raise ValueError(f"Measurements are ineligible for standard grading on {row['card_id']}")
+    return fresh
+
+
 def freeze(library: Path, pool: list[dict], *, seed: str, per_level: int, limit: int,
            model: str, predict: Callable[[Path, Path], dict]) -> dict:
     """Take the first N in each *combined* confidence group. Never fall back to a scan ceiling."""
     if not model or per_level < 1 or min(limit, len(pool)) < per_level * len(LEVELS):
         raise ValueError("Need a named model and enough candidates for all three groups")
-    if any(not grader.batch_eligible(row) for row in pool[:limit]):
+    if any(confidence.pair_issue(row) for row in pool[:limit]):
         raise ValueError("Calibration includes a card that is ineligible for standard grading")
     selected, counts, seen = [], Counter(), set()
     for n, row in enumerate(pool[:limit], 1):
@@ -86,16 +95,12 @@ def freeze(library: Path, pool: list[dict], *, seed: str, per_level: int, limit:
         if len(set(hashes.values())) < 2 or seen.intersection(hashes.values()):
             raise ValueError(f"Repeated scan in {row['card_id']}")
         seen.update(hashes.values())
-        measured = app_cards.measured_row(library, row)
-        if not measured:
-            raise ValueError(f"Could not measure {row['card_id']}")
+        fresh = measured_candidate(library, row)
         result = predict(front, back)
         if (result.get("model") != model or result.get("has_back") is not True
                 or type(result.get("grade")) is not int or not 1 <= result["grade"] <= 10
                 or not grader.parse_probs(result.get("probs")) or hashes != _hashes(front, back)):
             raise ValueError(f"Invalid prediction, model change or changed scans on {row['card_id']}")
-        # Don't carry forward a stale measurement when the fresh measurement yields no centring.
-        fresh = {k: row[k] for k in (*IDENTITY, "front_file", "back_file")} | measured
         grader.apply_grade_to_row(fresh, result)
         review = app_cards.card_view(fresh)["grade_review"]
         level = review["level"]

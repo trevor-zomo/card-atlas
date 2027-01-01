@@ -190,6 +190,16 @@ def test_offline_replay_is_repeatable_and_leaves_only_original_pages(tmp_path, m
     assert sorted(tmp_path.iterdir()) == pages and [p.read_bytes() for p in pages] == before
 
 
+@pytest.mark.parametrize("change", [{"measurement_media_sha256": ""}, {"corner_wear": "9.99"}])
+def test_replay_checks_every_receipt_before_comparing_loads(tmp_path, replay, monkeypatch, change):
+    for i in (1, 2):
+        page(tmp_path / f"page_{i:04d}.tif", seed=i)
+    measure = replay.app_cards.measured_row
+    monkeypatch.setattr(replay.app_cards, "measured_row", lambda *args: measure(*args) | change)
+    with pytest.raises(ValueError, match="measurement receipt"):
+        replay.benchmark(tmp_path, repeats=1)
+
+
 def test_replay_rejects_incomplete_or_mixed_runs_and_unstable_output(tmp_path, replay, monkeypatch):
     with pytest.raises(ValueError, match="at least one"):
         replay.benchmark(tmp_path, repeats=0)
@@ -252,16 +262,16 @@ def test_reloading_and_turning_the_same_test_card(tmp_path, monkeypatch):
         return [page(folder / f"page_{n:04d}.tif", turn=turn, seed=50 + n) for n in (1, 2)]
 
     monkeypatch.setattr(capture, "scan_pages", scanner)
-    initial = calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE)
+    initial = calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, operator_confirmed=True)
     assert initial["usable"]
     session = initial["session"]
     with pytest.raises(capture.CaptureError, match="same scanner"):
-        calibration.scan_pass(tmp_path, session, "300-card", "B", "other")
-    wrong = calibration.scan_pass(tmp_path, session, "300-card", "B", DEVICE)
+        calibration.scan_pass(tmp_path, session, "300-card", "B", "other", operator_confirmed=True)
+    wrong = calibration.scan_pass(tmp_path, session, "300-card", "B", DEVICE, operator_confirmed=True)
     assert not wrong["usable"] and "180" in wrong["issues"][0]
     assert not calibration.history(tmp_path)["comparison"]["pairs"]
     turn = True
-    repeat = calibration.scan_pass(tmp_path, session, "300-card", "B", DEVICE)
+    repeat = calibration.scan_pass(tmp_path, session, "300-card", "B", DEVICE, operator_confirmed=True)
     assert repeat["usable"]
     after = calibration.history(tmp_path)
     assert after["runs"] == [json.loads(json.dumps(r)) for r in (initial, wrong, repeat)]
@@ -275,20 +285,20 @@ def test_cannot_score_missing_or_unverified_pages(tmp_path, monkeypatch):
 
     monkeypatch.setattr(capture, "scan_pages", partial)
     with pytest.raises(capture.CaptureError, match="both sides"):
-        calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE)
+        calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, operator_confirmed=True)
     assert list(tmp_path.glob("calibration/*/*/page_0001.tif"))
     assert calibration.history(tmp_path)["runs"] == []
     stop = threading.Event()
     stop.set()
     with pytest.raises(capture.CaptureError, match="stopped"):
-        calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, stop_event=stop)
+        calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, operator_confirmed=True, stop_event=stop)
 
     def ignored_full_area(folder, **options):
         assert options["scan_area_mm"] is None
         return [page(folder / f"page_{n:04d}.tif") for n in (1, 2)]
 
     monkeypatch.setattr(capture, "scan_pages", ignored_full_area)
-    result = calibration.scan_pass(tmp_path, "new", "300-full", "A", DEVICE)
+    result = calibration.scan_pass(tmp_path, "new", "300-full", "A", DEVICE, operator_confirmed=True)
     assert not result["usable"] and "width" in result["issues"][0]
 
 
@@ -315,10 +325,10 @@ def test_optional_card_driver_history_and_missing_confirmation(tmp_path, monkeyp
 
     monkeypatch.setattr(capture, "scan_pages", scanner)
     with pytest.raises(capture.CaptureError, match="did not confirm"):
-        calibration.scan_pass(tmp_path, "new", "300-overscan", "A", DEVICE)
+        calibration.scan_pass(tmp_path, "new", "300-overscan", "A", DEVICE, operator_confirmed=True)
     assert not calibration.history(tmp_path)["runs"]
     confirm = True
-    report = calibration.scan_pass(tmp_path, "new", "300-overscan", "A", DEVICE)
+    report = calibration.scan_pass(tmp_path, "new", "300-overscan", "A", DEVICE, operator_confirmed=True)
     assert report["usable"]
     plugin.unlink()
     history = calibration.history(tmp_path)
@@ -359,15 +369,15 @@ def test_new_overscan_settings_need_matching_inspection_and_active_window(tmp_pa
     assert profile in {p["id"] for p in calibration.history(tmp_path)["profiles"]}
     for device in (DEVICE, "epsonds:libusb:001:999"):
         with pytest.raises(capture.CaptureError, match="overscan"):
-            calibration.scan_pass(tmp_path, "new", profile, "A", device)
+            calibration.scan_pass(tmp_path, "new", profile, "A", device, operator_confirmed=True)
     assert not calls
     for invalid in (None, [625, 1, 1296, 1181], [625, 0, 1296, 1], [625, False, 1296, 1181]):
         window = invalid
         with pytest.raises(capture.CaptureError, match="did not confirm"):
-            calibration.scan_pass(tmp_path, "new", profile, "A", other)
+            calibration.scan_pass(tmp_path, "new", profile, "A", other, operator_confirmed=True)
     assert not calibration.history(tmp_path)["runs"]
     window = [625, 0, 1296, 1181]
-    result = calibration.scan_pass(tmp_path, "new", profile, "A", other)
+    result = calibration.scan_pass(tmp_path, "new", profile, "A", other, operator_confirmed=True)
     assert result["inspection_id"] == check["id"] and result["driver"]["verified_window_px"] == window
     assert result["summary"]["contact"] == 2 and result["summary"]["clear"] == 0
     assert calls == [mode] * 5
@@ -378,7 +388,7 @@ def test_new_overscan_settings_need_matching_inspection_and_active_window(tmp_pa
     assert profile in {p["id"] for p in saved["profiles"]}
     assert mode not in saved["inspections"][other]["latest"]["card_modes"]
     with pytest.raises(capture.CaptureError, match="overscan"):
-        calibration.scan_pass(tmp_path, result["session"], profile, "B", other)
+        calibration.scan_pass(tmp_path, result["session"], profile, "B", other, operator_confirmed=True)
     assert len(calls) == 5
 
 
@@ -420,26 +430,29 @@ def test_calibration_speeds_require_matching_check_and_separate_results(tmp_path
         calls.append(options["card_speed"])
         (folder / "sane.json").write_text(json.dumps({
             "backend": "epsonds-card-v1", "mode": "native", "overscan_requested": False, "speed": calls[-1],
+            **({"img_reader": "v2", "applied_speed": calls[-1], "applied_double_feed": "unreported",
+                "advertised_modes": ["native"], "verified_window_px": [625, 0, 1296, 1181]}
+               if calls[-1] != "default" else {}),
             "pages": [{"expected_lines": 1182, "received_lines": 1182}] * 2,
         }))
         return [page(folder / f"page_{n:04d}.tif", turn=len(calls) > 1, seed=50 + n) for n in (1, 2)]
 
     monkeypatch.setattr(capture, "scan_pages", scanner)
     with pytest.raises(capture.CaptureError, match="feed speeds"):
-        calibration.scan_pass(tmp_path, "new", "300-native-fast", "A", DEVICE)
+        calibration.scan_pass(tmp_path, "new", "300-native-fast", "A", DEVICE, operator_confirmed=True)
     report = calibration.inspect_hardware(tmp_path, DEVICE)
     for profile, selected in [("300-native-slow", DEVICE), ("300-native-fast", "epsonds:net:127.0.0.1"),
                               ("300-overscan-fast", DEVICE)]:
         with pytest.raises(capture.CaptureError):
-            calibration.scan_pass(tmp_path, "new", profile, "A", selected)
+            calibration.scan_pass(tmp_path, "new", profile, "A", selected, operator_confirmed=True)
     assert not calls
     profiles = {p["id"] for p in calibration.history(tmp_path)["profiles"]}
     assert "300-native-fast" in profiles and "300-native-slow" not in profiles
-    first = calibration.scan_pass(tmp_path, "new", "300-native-fast", "A", DEVICE)
-    assert first["inspection_id"] == report["id"]
-    calibration.scan_pass(tmp_path, first["session"], "300-native", "B", DEVICE)
+    first = calibration.scan_pass(tmp_path, "new", "300-native-fast", "A", DEVICE, operator_confirmed=True)
+    assert first["inspection_id"] == report["id"] and first["readback_required"]
+    calibration.scan_pass(tmp_path, first["session"], "300-native", "B", DEVICE, operator_confirmed=True)
     assert not calibration.history(tmp_path)["comparison"]["pairs"]
-    calibration.scan_pass(tmp_path, first["session"], "300-native-fast", "B", DEVICE)
+    calibration.scan_pass(tmp_path, first["session"], "300-native-fast", "B", DEVICE, operator_confirmed=True)
     assert calls == ["fast", "default", "fast"]
     pair, = calibration.history(tmp_path)["comparison"]["pairs"]
     assert pair["profile"] == "300-native-fast"
@@ -460,6 +473,17 @@ def test_comparison_requires_both_directions_and_does_not_break_ties():
     assert not calibration._comparison(runs)["leaders"]
 
 
+def jpeg_page(path, quality=100):
+    """Encode the scanner original and retain exactly its decoded pixels in the TIFF."""
+    jpeg = path.with_suffix(".jpg")
+    with Image.open(path) as image:
+        image.crop((0, 0, 1296, 1181)).save(jpeg, quality=quality)
+    with Image.open(jpeg) as raw:
+        raw.save(path, dpi=(300, 300))
+    return {"expected_lines": 1181, "received_lines": 1181, "width": 1296, "jpeg_lines": 1181,
+            "transfer": "JPEG", "bytes": jpeg.stat().st_size, "jpeg_table_match": quality}
+
+
 def test_detail_and_feed_options_need_their_own_matching_passes_and_quality_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
     card_driver.PLUGIN.touch()
@@ -470,29 +494,31 @@ def test_detail_and_feed_options_need_their_own_matching_passes_and_quality_evid
     def scanner(folder, **params):
         selected = params["card_options"]
         seen.append(selected)
+        paths = [page(folder / f"page_{n:04d}.tif", turn=len(seen) > 1, seed=n) for n in (1, 2)]
         receipt = {"backend": "epsonds-card-v1", "mode": "native", "overscan_requested": False,
                    "verified_window_px": [625, 0, 1296, 1181], "verified_dpi": 300, "verified_color_bits": 24,
                    "advertised_modes": ["native"], **selected.fields(),
-                   "pages": [{"expected_lines": 1181, "received_lines": 1181, "transfer": "JPEG",
-                              "jpeg_table_match": measured if selected.detail else 90}] * 2}
+                   "pages": [jpeg_page(path, measured if selected.detail else 90) for path in paths]}
         (folder / "sane.json").write_text(json.dumps(receipt))
-        return [page(folder / f"page_{n:04d}.tif", turn=len(seen) > 1, seed=n) for n in (1, 2)]
+        return paths
 
     monkeypatch.setattr(capture, "scan_pages", scanner)
     with pytest.raises(ValueError, match="card driver"):
-        calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, card_options=options)
+        calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, operator_confirmed=True, card_options=options)
     assert not seen
-    first = calibration.scan_pass(tmp_path, "new", "300-native", "A", DEVICE, card_options=options)
+    first = calibration.scan_pass(tmp_path, "new", "300-native", "A", DEVICE,
+                                  operator_confirmed=True, card_options=options)
     assert first["readback_required"] and first["capture_options"]["detail"]
     session = first["session"]
     for other in [card_driver.Options(False, "low"), card_driver.Options(True, "very-low")]:
-        calibration.scan_pass(tmp_path, session, "300-native", "B", DEVICE, card_options=other)
+        calibration.scan_pass(tmp_path, session, "300-native", "B", DEVICE, operator_confirmed=True, card_options=other)
         assert not calibration.history(tmp_path)["comparison"]["pairs"]
-    calibration.scan_pass(tmp_path, session, "300-native", "B", DEVICE, card_options=options)
+    calibration.scan_pass(tmp_path, session, "300-native", "B", DEVICE, operator_confirmed=True, card_options=options)
     pair, = calibration.history(tmp_path)["comparison"]["pairs"]
     assert pair["setting"] == "300-native/jpeg100/df-low"
     measured = 90
-    report = calibration.scan_pass(tmp_path, session, "300-native", "B", DEVICE, card_options=options)
+    report = calibration.scan_pass(tmp_path, session, "300-native", "B", DEVICE,
+                                   operator_confirmed=True, card_options=options)
     assert not report["usable"] and "JPEG tables" in report["issues"][0]
     assert not calibration.history(tmp_path)["comparison"]["pairs"]
 
@@ -649,7 +675,7 @@ def _ten_scanner(monkeypatch, pages):
         paths = []
         for i in range(1, len(pages) + 1):
             paths.append(folder / f"page_{i:04d}.tif")
-            paths[-1].touch()
+            Image.new("RGB", (3, 4), (i, 20, 40)).save(paths[-1])
             if options["on_pages"]:
                 options["on_pages"](i)
         return paths
@@ -663,7 +689,7 @@ def test_ten_pairs_track_reordered_cards_and_distinct_corners(tmp_path, monkeypa
     pages = _ten_pages()
     _ten_scanner(monkeypatch, pages)
     options = dict(card_count=10, feed="short", on_progress=lambda *args: progress.append(args))
-    a = calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, **options)
+    a = calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, operator_confirmed=True, **options)
     assert a["usable"] and a["summary"]["contact"] == 20
     assert ("scan", 10, 10) in progress and progress[-1] == ("measure", 10, 10)
     session = a["session"]
@@ -674,11 +700,11 @@ def test_ten_pairs_track_reordered_cards_and_distinct_corners(tmp_path, monkeypa
         (folder / name).touch()
         assert calibration.artifact(tmp_path, session, a["id"], name) is None
     with pytest.raises(capture.CaptureError, match="same number"):
-        calibration.scan_pass(tmp_path, session, "300-card", "B", DEVICE)
+        calibration.scan_pass(tmp_path, session, "300-card", "B", DEVICE, operator_confirmed=True)
     turned = _ten_pages(turn=True, order=reversed(range(10)))
     turned[1].update(corners=1, reasons=dict(tl="leading_edge", tr="leading_edge", br="unclear"), miscut="review")
     _ten_scanner(monkeypatch, turned)
-    b = calibration.scan_pass(tmp_path, session, "300-card", "B", DEVICE, **options)
+    b = calibration.scan_pass(tmp_path, session, "300-card", "B", DEVICE, operator_confirmed=True, **options)
     assert b["usable"] and b["pages"][0]["card"] == 10 and b["summary"]["cut_reviews"] == [10]
     comparison = calibration.history(tmp_path)["comparison"]
     pair, = comparison["pairs"]
@@ -690,10 +716,10 @@ def test_ten_pairs_track_reordered_cards_and_distinct_corners(tmp_path, monkeypa
 def test_twenty_faces_must_agree_before_correcting_an_opposite_face_pass(tmp_path, monkeypatch):
     _ten_scanner(monkeypatch, _ten_pages())
     options = dict(card_count=10, feed="short")
-    a = calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, **options)
+    a = calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, operator_confirmed=True, **options)
     opposite = _ten_pages(turn=True, flip=True, order=reversed(range(10)))
     _ten_scanner(monkeypatch, opposite)
-    b = calibration.scan_pass(tmp_path, a["session"], "300-card", "B", DEVICE, **options)
+    b = calibration.scan_pass(tmp_path, a["session"], "300-card", "B", DEVICE, operator_confirmed=True, **options)
     assert b["flipped"] and not b["requested_flipped"] and b["usable"] and b["notice"]
     comparison = calibration.history(tmp_path)["comparison"]
     assert not comparison["pairs"] and not comparison["leaders"]
@@ -712,7 +738,8 @@ def test_twenty_faces_must_agree_before_correcting_an_opposite_face_pass(tmp_pat
         else:
             other[-1]["feed"] = "long"
         _ten_scanner(monkeypatch, other)
-        failed = calibration.scan_pass(tmp_path, a["session"], "300-card", "B", DEVICE, **options)
+        failed = calibration.scan_pass(tmp_path, a["session"], "300-card", "B", DEVICE,
+                                       operator_confirmed=True, **options)
         assert not failed["usable"] and "requested_flipped" not in failed
         assert not any(p.get("card") for p in failed["pages"])
 
@@ -725,7 +752,8 @@ def test_duplicate_partial_or_excess_stack_cannot_score(tmp_path, monkeypatch):
     for count in (18, 19, 21):
         _ten_scanner(monkeypatch, [None] * count)
         with pytest.raises(capture.CaptureError, match="both sides of ten"):
-            calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, card_count=10, feed="short")
+            calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE,
+                                  operator_confirmed=True, card_count=10, feed="short")
     assert not calibration.history(tmp_path)["runs"]
     for count in (0, 2, 9, 11, True, 10.0, "10"):
         assert not calibration.valid_setup(count, "short", False)

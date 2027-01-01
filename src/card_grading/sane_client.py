@@ -17,13 +17,15 @@ import json
 import os
 import signal
 import socket
+import stat
 import sys
 import time
 from pathlib import Path
 
 from PIL import Image
 
-from card_grading import card_driver
+from card_grading import card_driver, scanner_guard
+from card_grading.scan_arguments import ScanSetting
 
 ENPC_PORT = 3289
 ENPC_QUERY = b"EPSONQ\x03\x00\x00\x01\x00\x00\x00\x00"
@@ -46,6 +48,7 @@ SANE_CAP_SOFT_SELECT = 1 << 0
 SANE_CAP_SOFT_DETECT = 1 << 2
 SANE_CAP_INACTIVE = 1 << 5
 
+SANE_INFO_INEXACT = 1 << 0
 SANE_INFO_RELOAD_OPTIONS = 1 << 1
 
 SANE_ACTION_GET_VALUE = 0
@@ -160,9 +163,19 @@ def _load_libsane(path: str | None = None) -> ctypes.CDLL:
     return lib
 
 
+_STOP = ("Stop. Check for missing or damaged cards. Compare count and order with any saved originals. "
+         "Do not reload. No automatic retry. Each pass needs fresh confirmation.")
+
+
+def scan_failure(detail: str) -> str:
+    """Keep the original diagnosis when the worker and importer report the same interruption."""
+    return detail if _STOP in detail else f"{detail.rstrip('.')}. {_STOP}"
+
+
 def _strstatus(lib: ctypes.CDLL, code: int) -> str:
     raw = lib.sane_strstatus(code)
-    return raw.decode("utf-8", errors="replace") if raw else f"status {code}"
+    status = raw.decode("utf-8", errors="replace") if raw else f"status {code}"
+    return scan_failure(status) if code == SANE_STATUS_JAMMED else status
 
 
 def discover_epson_wifi_ips(timeout: float = 1.5) -> list[str]:
@@ -257,12 +270,42 @@ def _set_option(lib: ctypes.CDLL, handle: ctypes.c_void_p,
         buf = ctypes.create_string_buffer(encoded, max(desc.size, len(encoded) + 1))
         rc = lib.sane_control_option(handle, index, SANE_ACTION_SET_VALUE, buf, ctypes.byref(info))
     else:
+        if required:
+            raise RuntimeError(f"Cannot confirm scanner option --{name}")
         return options
     if rc != SANE_STATUS_GOOD:
         raise RuntimeError(f"Failed setting --{name}={value!r}: {_strstatus(lib, rc)}")
+    if name in ("source", "mode", "resolution") and (
+            info.value & SANE_INFO_INEXACT or desc.type == SANE_TYPE_STRING and buf.value != encoded):
+        raise RuntimeError(f"The scanner changed --{name}. No feed started.")
     if info.value & SANE_INFO_RELOAD_OPTIONS:
         return _read_options(lib, handle)
     return options
+
+
+def _verify_profile(lib, handle, options, source: str, mode: str, resolution: int) -> None:
+    """Later settings can reload earlier ones. Two simplex pages would consume two cards."""
+    for name, expected in (("source", source), ("mode", mode), ("resolution", resolution)):
+        error = f"Cannot verify --{name}={expected}. No feed started."
+        if name not in options:
+            raise RuntimeError(error)
+        index, desc = options[name]
+        if desc.cap & SANE_CAP_INACTIVE or not desc.cap & SANE_CAP_SOFT_DETECT:
+            raise RuntimeError(error)
+        if isinstance(expected, str):
+            if desc.type != SANE_TYPE_STRING or not len(expected) < desc.size <= 4096:
+                raise RuntimeError(error)
+            buf = ctypes.create_string_buffer(desc.size)
+            rc = lib.sane_control_option(handle, index, SANE_ACTION_GET_VALUE, buf, None)
+            matches = buf.value == expected.encode()
+        else:
+            if desc.type not in (SANE_TYPE_INT, SANE_TYPE_FIXED) or desc.size != ctypes.sizeof(ctypes.c_int):
+                raise RuntimeError(error)
+            value = ctypes.c_int()
+            rc = lib.sane_control_option(handle, index, SANE_ACTION_GET_VALUE, ctypes.byref(value), None)
+            matches = value.value == expected * (SANE_FIXED_SCALE if desc.type == SANE_TYPE_FIXED else 1)
+        if rc != SANE_STATUS_GOOD or not matches:
+            raise RuntimeError(error)
 
 
 def _calibration_settings(lib, handle, options: dict) -> dict:
@@ -288,11 +331,11 @@ def _frame_to_image(params: _SaneParameters, raw: bytes) -> Image.Image | None:
     bpl = params.bytes_per_line
     if width <= 0 or bpl <= 0 or not raw:
         return None
-    available_lines = len(raw) // bpl
-    height = min(params.lines, available_lines) if params.lines > 0 else available_lines
-    if height <= 0:
-        return None
-    buf = raw[: height * bpl]
+    height, remainder = divmod(len(raw), bpl)
+    if remainder or (params.lines > 0 and params.lines != height) or not height:
+        raise RuntimeError(f"Unexpected SANE page length ({len(raw)} bytes, {params.lines} rows of {bpl} expected). "
+                           "Check the saved transfer before pairing.")
+    buf = raw
     if params.format == SANE_FRAME_RGB:
         if params.depth == 8:
             return Image.frombytes("RGB", (width, height), buf, "raw", "RGB", bpl, 1)
@@ -352,13 +395,24 @@ def _parse_extra_option(raw: str) -> tuple[str, object]:
     return text, True
 
 
+def _normal_card_driver(*, pilot: bool = False):
+    """Recheck the loaded module before initialization, even for direct helper calls."""
+    lib = _load_libsane(str(card_driver.PLUGIN))
+    if any(hasattr(lib, name) for name in ("sane_epsonds_trial_move_v1", "sane_epsonds_trial_move_v2",
+                                          "sane_epsonds_trial_control_v1")):
+        raise RuntimeError("Use the normal FF-680W driver. No feed started.")
+    if pilot and not callable(getattr(lib, "sane_epsonds_card_applied_v1", None)):
+        raise RuntimeError("Rebuild the FF-680W driver for active feeder readback. No feed started.")
+    return lib
+
+
 def _cmd_inspect(device: str) -> int:
     """Dedicated read-only path. Never reach sane_start, a default scanner or the stock backend."""
     if not card_driver.selected_device(device):
         print("Select an Epson USB or Wi-Fi scanner", file=sys.stderr)
         return 1
     try:
-        lib = _load_libsane(str(card_driver.PLUGIN))
+        lib = _normal_card_driver()
         if not hasattr(lib, "sane_epsonds_card_inspect_v1"):
             raise RuntimeError("Rebuild the card driver to enable hardware inspection")
         version, handle = ctypes.c_int(), ctypes.c_void_p()
@@ -382,10 +436,49 @@ def _cmd_inspect(device: str) -> int:
     return 0
 
 
+def _fresh_output(folder: Path, original: os.stat_result | None = None) -> os.stat_result:
+    """Only the calling worker can have prepared receipts in an otherwise unused output folder."""
+    inherited = scanner_guard.FD_ENV in os.environ  # validated by scanner_guard.session
+    prepared = {".scanning", ".spool.json", "acquisition.json", "request.json"} if inherited else set()
+    try:
+        current = folder.lstat()
+        if (stat.S_ISDIR(current.st_mode)
+                and (original is None or os.path.samestat(original, current))
+                and all(p.name in prepared and not p.is_symlink() and p.is_file() for p in folder.iterdir())):
+            return current
+    except OSError as error:
+        raise scanner_guard.CaptureError(f"Cannot check the scan output folder. {error}. No feed started.") from error
+    raise scanner_guard.CaptureError("Choose an empty output folder. Keep saved scans for review. No feed started.")
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     device = args.device
+    if (not getattr(args, "confirm_loose", False) or not device.strip()
+            or any(raw != "--depth=8" for raw in args.extra_option)):
+        print("Confirm the loose load and selected scanner. Only --depth=8 is accepted as an extra.", file=sys.stderr)
+        return 1
+    if args.one_card and (args.calibration or args.source != "ADF Duplex" or args.extra_option):
+        print("A targeted rescan requires one duplex card.", file=sys.stderr)
+        return 1
+    if args.calibration_cards is not None and (not args.calibration or args.pilot_cards):
+        print("Use --calibration-cards only with --calibration and without --pilot-cards. No feed started.",
+              file=sys.stderr)
+        return 1
+    if args.calibration_cards is None:
+        args.calibration_cards = 1
+    if args.pilot_cards:
+        if (not args.calibration or args.card_driver != "overscan-end"
+                or not args.card_detail or args.double_feed != "default" or args.card_speed != "default"
+                or args.resolution != 600 or args.pilot_cards not in card_driver.PILOT_COUNTS):
+            print("The pilot requires the fixed duplex FF-680W 600 dpi profile", file=sys.stderr)
+            return 1
+        args.calibration_cards = args.pilot_cards
     if args.calibration_cards != 1 and (not args.calibration or not card_driver.selected_device(device)):
         print("Stack calibration requires a selected Epson", file=sys.stderr)
+        return 1
+    if (args.batch_count is not None and
+            (not (args.one_card or args.calibration) or args.batch_count != 2 * args.calibration_cards)):
+        print("The duplex page limit disagrees with the confirmed load. No feed started.", file=sys.stderr)
         return 1
     if args.calibration and (args.source != "ADF Duplex" or args.mode != "Color"
                              or args.driver_crop or args.extra_option):
@@ -402,9 +495,20 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 or args.resolution not in (300, 600) or (args.width_mm, args.height_mm) != (110, 100)):
             print("The FF-680W card driver only supports the duplex card calibration presets", file=sys.stderr)
             return 1
+    output_dir = Path(args.output_dir)
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        print(f"Cannot prepare the scan output folder. {error}. No feed started.", file=sys.stderr)
+        return 1
+    original = _fresh_output(output_dir)
+    if args.card_driver:
         device = device.removeprefix("epsonds:")
         try:
-            lib = _load_libsane(str(card_driver.PLUGIN))
+            lib = _normal_card_driver(pilot=bool(args.pilot_cards))
+        except RuntimeError as error:
+            print(error, file=sys.stderr)
+            return 1
         except (OSError, AttributeError) as error:
             print(f"Rebuild the private FF-680W driver. {error}", file=sys.stderr)
             return 1
@@ -453,12 +557,13 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             if opt_name:
                 options = _set_option(lib, handle, options, opt_name, opt_val, required=False)
 
-        output_dir = Path(args.output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
         if args.calibration:
             for option in ("adf-crp", "adf-skew"):
                 options = _set_option(lib, handle, options, option, False, required=False)
             settings = _calibration_settings(lib, handle, options)
+            # The pilot archive requires explicit zeroes. An unavailable GET cannot supply that evidence.
+            if args.pilot_cards and any(settings.get(key) != 0 for key in ("adf-crp", "adf-skew")):
+                raise RuntimeError("Could not verify that automatic crop and skew are off. No feed started.")
             if settings.get("adf-crp") or settings.get("adf-skew"):
                 raise RuntimeError("Disable automatic cropping and skew correction for calibration")
             if settings.get("resolution", args.resolution) != args.resolution:
@@ -467,6 +572,11 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             if args.card_driver:
                 diagnostics = card_driver.prepare(
                     lib, handle, args.card_driver, settings, args.card_speed, card_options)
+                if args.pilot_cards:
+                    card_driver.arm_pilot(lib, handle)
+                    diagnostics["pilot_cards"] = args.pilot_cards
+        _verify_profile(lib, handle, options, args.source, args.mode, args.resolution)
+        _fresh_output(output_dir, original)
         chunk_size = 65536
         read_buf = (ctypes.c_ubyte * chunk_size)()
         read_len = ctypes.c_int(0)
@@ -478,13 +588,13 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             started = time.monotonic()
             if rc in (SANE_STATUS_NO_DOCS, SANE_STATUS_EOF):
                 if page_num == 0:
-                    print(f"sane_start: {_strstatus(lib, rc)}", file=sys.stderr)
+                    print(scan_failure(f"sane_start: {_strstatus(lib, rc)}"), file=sys.stderr)
                     return rc
                 return 0
             if args.card_driver:
                 scanning_started = rc == SANE_STATUS_GOOD
                 if rc == SANE_STATUS_JAMMED:
-                    raise RuntimeError("FF-680W reported a jam or double feed. Check the feeder and separate cards.")
+                    raise RuntimeError(scan_failure("FF-680W reported a jam or double feed."))
                 card_driver.record_window(lib, handle, diagnostics, scanning_started)
             if rc != SANE_STATUS_GOOD:
                 print(f"sane_start (page {page_num + 1}): {_strstatus(lib, rc)}", file=sys.stderr)
@@ -506,6 +616,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 return rc
 
             raw = bytearray()
+            stream_path = output_dir / f"page_{page_num + 1:04d}.raw.part"
             first_data = None
             feeder_done = False
             while not stop_requested:
@@ -514,7 +625,10 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 if read_len.value > 0:
                     if first_data is None:
                         first_data = time.monotonic()
-                    raw.extend(bytes(read_buf[: read_len.value]))
+                    block = bytes(read_buf[:read_len.value])
+                    with stream_path.open("ab" if raw else "xb") as partial:
+                        partial.write(block)
+                    raw.extend(block)
                 if rc == SANE_STATUS_EOF:
                     break
                 if rc == SANE_STATUS_NO_DOCS:
@@ -535,7 +649,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             image = _frame_to_image(params, bytes(raw))
             if image is None:
                 if page_num == 0:
-                    print("sane_read: Document feeder out of documents", file=sys.stderr)
+                    print(scan_failure("sane_read: Document feeder out of documents"), file=sys.stderr)
                     return SANE_STATUS_NO_DOCS
                 return 0
 
@@ -545,6 +659,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             unfinished = out_path.with_suffix(".part")
             image.save(unfinished, format="TIFF", compression="raw", dpi=(args.resolution, args.resolution))
             os.replace(unfinished, out_path)
+            stream_path.unlink(missing_ok=True)
 
             if args.calibration:
                 # These are host API timings. They cannot locate the hardware's edge trigger.
@@ -557,6 +672,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 (output_dir / "sane.json").write_text(json.dumps(diagnostics, indent=2))
                 if page_num == 2 * args.calibration_cards:
                     return 0
+            if args.one_card and page_num == 2:
+                return 0
             if feeder_done:
                 return 0
 
@@ -575,34 +692,49 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Direct libsane helper for card_grading.")
+    parser = argparse.ArgumentParser(description="Direct libsane helper for card_grading.", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
     inspect_p = sub.add_parser("inspect", help="Read FF-680W capabilities without starting the feeder")
     inspect_p.add_argument("--device", required=True)
-    scan_p = sub.add_parser("scan")
-    scan_p.add_argument("--device", required=True)
-    scan_p.add_argument("--output-dir", required=True)
-    scan_p.add_argument("--source", default="ADF Duplex")
-    scan_p.add_argument("--mode", default="Color")
-    scan_p.add_argument("--resolution", type=int, default=300)
-    scan_p.add_argument("--width-mm", type=float, default=None)
-    scan_p.add_argument("--height-mm", type=float, default=None)
+    scan_p = sub.add_parser("scan", allow_abbrev=False)
+    scan_p.add_argument("--one-card", action="store_true", help="Stop after one duplex pair.")
+    scan_p.add_argument("--batch-count", action=ScanSetting, type=int, help="Duplex page limit for a bounded pass.")
+    scan_p.add_argument("--confirm-loose", action="store_true", required=True,
+                        help="Confirm one pass of inexpensive, flat, undamaged loose cards on plain uncoated paper. "
+                             "Never feed sleeves, top loaders, other covers, plastic, valuable or damaged cards "
+                             "or unknown stock.")
+    scan_p.add_argument("--device", action=ScanSetting, required=True)
+    scan_p.add_argument("--output-dir", action=ScanSetting, required=True, help="Fresh folder for this pass.")
+    scan_p.add_argument("--source", action=ScanSetting, default="ADF Duplex")
+    scan_p.add_argument("--mode", action=ScanSetting, default="Color")
+    scan_p.add_argument("--resolution", action=ScanSetting, type=int, default=300)
+    scan_p.add_argument("--width-mm", action=ScanSetting, type=float, default=None)
+    scan_p.add_argument("--height-mm", action=ScanSetting, type=float, default=None)
     scan_p.add_argument("--driver-crop", action="store_true")
     scan_p.add_argument("--calibration", action="store_true",
                         help="Read a bounded duplex test and record driver settings and host timings")
-    scan_p.add_argument("--calibration-cards", type=int, choices=card_driver.CALIBRATION_COUNTS, default=1)
-    scan_p.add_argument("--card-driver", choices=card_driver.MODES, help="Use the private FF-680W calibration backend")
-    scan_p.add_argument("--card-speed", choices=["default", *card_driver.SPEEDS], default="default")
+    scan_p.add_argument("--pilot-cards", action=ScanSetting, type=int, choices=card_driver.PILOT_COUNTS)
+    scan_p.add_argument("--calibration-cards", action=ScanSetting, type=int, choices=card_driver.CALIBRATION_COUNTS,
+                        help="Card limit for --calibration only (default 1).")
+    scan_p.add_argument("--card-driver", action=ScanSetting, choices=card_driver.MODES,
+                        help="Use the private FF-680W calibration backend")
+    scan_p.add_argument("--card-speed", action=ScanSetting, choices=["default", *card_driver.SPEEDS], default="default")
     scan_p.add_argument("--card-detail", action="store_true", help="Require confirmed JPEG quality 100")
-    scan_p.add_argument("--double-feed", choices=card_driver.DOUBLE_FEED, default="default")
-    scan_p.add_argument("--extra-option", action="append", default=[])
+    scan_p.add_argument("--double-feed", action=ScanSetting, choices=card_driver.DOUBLE_FEED, default="default")
+    scan_p.add_argument("--extra-option", action=ScanSetting, nargs=1, default=[])
     args = parser.parse_args(argv)
     if args.command == "list":
         return _cmd_list()
     if args.command == "inspect":
         return _cmd_inspect(args.device)
-    return _cmd_scan(args)
+    try:
+        with scanner_guard.session(inherit=True):
+            scanner_guard.claim_launch()
+            return _cmd_scan(args)
+    except scanner_guard.CaptureError as error:
+        print(str(error), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

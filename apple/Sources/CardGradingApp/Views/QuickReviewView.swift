@@ -145,7 +145,12 @@ struct QuickReviewView: View {
             if let problem {
                 HStack {
                     NoticeBanner(text: problem, tone: .warn)
-                    Button("Reload") { send(.open) }.buttonStyle(.tonal).disabled(saving)
+                    Button("Reload") {
+                        Task {
+                            await store.refresh()
+                            await update(.open)
+                        }
+                    }.buttonStyle(.tonal).disabled(saving)
                 }.padding(.horizontal)
             }
             if let notice { NoticeBanner(text: notice, tone: .accent).padding(.horizontal) }
@@ -168,6 +173,7 @@ struct QuickReviewView: View {
             session = nil
             activeScope = scope
             page = .loading
+            await store.refresh()
             await update(.open)
         }
         .onDisappear {
@@ -206,7 +212,9 @@ struct QuickReviewView: View {
 
     private func scan(_ session: QuickSession, item: QuickCandidate) -> some View {
         let marked = session.marked.count
+        let issue = store.quickReviewConfirmIssue(for: item.id)
         return VStack(spacing: 0) {
+            if let issue { NoticeBanner(text: issue, tone: .warn) }
             GeometryReader { proxy in
                 let height = max(165, min(420, proxy.size.height - 285))
                 ScrollView {
@@ -274,7 +282,7 @@ struct QuickReviewView: View {
                 Spacer(minLength: 0)
                 Button("Later") { choose(.later) }.keyboardShortcut("l", modifiers: []).buttonStyle(.tonal)
                 Button("Mark match") { choose(.confirm) }.keyboardShortcut("m", modifiers: [])
-                    .buttonStyle(.primary).disabled(images == nil || problem != nil)
+                    .buttonStyle(.primary).disabled(images == nil || problem != nil || issue != nil)
             }.padding(12).background(AppColors.panelBackground)
         }
         .task(id: item.version) { await loadImages(session, item) }
@@ -283,6 +291,7 @@ struct QuickReviewView: View {
     private func review(_ session: QuickSession) -> some View {
         let marked = session.marked.count, matches = session.items.filter { $0.choice == .confirm }.count
         let left = session.items.count - marked
+        let finishIssue = store.quickReviewFinishIssue(for: session)
         return VStack(spacing: 0) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
@@ -290,11 +299,13 @@ struct QuickReviewView: View {
                     Text("Select a card to check it again. " + (left > 0 ? "\(left) unmarked will stay in the inbox." :
                         "One confirmation will save these choices.")).font(.reading).foregroundStyle(AppColors.muted)
                     ForEach(Array(session.items.enumerated()), id: \.element.id) { offset, item in
-                        let action = item.choice == .clear ? "Unmarked" : item.choice == .confirm ? "Match" : "Later"
-                        OrganizerLink(symbol: item.choice == .clear ? "magnifyingglass" : "checkmark.circle",
+                        let itemHeld = item.choice == .confirm && store.quickReviewConfirmIssue(for: item.id) != nil
+                        let action = item.choice == .clear ? "Unmarked" : item.choice == .confirm ? (itemHeld ? "Match · on hold" : "Match") : "Later"
+                        OrganizerLink(symbol: itemHeld ? "exclamationmark.triangle" : item.choice == .clear ? "magnifyingglass" : "checkmark.circle",
                                       title: "\(CardLogic.nice(item.player)) · #\(item.number)",
                                       subtitle: "\(item.id) · \(action)") { show(offset) }
                     }
+                    if let finishIssue { NoticeBanner(text: finishIssue, tone: .warn) }
                     Button("Discard group…") { discard = true }.buttonStyle(.tonal(.alert))
                 }.padding(16)
             }
@@ -303,7 +314,7 @@ struct QuickReviewView: View {
                 Spacer()
                 if marked > 0 {
                     Button("Confirm \(marked) \(marked == 1 ? "choice" : "choices")") { send(.finish) }
-                        .buttonStyle(.primary).disabled(problem != nil)
+                        .buttonStyle(.primary).disabled(problem != nil || finishIssue != nil)
                 }
             }.padding(12).background(AppColors.panelBackground)
         }
@@ -346,6 +357,7 @@ struct QuickReviewView: View {
 
     private func loadImages(_ session: QuickSession, _ item: QuickCandidate) async {
         guard let client = store.client, current?.version == item.version else { return }
+        let source = store.collectionSource
         checkVersion = item.version
         let wanted = Array(session.items[index...].prefix(4))
         let keep = Set(wanted.map(\.version))
@@ -361,10 +373,10 @@ struct QuickReviewView: View {
         do {
             let loaded = try await cache[item.version]?.value
             guard !Task.isCancelled, current?.version == item.version, checkVersion == item.version,
-                  store.isCurrent(client) else { return }
+                  store.isCurrent(client), source == store.collectionSource else { return }
             images = loaded
         } catch {
-            guard !Task.isCancelled, current?.version == item.version, store.isCurrent(client) else { return }
+            guard !Task.isCancelled, current?.version == item.version, store.isCurrent(client), source == store.collectionSource else { return }
             cache[item.version] = nil
             problem = error.localizedDescription
         }
@@ -372,6 +384,10 @@ struct QuickReviewView: View {
 
     private func choose(_ choice: QuickChoice) {
         guard let current, !saving, choice != .confirm || (images != nil && problem == nil) else { return }
+        if choice == .confirm, let issue = store.quickReviewConfirmIssue(for: current.id) {
+            problem = issue
+            return
+        }
         send(.mark(current.id, choice))
     }
 
@@ -385,13 +401,14 @@ struct QuickReviewView: View {
             problem = "Reconnect to the library to continue."
             return
         }
+        let source = store.collectionSource
         saving = true
         problem = nil
         notice = nil
         defer { saving = false }
         do {
-            let result = try await client.quickReview(action, session: session)
-            guard store.isCurrent(client) else { return }
+            let result = try await store.quickReview(action, session: session)
+            guard store.isCurrent(client), source == store.collectionSource else { return }
             session = result
             switch action {
             case .open, .start:
@@ -419,25 +436,28 @@ struct QuickReviewView: View {
                 page = .start
                 await store.refresh()
             }
+        } catch is CancellationError {
+            return
         } catch {
-            if store.isCurrent(client) { problem = error.localizedDescription }
+            if store.isCurrent(client), source == store.collectionSource { problem = error.localizedDescription }
         }
     }
 
     private func undo(_ id: String) {
         guard !saving, let client = store.client else { return }
+        let source = store.collectionSource
         saving = true
         Task {
             defer { saving = false }
             do {
                 _ = try await client.undoChange(id)
-                guard store.isCurrent(client) else { return }
+                guard store.isCurrent(client), source == store.collectionSource else { return }
                 session = nil
                 page = .start
                 notice = "Group undone. The previous suggestions are back."
                 await store.refresh()
             } catch {
-                if store.isCurrent(client) { problem = error.localizedDescription }
+                if store.isCurrent(client), source == store.collectionSource { problem = error.localizedDescription }
             }
         }
     }

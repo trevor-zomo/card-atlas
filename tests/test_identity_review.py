@@ -8,6 +8,7 @@ from PIL import Image
 
 from card_grading import app, capture, catalogue, identify, prices, sets
 from card_grading import identity_review as review
+from independent_faces import independent_faces
 
 CARD = dict(year="1975", brand="TOPPS MINI", card_number="320", player="PETE ROSE")
 
@@ -27,6 +28,10 @@ def workspace(tmp_path, monkeypatch):
              blank | {"card_id": "C", "read_by": "hand", "player": "OWNER", "identify_note": "partial details"},
              blank | {"card_id": "D", "batch": "other", "price_ungraded": "28.43", "price_product": prices.BY_HAND},
              blank | {"card_id": "E", "second_look": "review", "batch": "other"}]
+    # A is the named file the replacement cases update. The other cards use
+    # independent files with identical pixels and original dimensions.
+    rows = [r if r["card_id"] == "A" else independent_faces(tmp_path, r) for r in rows]
+    assert not app.activity.shared_images(tmp_path, rows)
     app.write_catalogue(tmp_path, [], rows)
     api = app.CardApp(tmp_path)
     monkeypatch.setattr(api, "reader_state", lambda **kw: dict(reachable=True))
@@ -109,7 +114,7 @@ def test_scoped_job_stages_and_confirmation_prices_without_overwriting(workspace
     original = (api.library / "cards.csv").read_bytes()
     calls = []
 
-    def reader(row, library, url, model, back_rotation, turn_images, found):
+    def reader(row, library, url, model, back_rotation, turn_images, found, *, decoded):
         assert not turn_images
         calls.append(row["card_id"])
         found[row["card_id"]] = (90, 180)
@@ -328,7 +333,9 @@ def test_targeted_read_turns_only_the_new_capture_and_keeps_the_raw_file(workspa
     for side in ("front", "back"):
         (folder / f"{side}.jpg").write_bytes(original)
     scan = next(r for r in rows if r["card_id"] == "E")
-    scan.update(front_file="images/other/front.jpg", back_file="images/other/back.jpg", rescan_target="0")
+    target = next(r for r in rows if r["card_id"] == "0")
+    scan.update(front_file="images/other/front.jpg", back_file="images/other/back.jpg", rescan_target="0",
+                rescan_stamp=target["scanned_at"], rescan_code=target["card_code"])
     app.write_catalogue(api.library, columns, rows)
 
     def reader(row, *args, found, **kw):

@@ -136,7 +136,31 @@ struct GradingCenterView: View {
 
     @ViewBuilder private func content(_ data: GradingCenter, proxy: ScrollViewProxy) -> some View {
         if let focus {
-            if let item = data.decision(focus), let card = store.card(withId: focus),
+            if let card = store.card(withId: focus), let issue = store.positionConflictIssue(for: card) {
+                NoticeBanner(text: issue, tone: .warn)
+                let targetID = store.positionConflictTargetID(for: card) ?? focus
+                Button("Review feeder positions") { present(.rescan(.pair(targetID))) }.buttonStyle(.primary)
+                if data.plan.ids.contains(focus) {
+                    Button("Remove from draft") { request(.remove(focus)) }.buttonStyle(.tonal)
+                        .disabled(dirty || !store.connectionStatus.isOnline)
+                }
+            } else if let card = store.card(withId: focus), let issue = store.activeGradingConflictIssue(for: card) {
+                NoticeBanner(text: issue, tone: .warn)
+                Button("Check PSA history") { present(.history(cardID: focus)) }.buttonStyle(.primary)
+                if data.plan.ids.contains(focus) {
+                    Button("Remove from draft") { request(.remove(focus)) }.buttonStyle(.tonal)
+                        .disabled(dirty || !store.connectionStatus.isOnline)
+                }
+            } else if let card = store.card(withId: focus), let issue = store.sharedImageIssue(for: card) {
+                NoticeBanner(text: issue, tone: .warn)
+                if card.canRepairScans && store.state.scanRepairs != nil {
+                    Button("Compare and repair") { present(.repairs(cardID: focus)) }.buttonStyle(.primary)
+                }
+                if data.plan.ids.contains(focus) {
+                    Button("Remove from draft") { request(.remove(focus)) }.buttonStyle(.tonal)
+                        .disabled(dirty || !store.connectionStatus.isOnline)
+                }
+            } else if let item = data.decision(focus), let card = store.card(withId: focus),
                card.editVersion == item.editVersion {
                 GradingDecisionView(data: data, item: item, card: card, inputs: $inputs, dirty: dirty,
                                     open: select, present: present, request: request,
@@ -213,6 +237,10 @@ struct GradingCenterView: View {
 
     private func update(_ action: GradingCenterAction) async {
         guard !saving else { return }
+        if let reason = store.gradingBlockReason(for: action, proposed: data?.plan.proposed ?? []) {
+            error = reason
+            return
+        }
         guard let client = store.client else { error = "Reconnect to review grading decisions."; return }
         saving = true
         error = nil
@@ -220,7 +248,7 @@ struct GradingCenterView: View {
         do {
             let result = try await client.gradingCenter(action, shown: data)
             guard store.isCurrent(client), !Task.isCancelled else { return }
-            if data == nil && !result.items.contains(where: \.inFocus) { filter = "all" }
+            if data == nil && !result.items.contains(where: { store.matchesDecision($0, group: "focus") }) { filter = "all" }
             data = result
             inputs = GradingInputs(result, id: focus)
             if case .open = action {

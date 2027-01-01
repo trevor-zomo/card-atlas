@@ -202,6 +202,9 @@ def inspect_scanner(*_, **__):
     raise capture.CaptureError("Hardware inspection is unavailable on the pretend server.")
 
 
+if hasattr(capture, "scanner_guard"):
+    # A simulated pass never consumes or invalidates a real scanner review.
+    capture.scanner_guard.path = lambda: clone / ".pretend-scanner.lock"
 capture.scanner_installed = lambda: pretend().get("scanner", True)
 capture.inspect_scanner = inspect_scanner
 capture.list_scanners = list_scanners

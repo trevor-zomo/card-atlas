@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -46,7 +47,11 @@ if args.width <= 0 or args.height <= 0 or args.scale <= 0:
 if not shutil.which(CHROME):
     parser.error("Install Chrome or Chromium, or set CHROME to its executable.")
 profile = tempfile.TemporaryDirectory(prefix="shot-chrome-", ignore_cleanup_errors=True)
+# This disposable test profile never needs the operator's login keychain.
+# On a locked Mac even loopback navigation can otherwise wait for a prompt.
+platform_args = ["--use-mock-keychain"] if sys.platform == "darwin" else []
 chrome = subprocess.Popen([CHROME, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
+                           *platform_args,
                            f"--remote-debugging-port={args.port}", f"--user-data-dir={profile.name}", "about:blank"],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
@@ -73,8 +78,17 @@ try:
         def send(method, **params):
             number = next(ids)
             socket.send(json.dumps({"id": number, "method": method, "params": params}))
+            # Background events can keep arriving after a request stalls.
+            limit = 40 if method == "Page.navigate" else 120
+            until = time.monotonic() + limit
             while True:
-                answer = json.loads(socket.recv())
+                remaining = until - time.monotonic()
+                try:
+                    if remaining <= 0:
+                        raise TimeoutError
+                    answer = json.loads(socket.recv(timeout=remaining))
+                except TimeoutError as error:
+                    raise SystemExit(f"Chrome did not finish {method} within {limit} seconds") from error
                 if args.check and answer.get("method") == "Runtime.exceptionThrown":
                     info = answer["params"]["exceptionDetails"]
                     errors.append(info.get("exception", {}).get("description") or info.get("text", "Page error"))

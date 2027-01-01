@@ -495,12 +495,17 @@ module.exports = {
       (inside.children || []).reduce((found, child) => found || button(child, text), null);
     return async () => {
       const {wrong, check} = wrongs(), sent = [];
-      serve(page, {"/api/": body => body && (sent.push(body), {refused: 409, error: "This card changed."})});
-      for (const name of ["cleanup", "grading", "identity", "inbox", "quick", "center"]) $(name + "-dialog").open = true;
+      serve(page, {
+        "/api/identities?": () => ({...run('identityQueue().items.find(i => i.card_id === "demo-0005")'), facts:[], candidates:[]}),
+        "/api/": body => body && (sent.push(body), {refused: 409, error: "This card changed."}),
+      });
+      $("identity-review").open = true;
+      await run('openIdentities("active", "demo-0005")');
+      for (const name of ["cleanup", "grading", "inbox", "quick", "center"]) $(name + "-dialog").open = true;
       const steps = {
         "Skip for now": () => run('changeCleanup({version: "1"}, "skip")'),
         "a change of the grading plan": () => run('gradingRequest("plan")'),
-        "Review later": () => run('idReview.data = {card_id: "demo-0005", version: "1"}; identityDecision("later")'),
+        "Review later": () => button($("identity-nav"), "Review later").onclick(),
         "a step of the inbox": () => run('saveFlow(reviewFlow, () => api("/api/review", {}), () => "")'),
         "Mark match": () => run(`Object.assign(quick, {page: "card", ready: true, index: 0,
           data: {items: [{card_id: "demo-0004"}]}}); quickChoose("confirm")`),
@@ -729,8 +734,15 @@ module.exports = {
         "a preview of measurements": () => { const [, words, bar, , stop] = $("center-content").children; return [words, bar, stop]; },
       };
       $("identity-review").open = $("scan-center").open = true;
-      run("centerState.job = 5");
+      const openPreview = () => run("centerState.job = " + JSON.stringify(job));
       for (const [name, parts] of Object.entries(progress)) {
+        // Identify and Preview are separate jobs, each with its own Stop target.
+        if (name === "a preview of measurements") {
+          job.kind = "preview";
+          job.number = 6;
+          job.request_id = "work:preview";
+          openPreview();
+        }
         await poll(1);
         const stop = parts()[2];
         await poll(2);
@@ -741,16 +753,21 @@ module.exports = {
         check(parts()[0].textContent.includes("2 of 9"), "a poll moved on during a press, in " + name);
         await letGo();
         check(parts()[0].textContent.includes("3 of 9"), "and did not after it, in " + name);
+        if (name === "Identify cards") {
+          let left = false;
+          stop.blur = () => { left = true; };
+          job.state = "done";
+          await poll(9);
+          check(stop.hidden && left, "Stop is still there, or has the keyboard, when nothing is being read");
+          job.state = "running";
+        }
       }
-      run('centerPage("history"); centerState.job = 5');
+      run('centerPage("history")');
+      openPreview();
       await poll(4);
       check(progress["a preview of measurements"]()[0]?.textContent.includes("4 of 9"), "a preview that is opened once more shows nothing");
-      let left = false;
-      const stop = $("identity-progress").children[2];
-      stop.blur = () => { left = true; };
       job.state = "done";
       await poll(9);
-      check(stop.hidden && left, "Stop is still there, or has the keyboard, when nothing is being read");
       run('showTab("home")');
       const card = $("home-content").children[0];
       pointer("pointerdown");
@@ -815,8 +832,14 @@ module.exports = {
       check(notice() === "", "the notice stayed: " + notice());
       check(list.value === "600", "the resolution that was chosen meanwhile was set back to " + list.value);
       check($("folder").value === "/scans/box03" && $("backupto").value === "/scans/box03", "a folder that was typed meanwhile was set back");
+      const unconfirmed = await run('uploadPhotos("box02")').then(() => "", error => error.message);
+      check(!sent.length && unconfirmed === run("paperChoice") && !$("loose-input").checked,
+        "opening a library silently treated the pending photo as loose paper");
+      $("loose-input").checked = true;
+      $("loose-input").onchange();
       const refused = await run('uploadPhotos("box02")').then(() => "", error => error.message);
-      check(sent.length === 1 && sent[0].library_key === state.home.source.key, "the photos were not added: " + refused);
+      check(sent.length === 1 && sent[0].library_key === state.home.source.key && sent[0].batch === "box02" &&
+        !sent[0].protected, "the photos were not added: " + refused);
       return wrong;
     };
   },

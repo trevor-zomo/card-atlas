@@ -4,6 +4,866 @@ import Testing
 
 @Suite("CardGradingKit", .serialized)
 struct CardGradingKitTests {
+    @Test("A selected pilot never silently becomes a standard scan after relaunch")
+    @MainActor func feederChoicesSurviveRelaunch() throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+        #expect(store.feederProfile == .standard && !store.protectedFolder)
+        store.protectedFolder = true
+        store.feederProfile = .ff680w
+        store.pilotDevice = "epsonds:net:pretend"
+        store.pilotCards = 10
+        let reopened = AppStore(userDefaults: defaults)
+        #expect(reopened.protectedFolder && reopened.feederProfile == .ff680w)
+        #expect(reopened.pilotDevice.isEmpty && reopened.pilotCards == 1 && !reopened.canScan)
+    }
+
+    @Test("Legacy scanner guidance never directs an unreviewed card into the feeder")
+    @MainActor func feederAdvice() {
+        for text in ["Feed the opposite edge first. Include both sides.",
+                     "Scan both sides again at 600 dpi with the opposite edge first.",
+                     "Clean the scanner glass and feed this card flat."] {
+            let displayed = FeederReview.displayAdvice(text)
+            #expect(displayed.contains("photos or files") && !displayed.contains("edge first"))
+        }
+        let neutral = "Check the back for an unreadable card number."
+        #expect(FeederReview.displayAdvice(neutral) == neutral)
+        let report = "6 of 8 have 0.5 mm of backing. Check the JPEG. For a suitable loose card, use the opposite edge."
+        let message = FeederReview.displayAdvice(report)
+        #expect(message.hasPrefix("6 of 8 have 0.5 mm of backing. Check the JPEG.") && !message.contains("opposite edge"))
+        for text in ["Press Scan feeder again.", "Feed the cards again.", "Re-feed this card.",
+                     "Scan again or set it aside.", "Reload the feeder."] {
+            #expect(FeederReview.displayAdvice(text) == FeederReview.recoveryAdvice)
+        }
+    }
+
+    @Test("Every pass has a fresh safety check and interruptions preserve the reported evidence")
+    @MainActor func feederSafetyCopy() {
+        for word in ["unknown stock", "plastic", "protected", "valuable", "damaged", "jams", "count",
+                     "missing cards", "saved originals", "No automatic retry", "Confirm every pass"] {
+            #expect(FeederReview.safetyNote.contains(word))
+        }
+        let old = "Transfer failed at pair 2. Check the feeder for a jam or double feed and separate the cards. "
+            + "Any completed pages were kept."
+        let failure = FeederReview.failureAdvice(old)
+        for fact in ["pair 2", "jam or double feed", "completed pages", "saved originals", "fresh confirmation"] {
+            #expect(failure.contains(fact))
+        }
+        #expect(!failure.contains("separate the cards"))
+        #expect(FeederReview.failureAdvice(failure) == failure)
+        let lost = "Jam at pair 3. Try again. 4 pages were kept in Box."
+        let recovery = FeederReview.failureAdvice(lost)
+        #expect(recovery.contains("pair 3") && recovery.contains("4 pages were kept in Box."))
+        #expect(!recovery.contains("Try again") && recovery.contains("fresh confirmation"))
+        let safe = "Check the saved scans again. Retry the scan from files only."
+        #expect(FeederReview.displayAdvice(safe) == safe)
+        let paused = FeederReview.displayAdvice("Stopped before adding cards. Scanned pages saved for retry.")
+        #expect(paused.contains("Saved scans") && paused.contains("Do not reload") && !paused.contains("for retry"))
+        let file = "Couldn’t open the selected photo. Try again."
+        #expect(FeederReview.displayAdvice(file) == file)
+        let interrupted = "Transfer failed at pair 4.\nCheck the feeder and separate cards.\n6 pages were kept."
+        let notice = FeederReview.failureAdvice(interrupted)
+        #expect(notice.contains("pair 4") && notice.contains("6 pages were kept."))
+        #expect(!notice.contains("separate cards") && notice.contains("saved originals"))
+        let oldHint = "Rescan both sides at 600 dpi with backing visible around all four edges."
+        let hint = FeederReview.displayAdvice(oldHint)
+        #expect(hint.contains("600 dpi") && hint.contains("backing") && !hint.contains("Rescan"))
+        let glare = FeederReview.displayAdvice("Move the light to one side or tilt the sleeve away from it.")
+        #expect(glare.contains("photos") && !glare.contains("tilt the sleeve"))
+    }
+
+    @Test("FF-680W pilot settings copy reports the fixed profile, warnings and stack safety limits")
+    func ff680wPilotCopy() throws {
+        for part in ["600 dpi", "Both sides", "JPEG quality 100", "Overscan + paper end"] {
+            #expect(FeederReview.pilotProfileSummary.contains(part))
+        }
+        #expect(!FeederReview.pilotProfileSummary.localizedCaseInsensitiveContains("standard area"))
+        for part in ["Leading corners", "clip", "Double-feed detection", "device default", "not confirmed"] {
+            #expect(FeederReview.pilotWarning.contains(part))
+        }
+        #expect(FeederReview.pilotStackSafetyNote.contains("single-card pass"))
+        #expect(FeederReview.pilotStackSafetyNote.contains("does not make a stack safe"))
+        for part in [FeederReview.pilotStackSafetyNote, "Confirm each load separately",
+                     "thick cards", "questionable stock", "protected card", "photos or files"] {
+            #expect(FeederReview.pilotStackNote.contains(part))
+        }
+        #expect(!FeederReview.pilotStackNote.localizedCaseInsensitiveContains("smaller trial"))
+        let scanViewURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/CardGradingApp/Views/ScanView.swift").standardizedFileURL
+        let scanView = try String(contentsOf: scanViewURL, encoding: .utf8)
+        #expect(scanView.contains("FeederReview.pilotProfileSummary"))
+        #expect(scanView.contains("FeederReview.pilotWarning"))
+        #expect(scanView.contains("FeederReview.pilotStackNote"))
+        #expect(!scanView.localizedCaseInsensitiveContains("standard area"))
+        #expect(!scanView.localizedCaseInsensitiveContains("smaller trial"))
+    }
+
+    @Test("Feeder preflight and discovery never follow redirects or reuse a cached ping")
+    func feederPreflightRedirect() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        defer { MockURLProtocol.handler = nil }
+        for route in ["/api/ping", "/api/scanners/v1", "/api/scan/v1"] {
+            let seen = RequestLog()
+            MockURLProtocol.handler = { request in
+                let url = request.url!
+                seen.record(path: url.path, query: "", body: Data())
+                if url.path == "/api/ping" || url.path == "/api/scanners/v1" {
+                    #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+                    #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-cache")
+                }
+                if url.path == route {
+                    return (HTTPURLResponse(url: url, statusCode: 307, httpVersion: nil,
+                                            headerFields: ["Location": "http://library.test/replacement"])!, Data())
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"feeder_routes_v1":true,"feeder_confirmation":true}"#.utf8))
+            }
+            do {
+                if route == "/api/scanners/v1" { _ = try await api.fetchScanners() }
+                else {
+                    _ = try await api.startScan(profile: .standard, batch: "box03", resolution: 300, device: "test", fullArea: false,
+                                                flip: false, singleSided: false, secondLook: false, requestID: UUID())
+                }
+                Issue.record("Accepted a redirect at \(route)")
+            } catch APIError.networkError(_) where route == "/api/ping" {
+            } catch APIError.httpError(307, _) where route == "/api/scanners/v1" {
+            } catch APIError.feederStatusUnknown(307) where route == "/api/scan/v1" {}
+            #expect(seen.last(path: route) != nil && seen.last(path: "/replacement") == nil)
+            if route != "/api/scan/v1" { #expect(seen.last(path: "/api/scan/v1") == nil) }
+        }
+    }
+
+    @Test("Only JSON booleans advertise independent feeder safeguards")
+    func feederCapabilities() throws {
+        func ping(_ json: String) throws -> PingInfo {
+            try JSONDecoder().decode(PingInfo.self, from: Data(json.utf8))
+        }
+        let ordinary = try ping(#"{"feeder_routes_v1":true,"feeder_confirmation":true}"#)
+        #expect(ordinary.feederConfirmation && ordinary.feederRoutesV1 && !ordinary.ff680wPilot)
+        let legacy = try ping(#"{"ff680w_pilot":true}"#)
+        #expect(!legacy.feederConfirmation && !legacy.feederRoutesV1 && legacy.ff680wPilot)
+        #expect(!legacy.savedScanRoutesV1 && !legacy.protectedRoutesV1)
+        let files = try ping(#"{"saved_scan_routes_v1":true,"protected_routes_v1":true}"#)
+        #expect(files.savedScanRoutesV1 && files.protectedRoutesV1 && !files.feederRoutesV1)
+        for value in ["false", "1", "null", #""true""#, "[]", "{}"] {
+            let info = try ping(#"{"feeder_routes_v1":\#(value),"feeder_confirmation":\#(value),"ff680w_pilot":\#(value),"protected_cards":true}"#)
+            #expect(!info.feederConfirmation && !info.feederRoutesV1 && !info.ff680wPilot && info.protectedCards)
+            let malformed = try ping(#"""
+            {"targeted_rescans":\#(value),"guided_rescans":\#(value),"protected_cards":\#(value),"protected_retries":\#(value),
+             "saved_scan_routes_v1":\#(value),"protected_routes_v1":\#(value)}
+            """#)
+            #expect(!malformed.targetedRescans && !malformed.guidedRescans)
+            #expect(!malformed.protectedCards && !malformed.protectedRetries)
+            #expect(!malformed.savedScanRoutesV1 && !malformed.protectedRoutesV1)
+        }
+    }
+
+    @Test("A redirect cannot replay a confirmed pilot POST on the standard feeder")
+    func feederRedirect() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        let seen = RequestLog()
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: "", body: Data())
+            if url.path == "/api/scan/ff680w/v1" {
+                return (HTTPURLResponse(url: url, statusCode: 307, httpVersion: nil,
+                                        headerFields: ["Location": "http://library.test/api/scan"])!, Data())
+            }
+            let body = url.path == "/api/ping" ? #"{"feeder_routes_v1":true,"feeder_confirmation":true,"ff680w_pilot":true}"# : #"{"number":42,"state":"running"}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        do {
+            _ = try await api.startScan(profile: .ff680w, batch: "box03", resolution: 600, device: "epsonds:net:pretend",
+                fullArea: false, flip: false, singleSided: false, secondLook: false, requestID: UUID(), pilotCards: 1)
+            Issue.record("The confirmed pilot followed a redirect")
+        } catch APIError.feederStatusUnknown(307) {}
+        #expect(seen.last(path: "/api/scan/ff680w/v1") != nil && seen.last(path: "/api/scan/v1") == nil)
+        #expect(seen.last(path: "/api/scan") == nil && seen.last(path: "/api/scan/ff680w") == nil)
+    }
+
+    @Test("Protected cards retain prices and an owner grade without offering automatic estimates")
+    func protectedCardReview() throws {
+        let json = """
+        {"card_id":"P","protection":"detected","front_original":"one.tif","back_original":"two.tif",
+         "front_file":"a.jpg","ai_grade":"10","scan_grade":"9","ai_expected":"9.5","price_ungraded":"3.50"}
+        """
+        var card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        #expect(card.isProtected && card.frontOriginal == "one.tif" && card.backOriginal == "two.tif")
+        #expect(!card.hasAIGrade && card.aiGradeNumber == nil && card.aiExpectedGrade == nil)
+        #expect(card.review.grade == nil && card.review.source == .none && card.review.comparison == nil)
+        #expect(card.priceUngraded == "3.50" && CardLogic.primaryGrade(of: card) == nil)
+        #expect(card.gradeAction(expanded: true) == nil && card.gradeAction(expanded: false) == nil)
+        let loose = Card(cardId: "L")
+        func matching(_ filter: CardFilter) -> [String] {
+            CardLogic.filterAndSort(cards: [card, loose], search: "", batch: "", filter: filter,
+                                    sort: .scan, activeSet: nil).map(\.cardId)
+        }
+        #expect(matching(.protected) == ["P"])
+        #expect(matching(.notAIGraded) == ["L"])
+        card.ownGrade = "6"
+        #expect(card.review.source == .owner && CardLogic.primaryGrade(of: card) == 6)
+        var edit = CardEditDraft(card)
+        #expect(edit.edits.isEmpty)
+        edit.values.protection = ""
+        #expect(edit.edits.map(\.id) == ["protection"] && edit.edits.first?.draft == "")
+    }
+
+    @Test("A protected capture survives splitting and restart and requires a capable server")
+    func protectedCardUpload() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let queue = UploadQueue(directory: folder)
+        let cards = Array(repeating: CapturedCard(front: Data([1, 2])), count: 41)
+        do {
+            try await queue.add(batch: "box", cards: cards, singleSided: true, secondLook: true, protectedCards: true)
+            Issue.record("A protected batch was queued as a second look")
+        } catch UploadQueueError.invalidTarget {}
+        try await queue.add(batch: "box", cards: cards, singleSided: true, secondLook: false,
+                            destination: .sample("http://library.test"), protectedCards: true)
+        let reopened = UploadQueue(directory: folder)
+        let captures = await reopened.captures()
+        #expect(captures.count == 2 && captures.allSatisfy { $0.protectedCards == true })
+        let capture = try #require(captures.first)
+        let items = try #require(await reopened.uploadItems(for: capture))
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        var ping = #"{"ok":true,"library":"/cards"}"#
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: "", body: MockURLProtocol.bodyData(of: request))
+            let body = url.path == "/api/ping" ? ping : #"{"number":42,"state":"running"}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        do {
+            _ = try await api.upload(capture, items: items)
+            Issue.record("An older server received protected images")
+        } catch APIError.httpError(412, _) {}
+        #expect(seen.last(path: "/api/upload") == nil)
+        ping = #"{"ok":true,"app":"card-grading","library":"/cards","library_key":"A","protected_cards":true,"protected_routes_v1":true}"#
+        _ = try await api.upload(capture, items: items)
+        _ = try await api.startImportFolder(batch: "box", folder: "/in", singleSided: true,
+                                            secondLook: false, protectedCards: true)
+        _ = try await api.uploadCards(batch: "box", cards: items, singleSided: true, protectedCards: true,
+                                      uploadId: "folder", scanPairing: .fronts)
+        for path in ["/api/import", "/api/upload", "/api/upload/scans"] {
+            #expect(seen.last(path: path + "/v1")?.json["protected"] as? Bool == true)
+            #expect(seen.last(path: path) == nil)
+        }
+    }
+
+    private func reviewedCopy(_ scan: Card, _ earlier: Card, on api: APIClient,
+                              candidates: [String] = []) throws -> CopyReview.Approval {
+        let pair = CopyReview(scan, earlier: earlier, client: api, scanVersion: 3, earlierVersion: 4,
+                              candidates: candidates)
+        var faces = CopyReview.Faces()
+        for id in [scan.id, earlier.id] {
+            for side in RepairSide.allCases { faces.show(pair, cardID: id, side: side, available: true) }
+        }
+        return try #require(faces.confirm(pair, physicallyVerified: true))
+    }
+
+    private func copyCard(_ id: String) -> Card {
+        var card = Card(cardId: id)
+        card.frontFile = "\(id)-front.jpg"
+        card.backFile = "\(id)-back.jpg"
+        card.cardCode = "C"
+        card.editVersion = "version-\(id)"
+        card.scannedAt = "pass-\(id)"
+        return card
+    }
+
+    private var lateralFixture: String {
+        """
+        {"half_turn":["back"],"lateral_versions":{"target":"version-A","scan":"version-B"},
+         "lateral_print":{"front":{"offset_mm":-0.83,"range_mm":[-0.91,-0.79]},
+                          "back":{"offset_mm":1.39,"range_mm":[1.32,1.42]}}}
+        """
+    }
+
+    private func linkedPass(_ id: String, extra: Int) throws -> Card {
+        var card = copyCard(id)
+        card.sides = "checked"
+        card.dpi = "600"
+        card.duplicate = id == "A" ? "" : "rescan"
+        card.sameAs = id == "A" ? "other" : "A"
+        card.cornersSeen = "4"
+        card.backCornersSeen = "4"
+        card.backingSites = "back top-left|back top-right|front bottom-left|front bottom-right|front top-left|front top-right"
+        card.backingReview = "back bottom-left|back bottom-right"
+        card.frontOriginal = "\(id)-front.tif"
+        card.backOriginal = "\(id)-back.tif"
+        card.frontBacking = #"{"paired":true,"dpi":600,"extra":90}"#
+        card.backBacking = #"{"paired":true,"dpi":600,"extra":\#(extra)}"#
+        let review = #"{"action":"inspect","ai_paused":true,"front_corners":4,"back_corners":4}"#
+        card.gradeReview = try JSONDecoder().decode(GradeReview.self, from: Data(review.utf8))
+        return card
+    }
+
+    @Test("Held corners link only to paired JPEGs with extra rows on the affected face of this copy")
+    func linkedBackingOriginals() throws {
+        let a = try linkedPass("A", extra: 11), b = try linkedPass("B", extra: 14), c = try linkedPass("C", extra: 0)
+        var other = try linkedPass("other", extra: 23)
+        other.duplicate = ""
+        other.sameAs = "A"
+        let data = try JSONEncoder().encode([a, b, c, other])
+        let cards = try JSONDecoder().decode([Card].self, from: data)
+        let inspection = try #require(BackingInspection(cards[2], in: cards))
+        #expect(inspection.primary == "A" && inspection.passes == 3)
+        #expect(inspection.scanIDs == ["A", "B", "C"])
+        #expect(inspection.supported == 6 && inspection.held == ["back bottom-left", "back bottom-right"])
+        #expect(inspection.originals.map(\.id) == ["original/A/back", "original/B/back"])
+        #expect(inspection.originals.map(\.extra) == [11, 14])
+        #expect(cards[2].aiGradingPaused && !cards[2].canRequestAIGrade)
+        #expect(a.hasLinkedScans(in: cards) && !other.hasLinkedScans(in: cards))
+        for invalid in [#"{"paired":false,"dpi":600,"extra":4}"#, #"{"paired":true,"dpi":300,"extra":4}"#,
+                        #"{"paired":true,"dpi":600,"extra":4,"issue":"orientation"}"#, "broken"] {
+            var stale = b
+            stale.backBacking = invalid
+            #expect(BackingInspection(c, in: [a, stale, c])?.originals.map(\.scanID) == ["A"])
+        }
+        var blocked = b
+        blocked.protection = "manual"
+        #expect(BackingInspection(c, in: [a, blocked, c]) == nil)
+        blocked = b
+        blocked.specimenID = "different-copy"
+        #expect(BackingInspection(c, in: [a, blocked, c]) == nil)
+        #expect(BackingInspection(c, in: [b, c]) == nil)
+    }
+
+    private func cornerFixture(opposite: Bool = false) -> String {
+        func page(_ digest: String, _ measured: String, _ held: Bool = false) -> String {
+            """
+            {"measured":\(measured),"backed":\(held ? "[]" : measured),"review":\(held ? measured : "[]"),
+             "extra_rows":\(held ? 11 : 0),"image_sha256":"\(String(repeating: digest, count: 64))"}
+            """
+        }
+        let bottom = #"["bl","br"]"#, top = #"["tl","tr"]"#
+        let records = """
+        "corner_sources":{"version":1,"target":{"front":\(page("a", bottom)),"back":\(page("b", bottom, true))},
+          "scan":{"front":\(page("c", opposite ? top : bottom)),"back":\(page("d", opposite ? bottom : top, !opposite))}},
+        """
+        return "{" + records + lateralFixture.dropFirst()
+    }
+
+    @Test("The selected scans can cover the same four tips after aligning just the back")
+    func linkedCornerRequest() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!,
+                            session: URLSession(configuration: config), libraryKey: "abc")
+        let fixture = cornerFixture()
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(request.httpMethod == "GET" && url.path == "/api/rescans/alignment")
+            #expect(url.query == "card_id=B&target_id=A&corner_sources=1")
+            #expect(request.value(forHTTPHeaderField: "X-Card-Library") == "abc")
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(fixture.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let a = try linkedPass("A", extra: 11), b = try linkedPass("B", extra: 11)
+        let pair = CopyReview(b, earlier: a, client: api, scanVersion: 1, earlierVersion: 1, candidates: [])
+        let result = try await api.compareLinkedCorners(pair)
+        let corners = try #require(result.pairCorners(for: pair, current: pair, turnedFaces: ["back"], manuallyTurned: []))
+        #expect(corners.measured == 4 && corners.backed == 2 && corners.review == 2)
+        #expect(corners.back.scan == [.bl, .br] && corners.back.review == [.bl, .br])
+        #expect(corners.front.scan == [.bl, .br] && corners.front.backed == [.bl, .br])
+        #expect(result.pairCorners(for: pair, current: pair, turnedFaces: [], manuallyTurned: []) == nil)
+        #expect(result.pairCorners(for: pair, current: pair, turnedFaces: ["back"], manuallyTurned: ["back"]) == nil)
+        #expect(result.pairCorners(for: pair, current: nil, turnedFaces: ["back"], manuallyTurned: []) == nil)
+
+        let opposite = try JSONDecoder().decode(APIClient.ScanComparison.self, from: Data(cornerFixture(opposite: true).utf8))
+        let other = CopyReview(try linkedPass("B", extra: 0), earlier: a, client: api, scanVersion: 2,
+                               earlierVersion: 1, candidates: [])
+        let turned = try #require(opposite.pairCorners(for: other, current: other, turnedFaces: ["back"], manuallyTurned: []))
+        #expect(turned.measured == 8 && turned.backed == 6 && turned.review == 2)
+        #expect(turned.back.scan == [.tl, .tr] && turned.back.review == [.bl, .br])
+    }
+
+    @Test("Stale, unlinked, protected and unsupported comparisons never supply per-pass claims")
+    func linkedCornerGuards() throws {
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, libraryKey: "abc")
+        let a = try linkedPass("A", extra: 11), b = try linkedPass("B", extra: 11)
+        func coverage(_ json: String, scan: Card, target: Card) throws -> PairCorners? {
+            let pair = CopyReview(scan, earlier: target, client: api, scanVersion: 1, earlierVersion: 1, candidates: [])
+            let result = try JSONDecoder().decode(APIClient.ScanComparison.self, from: Data(json.utf8))
+            return result.pairCorners(for: pair, current: pair, turnedFaces: result.halfTurn, manuallyTurned: [])
+        }
+        let fixture = cornerFixture()
+        #expect(try coverage(lateralFixture, scan: b, target: a) == nil)
+        #expect(try coverage(fixture, scan: a, target: b) == nil)
+        for (text, bad) in [(#""version":1"#, #""version":2"#), ("version-A", "stale"),
+                            (#""br""#, #""bl""#), (#""tr""#, #""bad""#), ("extra_rows\":11", "extra_rows\":0"),
+                            ("image_sha256", "missing"), ("lateral_print", "missing"),
+                            (#""review":[]"#, #""review":["tl"]"#), (#""half_turn":"#, #""unaligned":["front"],"half_turn":"#)] {
+            #expect(try coverage(fixture.replacingOccurrences(of: text, with: bad), scan: b, target: a) == nil)
+        }
+        for change: (inout Card) -> Void in [
+            { $0.protection = "manual" }, { $0.duplicate = "" }, { $0.sameAs = "C" }, { $0.sides = "" },
+            { $0.positionConflict = true }, { $0.backingSites = "pair" }, { $0.frontFile = $0.backFile },
+            { $0.specimenID = "different-copy" }
+        ] {
+            var invalid = b
+            change(&invalid)
+            #expect(try coverage(fixture, scan: invalid, target: a) == nil)
+        }
+    }
+
+    @Test("A fresh read shows signed shifts in the displayed reference frame, without approving a link")
+    func lateralPrintRead() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!,
+                            session: URLSession(configuration: config), libraryKey: "abc")
+        let fixture = lateralFixture
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(request.httpMethod == "GET")
+            #expect(url.path == "/api/rescans/alignment" && url.query == "card_id=B&target_id=A")
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+            #expect(request.value(forHTTPHeaderField: "X-Card-Library") == "abc")
+            #expect(MockURLProtocol.bodyData(of: request).isEmpty)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(fixture.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        var scan = copyCard("B")
+        scan.secondLook = "review"
+        let pair = CopyReview(scan, earlier: copyCard("A"), client: api, scanVersion: 1, earlierVersion: 1, candidates: ["A"])
+        let result = try await api.compareScans(scan: "B", original: "A")
+        let value = try #require(result.printPlacement(for: pair, current: pair, turnedFaces: ["back"]))
+        #expect(value.target == "A" && value.scan == "B")
+        #expect(value.front.estimate == "≈ −0.8 mm left" && value.front.range == "−0.9 to −0.8 mm")
+        #expect(value.back.estimate == "≈ +1.4 mm right" && value.back.range == "+1.3 to +1.4 mm")
+        #expect(result.printPlacement(for: pair, current: pair, turnedFaces: []) == nil)
+        #expect(result.printPlacement(for: pair, current: pair, turnedFaces: ["front", "back"]) == nil)
+        #expect(pair.linkIssue == nil && CopyReview.Faces().confirm(pair, physicallyVerified: true) == nil)
+    }
+
+    @Test("Both faces and versions must validate together, leaving existing alignment warnings intact")
+    func lateralPrintValidation() throws {
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, libraryKey: "abc")
+        let pair = CopyReview(copyCard("B"), earlier: copyCard("A"), client: api,
+                              scanVersion: 1, earlierVersion: 1, candidates: [])
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(positiveInfinity: "Inf", negativeInfinity: "-Inf", nan: "NaN")
+        for (key, bad) in [
+            ("lateral_print", "other"), ("lateral_versions", "other"), ("version-A", "new"), ("version-B", "new"),
+            ("target", "other"), ("front", "other"), (#""back":{"offset_mm""#, #""back":{"other""#),
+            ("-0.83", "true"), ("-0.83", #""NaN""#), ("1.42", #""Inf""#), ("-0.91", "1e999"),
+            ("-0.91", "-0.81"), ("1.42", "1.38"), ("1.32,1.42", "1.32"), ("1.32,1.42", "1.42,1.32"),
+            ("1.32,1.42", "1.32,1.39,1.42"), (#"["back"]"#, #"["unknown"]"#), (#"["back"]"#, #"["back","back"]"#),
+            (#"["back"]"#, #"["back"],"print_conflict":["front"]"#), (#"["back"]"#, #"["back"],"unaligned":["back"]"#)
+        ] {
+            let json = lateralFixture.replacingOccurrences(of: key, with: bad)
+            let result = try decoder.decode(APIClient.ScanComparison.self, from: Data(json.utf8))
+            #expect(result.printPlacement(for: pair, current: pair, turnedFaces: result.halfTurn) == nil, "\(key) → \(bad)")
+            if bad.contains("conflict") || bad.contains("unaligned") { #expect(result.warning != nil) }
+        }
+        let legacy = try decoder.decode(APIClient.ScanComparison.self, from: Data(#"{"half_turn":["back"]}"#.utf8))
+        #expect(legacy.halfTurn == ["back"] && legacy.warning == nil)
+        #expect(legacy.printPlacement(for: pair, current: pair, turnedFaces: ["back"]) == nil)
+    }
+
+    @Test("Reversing roles needs a fresh reading, and a changed library, image or selection retires it")
+    func lateralPrintSelection() throws {
+        let url = URL(string: "http://library.test")!
+        let api = APIClient(baseURL: url, libraryKey: "abc")
+        func review(_ scan: Card, _ target: Card, client: APIClient? = nil, revision: Int = 1, choices: [String] = []) -> CopyReview {
+            CopyReview(scan, earlier: target, client: client ?? api, scanVersion: revision, earlierVersion: 1, candidates: choices)
+        }
+        let a = copyCard("A"), b = copyCard("B")
+        let pair = review(b, a), reversed = review(a, b)
+        let result = try JSONDecoder().decode(APIClient.ScanComparison.self, from: Data(lateralFixture.utf8))
+        for current: CopyReview? in [
+            nil, reversed, review(b, copyCard("C")), review(b, a, revision: 2), review(b, a, choices: ["C"]),
+            review(b, a, client: APIClient(baseURL: url, libraryKey: "other"))
+        ] {
+            #expect(result.printPlacement(for: pair, current: current, turnedFaces: ["back"]) == nil)
+        }
+        #expect(result.printPlacement(for: reversed, current: reversed, turnedFaces: ["back"]) == nil)
+        let fresh = lateralFixture.replacingOccurrences(of: #""target":"version-A","scan":"version-B""#,
+                                                       with: #""target":"version-B","scan":"version-A""#)
+            .replacingOccurrences(of: "-0.83", with: "-0.01").replacingOccurrences(of: "-0.91,-0.79", with: "-0.02,0.01")
+        let rotated = try JSONDecoder().decode(APIClient.ScanComparison.self, from: Data(fresh.utf8))
+        let value = try #require(rotated.printPlacement(for: reversed, current: reversed, turnedFaces: ["back"]))
+        #expect(value.target == "B" && value.scan == "A")
+        #expect(value.front.estimate == "≈ 0.0 mm" && value.front.range == nil)
+        #expect(value.back.estimate == "≈ +1.4 mm right")
+        for change: (inout Card) -> Void in [
+            { $0.editVersion = nil }, { $0.backFile = "" }, { $0.frontFile = a.frontFile }, { $0.cardCode = "other" },
+            { $0.positionConflict = true }, { $0.rescanBlocked = "Blocked" }, { $0.protection = "manual" },
+            { $0.secondLook = "review" }, { $0.duplicate = "rescan"; $0.sameAs = "C" }
+        ] {
+            var scan = b
+            change(&scan)
+            let invalid = review(scan, a)
+            #expect(result.printPlacement(for: invalid, current: invalid, turnedFaces: ["back"]) == nil)
+        }
+    }
+
+    @Test("Only four distinct, currently displayed faces and explicit physical verification permit a link")
+    func copyReviewEvidence() throws {
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, libraryKey: "abc")
+        var scan = copyCard("B")
+        scan.sameAs = "A"
+        let earlier = copyCard("A")
+        func review(_ b: Card, _ a: Card, _ revision: Int = 1, choices: [String] = []) -> CopyReview {
+            CopyReview(b, earlier: a, client: api, scanVersion: revision, earlierVersion: 1, candidates: choices)
+        }
+        let pair = review(scan, earlier)
+        var faces = CopyReview.Faces()
+        for id in ["A", "B"] {
+            for side in RepairSide.allCases {
+                #expect(!faces.canConfirm(pair))
+                faces.show(pair, cardID: id, side: side, available: true)
+                faces.show(pair, cardID: id, side: side, available: true)
+            }
+        }
+        #expect(faces.canConfirm(pair))
+        #expect(faces.confirm(pair, physicallyVerified: false) == nil)
+        #expect(faces.confirm(pair, physicallyVerified: true)?.review == pair)
+        for id in ["A", "B"] {
+            for side in RepairSide.allCases {
+                faces.show(pair, cardID: id, side: side, available: false)
+                faces.show(pair, cardID: "C", side: side, available: true)
+                #expect(faces.confirm(pair, physicallyVerified: true) == nil)
+                faces.show(pair, cardID: id, side: side, available: true)
+            }
+        }
+        let fresh = review(scan, earlier, 2)
+        #expect(fresh != pair && !faces.canConfirm(fresh))
+        faces.show(fresh, cardID: scan.id, side: .front, available: true)
+        #expect(!faces.canConfirm(pair) && !faces.canConfirm(fresh))
+        for change: (inout Card) -> Void in [
+            { $0.editVersion = nil }, { $0.editVersion = "" }, { $0.frontFile = "" }, { $0.backFile = " " },
+            { $0.backFile = $0.frontFile }, { $0.rescanBlocked = "Same physical pass" },
+            { $0.cardCode = "" }, { $0.cardCode = "another" }, { $0.duplicate = "rescan" }
+        ] {
+            var b = scan, a = earlier
+            change(&b)
+            change(&a)
+            #expect(review(b, earlier).linkIssue != nil)
+            #expect(review(scan, a).linkIssue != nil)
+        }
+        var pending = scan
+        pending.secondLook = "review"
+        #expect(review(pending, earlier, choices: ["X"]).linkIssue != nil)
+        #expect(review(pending, earlier, choices: ["X", "A"]).linkIssue == nil)
+        #expect(review(scan, copyCard("D")).linkIssue != nil)
+        var unknown = earlier
+        unknown.cardCode = ""
+        scan.cardCode = ""
+        #expect(review(scan, unknown).linkIssue != nil)
+        scan.cardCode = "  "
+        unknown.cardCode = scan.cardCode
+        #expect(review(scan, unknown).linkIssue != nil)
+    }
+
+    @Test("File reuse is a clue, never a replacement for the comparison target or a release of a server hold")
+    func copyReviewProjection() throws {
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, libraryKey: "abc")
+        let base = #"{"card_id":"B","same_as":"A","front_file":"bf","back_file":"bb","card_code":"C","edit_version":"b""#
+        func scan(_ fields: String) throws -> Card {
+            try JSONDecoder().decode(Card.self, from: Data((base + fields + "}").utf8))
+        }
+        let plain = try scan("")
+        #expect(plain.repeatedFileNotice == nil && plain.rescanBlocked == nil)
+        let different = try scan(#","same_files_as":"D""#)
+        let warning = try #require(different.repeatedFileNotice)
+        #expect(warning.contains("D") && warning.contains("A") && warning.contains("all three"))
+        #expect(different.sameAs == "A")
+        #expect(try scan(#","same_files_as":"A""#).repeatedFileNotice?.contains("all three") == false)
+        let earlier = copyCard("A")
+        let proof = try reviewedCopy(different, earlier, on: api)
+        #expect(proof.review.earlier.id == "A")
+        for block in [#""Different cards in one pass.""#, "false", "1", "null", "[]"] {
+            let held = try scan(",\"same_files_as\":\"D\",\"rescan_blocked\":" + block)
+            let reopened = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(held))
+            #expect(held == reopened && reopened.repeatedFileNotice == warning)
+            let pair = CopyReview(reopened, earlier: earlier, client: api, scanVersion: 0, earlierVersion: 0, candidates: [])
+            #expect(pair.linkIssue?.isEmpty == false)
+            #expect(pair.linkIssue == reopened.rescanBlocked)
+        }
+    }
+
+    @Test("A reviewed pair cannot authorize another target, connection, version, bulk link or implicit undo")
+    func copyReviewRequests() async throws {
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let url = URL(string: "http://library.test")!
+        let api = APIClient(baseURL: url, session: session, libraryKey: "abc")
+        let switched = APIClient(baseURL: url, session: session, libraryKey: "abc")
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: "", body: MockURLProtocol.bodyData(of: request))
+            let body = #"{"card_id":"B","changed":1,"linked":false,"activity_id":"undo-id"}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let earlier = copyCard("A")
+        var scan = copyCard("B")
+        scan.sameAs = earlier.id
+        scan.sameFilesAs = "D"
+        let proof = try reviewedCopy(scan, earlier, on: api)
+        let group = try #require(DuplicateSelection(cards: [scan], source: "here", libraryKey: "abc"))
+        await #expect(throws: APIError.self) { try await api.decideDuplicates(group, duplicate: "rescan") }
+        await #expect(throws: APIError.self) { try await api.compareDuplicate(scan, with: earlier, sameCopy: true) }
+        for action in ["copy", "rescan"] {
+            await #expect(throws: APIError.self) {
+                try await api.updateCard("B", changes: ["duplicate": action], version: "b")
+            }
+        }
+        await #expect(throws: APIError.self) { try await api.updateCard("B", changes: ["duplicate": ""]) }
+        await #expect(throws: APIError.self) {
+            try await api.updateCard("B", changes: ["duplicate": "", "player": "Changed"], version: "new")
+        }
+        await #expect(throws: APIError.self) {
+            try await switched.compareDuplicate(scan, with: earlier, sameCopy: true, approval: proof)
+        }
+        for change: (inout Card) -> Void in [
+            { $0.editVersion = "newer" }, { $0.imageRevision = "newer" }, { $0.backFile = "changed.jpg" },
+            { $0.rescanBlocked = "Different physical cards" }, { $0.duplicate = "copy" }, { $0.sameFilesAs = "X" }
+        ] {
+            var new = scan, old = earlier
+            change(&new)
+            change(&old)
+            await #expect(throws: APIError.self) {
+                try await api.compareDuplicate(new, with: earlier, sameCopy: true, approval: proof)
+            }
+            await #expect(throws: APIError.self) {
+                try await api.compareDuplicate(scan, with: old, sameCopy: true, approval: proof)
+            }
+        }
+        var pending = scan
+        pending.secondLook = "review"
+        let match = try reviewedCopy(pending, earlier, on: api, candidates: ["A", "D"])
+        await #expect(throws: APIError.self) {
+            try await api.resolveRescan(pending, original: copyCard("D"), approval: match)
+        }
+        await #expect(throws: APIError.self) { try await api.resolveRescan(pending, original: nil, approval: match) }
+        await #expect(throws: APIError.self) {
+            try await api.compareDuplicate(scan, with: earlier, sameCopy: false, approval: proof)
+        }
+        for path in ["/api/duplicates/confirm", "/api/rescans/match", "/api/card/B"] {
+            #expect(seen.last(path: path) == nil)
+        }
+
+        scan.backFile = ""
+        scan.rescanBlocked = "Different cards in one pass"
+        let copies = try await api.compareDuplicate(scan, with: earlier, sameCopy: false)
+        #expect(copies.activityID == "undo-id")
+        let sent = try #require(seen.last(path: "/api/duplicates/confirm")?.json)
+        #expect(sent["duplicate"] as? String == "copy")
+        #expect(sent["comparison"] as? [String: String] == ["A": "version-A"])
+        #expect(sent["_versions"] as? [String: String] == ["B": "version-B"])
+        pending.rescanBlocked = scan.rescanBlocked
+        let kept = try await api.resolveRescan(pending, original: nil)
+        #expect(!kept.linked && kept.activityID == "undo-id")
+        let separate = try #require(seen.last(path: "/api/rescans/match")?.json)
+        #expect(separate["decision"] as? String == "separate" && separate["target_id"] == nil)
+        #expect(separate["_versions"] as? [String: String] == ["B": "version-B"])
+        _ = try await api.updateCard("B", changes: ["duplicate": ""], version: "b-new")
+        #expect(seen.last(path: "/api/card/B")?.json as? [String: String] == ["duplicate": "", "_version": "b-new"])
+        #expect(seen.last(path: "/api/ping") == nil)
+    }
+
+    @Test("Comparison rejects old thumbnails, changed face versions, withdrawn targets and stale libraries")
+    @MainActor func copyReviewStore() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "CardGradingKitTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            MockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let cache = OfflineCache(directory: dir.appendingPathComponent("cache"))
+        let store = AppStore(defaultServerURL: "http://library.test:8765", cache: cache,
+                             guideStore: OfflineGuideStore(directory: dir.appendingPathComponent("guide")),
+                             uploadQueue: UploadQueue(directory: dir.appendingPathComponent("queue")),
+                             userDefaults: defaults, session: URLSession(configuration: config))
+        let fixture = """
+        {"library":"first","home":{"source":{"key":"abc","label":"Mac","host":"Office","name":"first"},
+         "tasks":[],"recent":[],"batch":"one","boxes":[]},"cards":[],
+         "rescan_center":[{"card_id":"B","kind":"match","priority":-1,"pulled":false,"requested":false,
+         "locations":[],"target_id":"A","reason":"Compare scans","candidates":["A","D"]}]}
+        """
+        store.state = try JSONDecoder().decode(AppState.self, from: Data(fixture.utf8))
+        let earlier = copyCard("A")
+        var pending = copyCard("B")
+        pending.secondLook = "review"
+        store.state.cards = [earlier, pending, copyCard("D")]
+        store.connectionStatus = .online
+        let api = try #require(store.client)
+        let pair = try #require(store.copyReview(pending, earlier: earlier))
+        #expect(pair.linkIssue == nil)
+        try store.checkCopyReview(pair, using: api)
+
+        for id in ["A", "B"] {
+            let shared = """
+            {"confirmed":0,"items":[{"card_id":"\(id)","version":"v","status":"review","read":false,
+             "can_read":false,"shared_image":false,"shared_faces":"A front · B back"}]}
+            """
+            store.state.identityQueue = try JSONDecoder().decode(IdentityQueue.self, from: Data(shared.utf8))
+            #expect(store.sharedImageIssue(for: id) != nil)
+            #expect(store.reviewableIdentity(for: id) == nil)
+            let held = try #require(store.copyReview(pending, earlier: earlier))
+            #expect(held != pair)
+            #expect(held.linkIssue?.contains("Restore separate images") == true)
+            #expect(throws: APIError.self) { try store.checkCopyReview(pair, using: api) }
+        }
+        let unshared = """
+        {"confirmed":0,"items":[
+         {"card_id":"A","version":"v","status":"review","read":false,"can_read":true},
+         {"card_id":"B","version":"v","status":"review","read":false,"can_read":true}]}
+        """
+        store.state.identityQueue = try JSONDecoder().decode(IdentityQueue.self, from: Data(unshared.utf8))
+        #expect(store.reviewableIdentity(for: "A")?.id == "A")
+        #expect(store.reviewableIdentity(for: "B") == nil)
+        let alert = """
+        "inbox":{"items":[{"card_id":"A","target_id":"","version":"v","reason":"Pair","kind":"pair",
+         "later":false,"shared_image":true,"shared_faces":"A front · C back"}],
+         "identified":0,"opportunities":[],"resume":"","resume_version":""},
+        """
+        var changedHome = try JSONDecoder().decode(AppState.self, from: Data(fixture.replacingOccurrences(
+            of: "\"source\":", with: alert + "\"source\":").utf8))
+        swap(&store.state.home, &changedHome.home)
+        #expect(store.reviewableIdentity(for: "A") == nil)
+        let conflict = try #require(store.copyReview(pending, earlier: earlier))
+        #expect(conflict.linkIssue?.contains("A front · C back") == true)
+        #expect(throws: APIError.self) { try store.checkCopyReview(pair, using: api) }
+        swap(&store.state.home, &changedHome.home)
+        #expect(store.reviewableIdentity(for: "A")?.id == "A")
+        store.state.identityQueue = nil
+        try store.checkCopyReview(pair, using: api)
+
+        let path = pending.backFile
+        await cache.saveImage(Data([5]), etag: "stale", relativePath: store.imageCacheKey(path), width: 1080)
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(url.path == "/image/" + path)
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let ordinary = await store.loadImageData(relativePath: path, width: 1080)
+        let failed = await store.loadImageData(relativePath: path, width: 1080, requireCurrent: true)
+        #expect(ordinary == Data([5]) && failed == nil)
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(url.path == "/image/" + path)
+            #expect(request.value(forHTTPHeaderField: "If-None-Match") == nil)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data([6]))
+        }
+        let live = await store.loadImageData(relativePath: path, width: 1080, requireCurrent: true)
+        #expect(live == Data([6]))
+        var faces = CopyReview.Faces()
+        for id in [pending.id, earlier.id] {
+            for side in RepairSide.allCases { faces.show(pair, cardID: id, side: side, available: true) }
+        }
+        let approval = try #require(faces.confirm(pair, physicallyVerified: true))
+        store.imageVersions[earlier.id] = 1
+        #expect(throws: APIError.self) { try store.checkCopyReview(pair, using: api) }
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(url.path == "/api/ping" && request.httpMethod == "GET")
+            let ping = #"{"ok":true,"app":"card-grading","library_key":"abc","rescan_positions_v1":true}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(ping.utf8))
+        }
+        do {
+            _ = try await api.resolveRescan(pending, original: earlier, approval: approval)
+            Issue.record("The capability check must not revive a stale face approval.")
+        } catch APIError.httpError(let status, _) { #expect(status == 409) }
+        let revised = try #require(store.copyReview(pending, earlier: earlier))
+        try store.checkCopyReview(revised, using: api)
+        store.state.rescanCenter = []
+        #expect(throws: APIError.self) { try store.checkCopyReview(revised, using: api) }
+        #expect(store.copyReview(pending, earlier: earlier)?.linkIssue != nil)
+        store.state.cards[0].editVersion = "new"
+        #expect(store.copyReview(pending, earlier: earlier) == nil)
+        store.state.cards[0] = earlier
+        let beforeSwitch = try #require(store.copyReview(pending, earlier: earlier))
+        store.state.library = "other"
+        #expect(throws: APIError.self) { try store.checkCopyReview(beforeSwitch, using: api) }
+        store.state.library = "first"
+        #expect(throws: APIError.self) { try store.checkCopyReview(beforeSwitch, using: api) }
+        store.connectionStatus = .connecting
+        #expect(store.copyReview(pending, earlier: earlier) == nil)
+        let unavailable = await store.loadImageData(relativePath: path, width: 1080, requireCurrent: true)
+        #expect(unavailable == nil)
+    }
+
+    @Test("A mistaken attestation cannot publish a link or pending request through an older server")
+    func copyReviewServerPreflight() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config),
+                            libraryKey: "abc")
+        var scan = copyCard("B")
+        scan.sameAs = "A"
+        let earlier = copyCard("A")
+        let direct = try reviewedCopy(scan, earlier, on: api)
+        var pending = scan
+        pending.secondLook = "review"
+        let explicit = try reviewedCopy(pending, earlier, on: api, candidates: ["A"])
+        defer { MockURLProtocol.handler = nil }
+        let legacy = #"{"ok":true,"app":"card-grading","library_key":"abc","reviewed_rescans":true"#
+        let valid = legacy + #","rescan_positions_v1":true}"#
+        let replies = [legacy + "}", valid.replacingOccurrences(of: "abc", with: "other"),
+                       valid.replacingOccurrences(of: "card-grading", with: "other"),
+                       valid.replacingOccurrences(of: #""ok":true"#, with: #""ok":false"#)]
+            + ["false", "1", "null", #""true""#, "[]", "{}"].map { legacy + #","rescan_positions_v1":\#($0)}"# }
+        for reply in replies {
+            let seen = RequestLog()
+            MockURLProtocol.handler = { request in
+                let url = request.url!
+                seen.record(path: url.path, query: "", body: Data())
+                #expect(url.path == "/api/ping" && request.httpMethod == "GET")
+                #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+                #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-cache")
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(reply.utf8))
+            }
+            do {
+                _ = try await api.compareDuplicate(scan, with: earlier, sameCopy: true, approval: direct)
+                Issue.record("Unverified server accepted a copy link")
+            } catch APIError.httpError(let status, let message) {
+                #expect(status == 412 && message.contains("Update") && message.contains("separate"))
+            }
+            await #expect(throws: APIError.self) {
+                try await api.resolveRescan(pending, original: earlier, approval: explicit)
+            }
+            #expect(seen.last(path: "/api/ping") != nil)
+            #expect(seen.last(path: "/api/rescans/match") == nil && seen.last(path: "/api/duplicates/confirm") == nil)
+        }
+        for displaced in ["/api/ping", "/api/duplicates/confirm"] {
+            let seen = RequestLog()
+            MockURLProtocol.handler = { request in
+                let url = request.url!
+                seen.record(path: url.path, query: "", body: Data())
+                let actual = url.path == displaced ? URL(string: "http://other.test" + url.path)! : url
+                let body = url.path == "/api/ping" ? valid : #"{"changed":1}"#
+                return (HTTPURLResponse(url: actual, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            await #expect(throws: APIError.self) {
+                try await api.compareDuplicate(scan, with: earlier, sameCopy: true, approval: direct)
+            }
+            #expect((seen.last(path: "/api/duplicates/confirm") == nil) == (displaced == "/api/ping"))
+        }
+    }
+
     @Test("Storage, reviews and copy decisions send their displayed versions and library")
     func organizationRequests() async throws {
         let seen = RequestLog()
@@ -13,6 +873,10 @@ struct CardGradingKitTests {
                                libraryKey: "abc")
         MockURLProtocol.handler = { request in
             let url = request.url!
+            if url.path == "/api/ping" {
+                let ping = #"{"ok":true,"app":"card-grading","library_key":"abc","rescan_positions_v1":true}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(ping.utf8))
+            }
             let key = request.value(forHTTPHeaderField: "X-Card-Library")
             #expect(key == "abc")
             seen.record(path: url.path, query: "", body: MockURLProtocol.bodyData(of: request))
@@ -36,13 +900,23 @@ struct CardGradingKitTests {
         _ = try await client.toggleLater(item)
         #expect(seen.last(path: "/api/inbox")?.json as? [String: String] == [
             "action":"later", "card_id":"B", "version":"work", "library_key":"abc"])
-        let copy = try await client.compareDuplicate(scan, with: original, sameCopy: true)
+        await #expect(throws: APIError.self) { try await client.compareDuplicate(scan, with: original, sameCopy: true) }
+        #expect(seen.last(path: "/api/duplicates/confirm") == nil)
+        original.frontFile = "af"; original.backFile = "ab"; original.cardCode = "C"
+        scan.frontFile = "bf"; scan.backFile = "bb"; scan.cardCode = "C"
+        let approval = try reviewedCopy(scan, original, on: client)
+        let copy = try await client.compareDuplicate(scan, with: original, sameCopy: true, approval: approval)
         #expect(copy.activityID == "event")
         let comparison = try #require(seen.last(path: "/api/duplicates/confirm")?.json)
         #expect(comparison["_versions"] as? [String: String] == ["B":"b2"])
         #expect(comparison["comparison"] as? [String: String] == ["A":"a1"])
         #expect(comparison["duplicate"] as? String == "rescan")
-        let matched = try await client.resolveRescan(scan, original: original)
+        await #expect(throws: APIError.self) { try await client.resolveRescan(scan, original: original) }
+        #expect(seen.last(path: "/api/rescans/match") == nil)
+        var pending = scan
+        pending.secondLook = "review"
+        let match = try reviewedCopy(pending, original, on: client, candidates: [original.id])
+        let matched = try await client.resolveRescan(pending, original: original, approval: match)
         #expect(matched.activityID == "event")
         #expect(seen.last(path: "/api/rescans/match")?.json["_versions"] as? [String: String] == ["B":"b2","A":"a1"])
         var draft = StorageDestination()
@@ -271,6 +1145,9 @@ struct CardGradingKitTests {
             switch url.path {
             case "/api/capture/check": body = #"{"items":\#(items)}"#
             case "/api/capture/decision": body = #"{"accepted":true}"#
+            case "/api/ping":
+                body = #"{"ok":true,"app":"card-grading","library_key":"A","saved_scan_routes_v1":true,"feeder_routes_v1":true,"feeder_confirmation":true}"#
+            case "/api/scan/v1": body = #"{"number":1,"lane":"scan","kind":"scan","state":"running"}"#
             default:
                 body = #"{"number":1,"name":"Import","state":"running","step":"review","quality_review":{"token":"current","total":1,"items":\#(items)}}"#
             }
@@ -283,11 +1160,11 @@ struct CardGradingKitTests {
         let check = try #require(seen.last(path: "/api/capture/check")?.json)
         #expect(check["second_look"] as? Bool == true)
         #expect((check["cards"] as? [[String: String]])?.first?["back"] == pair.back?.base64EncodedString())
-        _ = try await api.startScan(batch: "b", resolution: 300, device: "mock", fullArea: false,
-                                    flip: false, singleSided: false, secondLook: false)
-        _ = try await api.retryFailedScan(name: "test", batch: "b")
+        _ = try await api.startScan(profile: .standard, batch: "b", resolution: 300, device: "mock", fullArea: false,
+                                    flip: false, singleSided: false, secondLook: false, requestID: UUID())
+        _ = try await api.retryFailedScan(name: "test", batch: "b", revision: String(repeating: "a", count: 64))
         let job = try await api.startImportFolder(batch: "b", folder: "/mock", singleSided: false, secondLook: false)
-        for path in ["/api/scan", "/api/failed_scans/retry", "/api/import"] {
+        for path in ["/api/scan/v1", "/api/failed_scans/retry/v1", "/api/import"] {
             #expect(seen.last(path: path)?.json["check_before_add"] as? Bool == true)
         }
         let review = try #require(job.qualityReview)
@@ -374,6 +1251,8 @@ struct CardGradingKitTests {
         let card = Card(cardId: "box01-0001", batch: "box01")
         store.scanResolution = 300
         store.scanSingleSided = true
+        store.prepareRescan(for: Card(cardId: "protected", batch: "box01", protection: "detected"))
+        #expect(store.preparedRescanID == nil && !store.scanSecondLook && store.scanSingleSided)
         store.prepareRescan(for: card)
         #expect(store.scanBatch == "box01" && store.selectedTab == .scan)
         #expect(store.scanSecondLook && !store.scanSingleSided && store.preparedRescanID == card.cardId)
@@ -430,12 +1309,18 @@ struct CardGradingKitTests {
         let original = Card(cardId: "box01-0004", batch: "box01", scannedAt: "stamp", cardCode: "1975_310")
         store.serverURLString = "http://library.test"
         store.state.library = "/cards"
+        store.state.cards = [original]
         store.prepareRescan(for: original)
         let target = try #require(store.preparedTarget)
+        let draft = store.captureDraft()
         let pair = CapturedCard(front: Data([1, 2]), back: Data([3, 4]))
-        let refused = await store.keepCapture(batch: "box01", cards: [pair, pair], singleSided: false, secondLook: true)
-        #expect(!refused && store.preparedTarget == target)
-        let saved = await store.keepCardShowPhoto(front: pair.front, back: pair.back)
+        do {
+            try await store.keepCapture(draft, cards: [pair, pair], singleSided: false)
+            Issue.record("A second card was attached to one physical copy")
+        } catch UploadQueueError.invalidTarget {}
+        #expect(store.preparedTarget == target)
+        let saved = try await store.keepCapture(draft, cards: [pair], singleSided: false)
+        store.stopUploads()
         #expect(saved && store.preparedTarget == nil && !store.scanSecondLook)
         let reopened = UploadQueue(directory: folder)
         let captures = await reopened.captures()
@@ -450,7 +1335,7 @@ struct CardGradingKitTests {
         MockURLProtocol.handler = { request in
             let url = request.url!
             seen.record(path: url.path, query: "", body: MockURLProtocol.bodyData(of: request))
-            let body = url.path == "/api/ping" ? ping : #"{"number":42,"state":"running"}"#
+            let body = url.path == "/api/ping" ? ping : #"{"number":42,"state":"running","lane":"scan","kind":"scan"}"#
             return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
         }
         defer { MockURLProtocol.handler = nil }
@@ -465,9 +1350,27 @@ struct CardGradingKitTests {
         ping = #"{"targeted_rescans":true,"library":"/cards"}"#
         _ = try await client.upload(capture, items: items)
         _ = try await client.startImportFolder(batch: "box01", folder: "/in", singleSided: false, secondLook: true, target: target)
-        _ = try await client.startScan(batch: "box01", resolution: 600, device: nil, fullArea: false,
-                                       flip: false, singleSided: false, secondLook: true, target: target)
-        for path in ["/api/import", "/api/upload", "/api/scan"] {
+        do {
+            _ = try await client.startScan(profile: .standard, batch: "box01", resolution: 600, device: "mock", fullArea: false,
+                                           flip: false, singleSided: false, secondLook: true, target: target,
+                                           requestID: UUID(), rescanRevision: "current")
+            Issue.record("Prepared scans still need the feeder safeguard")
+        } catch APIError.httpError(412, _) {}
+        #expect(seen.last(path: "/api/scan/v1") == nil)
+        ping = #"{"feeder_routes_v1":true,"feeder_confirmation":true,"targeted_rescans":true,"library":"/cards"}"#
+        do {
+            _ = try await client.startScan(profile: .standard, batch: "box01", resolution: 600, device: "mock", fullArea: false,
+                                           flip: false, singleSided: false, secondLook: true, target: target,
+                                           requestID: UUID(), rescanRevision: "current")
+            Issue.record("An earlier server cannot recheck a review revision")
+        } catch APIError.httpError(412, _) {}
+        #expect(seen.last(path: "/api/scan/v1") == nil)
+        ping = #"{"feeder_routes_v1":true,"feeder_confirmation":true,"targeted_rescans":true,"reviewed_rescans":true,"library":"/cards"}"#
+        _ = try await client.startScan(profile: .standard, batch: "box01", resolution: 600, device: "mock", fullArea: false,
+                                       flip: false, singleSided: false, secondLook: true, target: target,
+                                       requestID: UUID(), rescanRevision: "current")
+        #expect(seen.last(path: "/api/scan/v1")?.json["rescan_revision"] as? String == "current")
+        for path in ["/api/import", "/api/upload", "/api/scan/v1"] {
             let body = try #require(seen.last(path: path)?.json)
             #expect(body["rescan_target"] as? String == original.cardId)
             #expect(body["rescan_stamp"] as? String == original.scannedAt)
@@ -506,7 +1409,8 @@ struct CardGradingKitTests {
             let body: String
             switch url.path {
             case "/api/ping":
-                body = #"{"targeted_rescans":true,"guided_rescans":\#(supportsSteps),"library":"/cards"}"#
+                body = #"{"feeder_routes_v1":true,"feeder_confirmation":true,"targeted_rescans":true,"reviewed_rescans":true,"guided_rescans":\#(supportsSteps),"library":"/cards"}"#
+            case "/api/scan/v1": body = #"{"number":3,"state":"running","lane":"scan","kind":"scan"}"#
             case "/api/jobs": body = #"{"scan":null,"work":null}"#
             case "/api/upload": body = #"{"error":"This session moved on."}"#
             default: body = #"{"number":3,"state":"running"}"#
@@ -521,13 +1425,13 @@ struct CardGradingKitTests {
         } catch APIError.httpError(412, _) {}
         #expect(seen.last(path: "/api/upload") == nil)
         supportsSteps = true
-        _ = try await api.startScan(batch: "box01", resolution: 600, device: nil, fullArea: false, flip: false,
-                                    singleSided: false, secondLook: true, target: target)
+        _ = try await api.startScan(profile: .standard, batch: "box01", resolution: 600, device: "mock", fullArea: false, flip: false,
+                                    singleSided: false, secondLook: true, target: target, requestID: UUID(), rescanRevision: "current")
         _ = try await api.startImportFolder(batch: "box01", folder: "/in", singleSided: false,
                                             secondLook: true, target: target)
         let outcome = await UploadQueueRunner.run(queue: reopened, transport: api, retryFailed: false, destination: destination)
         #expect(outcome == .finished)
-        for path in ["/api/scan", "/api/upload", "/api/import"] {
+        for path in ["/api/scan/v1", "/api/upload", "/api/import"] {
             #expect(seen.last(path: path)?.json["rescan_step"] as? String == "once")
         }
         let retained = try #require(await reopened.captures().first)
@@ -543,6 +1447,7 @@ struct CardGradingKitTests {
          "outcomes":[{"card_id":"B","action":"aside"}],
          "current":{"card_id":"A","phase":"result","reason":"Check the cut","message":"Check both sides.",
                     "old":6,"new":9,"old_front":"2","old_back":"","front":"4","back":"3","ok":false,
+                    "backed":7,"jpeg_review":["back top-left"],
                     "locations":["back top-left corner"],"missing":["back top-left corner"]}}
         """
         let state = try JSONDecoder().decode(AppState.self, from: Data("""
@@ -550,6 +1455,8 @@ struct CardGradingKitTests {
         """.utf8))
         #expect(try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(state)) == state)
         #expect(state.rescanSession?.current?.ok == false && state.identityQueue?.confirmed == 4)
+        #expect(state.rescanSession?.current?.backed == 7)
+        #expect(state.rescanSession?.current?.jpegReview == ["back top-left"])
         #expect(state.guidedRescans)
         let beforeStart = try JSONDecoder().decode(AppState.self, from: Data(#"{"guided_rescans":true}"#.utf8))
         #expect(beforeStart.guidedRescans && beforeStart.rescanSession == nil)
@@ -570,7 +1477,9 @@ struct CardGradingKitTests {
             let body: String
             switch url.path {
             case "/api/rescans/session": body = "{\"session\":\(session)}"
-            case "/api/rescans/alignment": body = #"{"half_turn":["front"]}"#
+            case "/api/rescans/alignment":
+                body = url.query?.contains("card_id=C") == true ?
+                    #"{"half_turn":["front"],"print_conflict":["back"]}"# : #"{"half_turn":["front"]}"#
             case "/api/identities": body = detail
             default: body = #"{"confirmed":true,"price":"2.61","price_note":""}"#
             }
@@ -583,6 +1492,18 @@ struct CardGradingKitTests {
         try await api.changeSession(.aside, version: current?.version)
         #expect(seen.last(path: "/api/rescans/session")?.json["version"] as? String == "v2")
         #expect(try await api.comparisonHalfTurns(scan: "B", original: "A") == ["front"])
+        #expect(try await api.compareScans(scan: "B", original: "A").printConflict == nil)
+        let conflict = try await api.compareScans(scan: "C", original: "A")
+        #expect(conflict.halfTurn == ["front"] && conflict.printConflict == ["back"])
+        #expect(conflict.warning?.contains("disagree on the back") == true)
+        let noMatch = try JSONDecoder().decode(APIClient.ScanComparison.self,
+                                               from: Data(#"{"half_turn":[],"unaligned":["front"]}"#.utf8))
+        #expect(noMatch.warning?.contains("does not align on the front") == true)
+        let held = try JSONDecoder().decode(MatchResult.self,
+            from: Data(#"{"card_id":"scan","linked":false,"check_pair":true}"#.utf8))
+        #expect(held.checkPair == true && held.separateMessage.contains("both faces"))
+        let older = try JSONDecoder().decode(MatchResult.self, from: Data(#"{"card_id":"scan","linked":false}"#.utf8))
+        #expect(older.checkPair == nil && !older.separateMessage.contains("both faces"))
         let result = try await api.identityDetail("A", query: "#72")
         #expect(result.backRotation == 180 && result.candidates.first?.fields == result.fields)
         #expect(result.item.checkPair == true)
@@ -621,6 +1542,7 @@ struct CardGradingKitTests {
             seen.record(path: url.path, query: url.query ?? "", body: MockURLProtocol.bodyData(of: request))
             let body: String
             switch url.path {
+            case "/api/ping": body = #"{"ok":true,"app":"card-grading","library_key":"abc","rescan_positions_v1":true}"#
             case "/api/measurements/preview": body = #"{"number":1,"state":"done","run_id":"r"}"#
             case "/api/measurements" where url.query == nil: body = "{\"runs\":[\(run)]}"
             case "/api/rescans/pull": body = #"{"card_id":"a","pulled":true}"#
@@ -659,10 +1581,73 @@ struct CardGradingKitTests {
         #expect(undo["action"] as? String == "undo" && undo["card_ids"] as? [String] == ["a", "c"])
         _ = try await api.setPulled(true, card: state.cards[0])
         #expect(seen.last(path: "/api/rescans/pull")?.json["stamp"] as? String == "first")
-        _ = try await api.resolveRescan(state.cards[1], original: state.cards[0])
+        await #expect(throws: APIError.self) { try await api.resolveRescan(state.cards[1], original: state.cards[0]) }
+        #expect(seen.last(path: "/api/rescans/match") == nil)
+        let current = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config),
+                                libraryKey: "abc")
+        var original = state.cards[0], scan = state.cards[1]
+        original.frontFile = "af"; original.backFile = "ab"; original.editVersion = "first"
+        scan.frontFile = "bf"; scan.backFile = "bb"; scan.editVersion = "later"
+        let proof = try reviewedCopy(scan, original, on: current, candidates: state.rescanCenter?.first?.candidates ?? [])
+        _ = try await current.resolveRescan(scan, original: original, approval: proof)
         let match = try #require(seen.last(path: "/api/rescans/match")?.json)
+        #expect(match["library_key"] as? String == "abc")
+        #expect(match["_versions"] as? [String: String] == ["a": "first", "b": "later"])
         #expect(match["target_id"] as? String == "a" && match["target_stamp"] as? String == "first")
         #expect(match["card_id"] as? String == "b" && match["decision"] as? String == "link")
+    }
+
+    @Test("Saved rim checks retain first-scan orientation and hold stale estimates after caching")
+    func rimReview() throws {
+        let edge = "front left edge at 36% from top"
+        let flank = "front left edge near top-left corner"
+        let tip = "back top-left corner"
+        let json = """
+        {"card_id":"repeat","same_as":"first","duplicate":"rescan","front_file":"f.jpg","back_file":"b.jpg",
+         "front_original":"f.tif","back_original":"b.tif","scan_grade":"10","ai_grade":"10",
+         "grade_review":{"ai_paused":false,"action":"inspect","level":"high","ceiling":10},
+         "edge_review":"\(edge)|\(flank)|\(edge)"}
+        """
+        let decoded = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        var card = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(decoded))
+        #expect(card.aiGradingPaused && !card.canRequestAIGrade && !card.hasAIGrade)
+        #expect(card.review.grade == nil && card.firstScanID == "first")
+        let combined = """
+        {"side":"front","width":400,"height":600,"image_sha256":"abc","corners_seen":4,"edges_seen":2,
+         "other_limited":false,"centering_limited":false,"revision":"first","decisions":{},"findings":[],
+         "edge_review":"\(edge)|\(flank)","corner_tip_review":"\(tip)"}
+        """
+        let report = try JSONDecoder().decode(ScanEvidence.self, from: Data(combined.utf8))
+        let review = RimReview(card: card, report: report)
+        #expect(review.saved == [edge, flank])
+        #expect(review.current == [tip] && review.sides == ["front", "back"])
+        #expect(report.comparisonNote(savedLimit: 10, needsMeasurement: false) == nil)
+        card.cornerTipReview = tip
+        #expect(RimReview(card: card, report: report).current.isEmpty)
+        #expect(card.rimSide(for: .edges) == "front" && card.rimSide(for: .corners) == "back")
+        #expect(card.rimSide(for: .surface) == nil)
+        card.edgeReview += "|back bottom edge at 61% from left"
+        #expect(card.rimSide(for: .edges) == nil)
+        card.backFile = ""
+        #expect(!card.hasImage(on: "back") && card.hasImage(on: "front"))
+        card.edgeReview = ""
+        #expect(card.aiGradingPaused && RimReview(card: card).sides == ["back"])
+        card.ownGrade = "6"
+        #expect(card.review.source == .owner && card.review.grade == 6)
+        card.cornerTipReview = ""
+        #expect(!card.aiGradingPaused && RimReview(card: card).isEmpty)
+        #expect(RimReview(card: card, report: report).current == [edge, flank, tip])
+
+        var first = Card(cardId: "first", frontOriginal: "first.tif")
+        var possible = card
+        possible.cardId = "other"
+        possible.duplicate = "maybe"
+        #expect(possible.firstScanID == "other")
+        let scans = [first, card, possible]
+        #expect(card.originals(for: "front", in: scans).map(\.cardId) == ["first", "repeat"])
+        #expect(card.originals(for: "back", in: scans).map(\.cardId) == ["repeat"])
+        first.protection = "manual"
+        #expect(card.originals(for: "front", in: [first, possible]).isEmpty)
     }
 
     @Test("Finding markers, the original pixels and decisions all belong to one face")
@@ -749,9 +1734,10 @@ struct CardGradingKitTests {
         store.scanBatch = "1981-Fleer"
         store.scanBatch = "1981 Fleer"
         #expect(AppStore(userDefaults: defaults).scanBatch == "1981-Fleer")
-        let ok = await store.keepCapture(batch: store.scanBatch, cards: [CapturedCard(front: Data([1]))],
-                                         singleSided: true, secondLook: false)
-        #expect(!ok)
+        do {
+            try await store.keepCapture(store.captureDraft(), cards: [CapturedCard(front: Data([1]))], singleSided: true)
+            Issue.record("Accepted an invalid box name")
+        } catch APIError.httpError(412, _) {}
         #expect(await queue.captures().isEmpty)
     }
 
@@ -836,7 +1822,9 @@ struct CardGradingKitTests {
         store.connectionStatus = .online
         #expect(store.hasLibrarySnapshot)
         store.scanBatch = "box01"
+        store.state.library = "/cards"
         store.state.scanner = true
+        #expect(!store.canScan && store.canFindScanners)
         store.scannersLoaded = true
         #expect(!store.canScan && store.canTakeCardsIn)
         store.scanners = [ScannerInfo(device: "scanner1", label: "Device", preferred: false)]
@@ -925,6 +1913,18 @@ struct CardGradingKitTests {
         #expect(explanation.factors.last?.side == "back")
         #expect(card.gradeAction(expanded: false) == .verify)
         #expect(card.gradeAction(expanded: true) == .verify)
+        for protection in ["", "manual"] {
+            var original = card
+            original.protection = protection
+            #expect(original.gradeAction(expanded: false) == .verify)
+            for secondLook in ["yes", "review", ""] {
+                var other = original
+                other.secondLook = secondLook
+                other.duplicate = secondLook.isEmpty ? "rescan" : ""
+                #expect(other.gradeAction(expanded: false) == nil)
+                #expect(other.gradeAction(expanded: true) == nil)
+            }
+        }
         #expect(try saved("measure").gradeAction(expanded: true) == .measure)
         #expect(try saved("optional").gradeAction(expanded: false) == nil)
         #expect(try saved("optional").gradeAction(expanded: true) == .rescan)
@@ -1365,6 +2365,127 @@ struct CardGradingKitTests {
         #expect(byValue.map(\.cardId) == ["c2", "c1", "c3", "c4"])
     }
 
+    private func modelQueue(tail: Double = 0, lower: Double = 0, fee: Int = 25,
+                            fields: [String: Any] = [:], model: [String: Any] = [:]) throws -> AppState {
+        var distribution = Dictionary(uniqueKeysWithValues: (1...10).map { (String($0), 0.0) })
+        distribution["7"] = lower
+        distribution["8"] = 1 - tail - lower
+        distribution["10"] = tail
+        let gain = 150 - 10 - fee
+        let estimate: [String: Any] = ["expected_value": 150, "expected_net": gain, "raw_value": 10,
+                                       "fee": fee, "p_covered": 1, "p_profitable": 1]
+        var comparison: [String: Any] = ["grade": 8, "raw": 1000, "price": 15000, "fee": fee * 100,
+                                          "net": (150 - fee) * 100, "gain": gain * 100,
+                                          "break_even": (10 + fee) * 100, "above_limit": false]
+        if fields["submission_eligible"] as? Bool == false {
+            comparison["net"] = NSNull()
+            comparison["gain"] = NSNull()
+        }
+        let review: [String: Any] = ["source": fields["own_grade"] == nil ? "ai" : "owner", "grade": 8,
+                                      "recommendation": "Consider grading", "reason": "Stored advice", "comparison": comparison]
+        let card: [String: Any] = [
+            "card_id": "saved", "triage": "submit", "front_file": "f.jpg", "back_file": "b.jpg",
+            "scan_grade": "10", "ai_grade": "8", "ai_prob_map": distribution,
+            "ai_ev": estimate.merging(model) { _, v in v }, "review_summary": review,
+            "price_product": "entered by hand", "price_ungraded": "10", "price_psa8": "150",
+            "price_unconfirmed": false, "submission_eligible": true, "worth_grading": true,
+            "judged_grade": "8", "judged_price": "150", "grading_gain": String(gain)
+        ]
+        let state: [String: Any] = [
+            "library": "cards", "cards": [card.merging(fields) { _, v in v }],
+            "settings": ["fee": fee, "min_gain": 50],
+            "submission": ["cards": 1, "fees": String(fee), "raw_value": "10",
+                           "graded_value": "150", "net": String(gain)]
+        ]
+        return try JSONDecoder().decode(AppState.self, from: JSONSerialization.data(withJSONObject: state))
+    }
+
+    @MainActor @Test("Cached model outcomes must support an AI payout before queue totals or CSV export")
+    func cachedModelQueue() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "CardGradingKitTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            MockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let seen = RequestLog()
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: "", body: Data())
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("issued".utf8))
+        }
+        let store = AppStore(defaultServerURL: "http://library.test", cache: OfflineCache(directory: dir),
+                             guideStore: OfflineGuideStore(directory: dir), uploadQueue: UploadQueue(directory: dir),
+                             userDefaults: defaults, session: session)
+        func reopen(_ state: AppState) async throws {
+            await store.cache.saveSnapshot(state, serverURL: store.serverURLString)
+            let saved = try #require(await store.cache.loadSnapshot())
+            store.state = saved.state
+        }
+
+        let stale = try modelQueue(tail: 0.0005, fields: ["price_psa9": "5000"], model: ["fully_quoted": false])
+        let above = try modelQueue(tail: 0.0005, fields: ["price_psa10": "150", "scan_grade": "9"])
+        #expect(stale.cards.first?.submissionEstimateIssue == "Check prices")
+        #expect(above.cards.first?.submissionEstimateIssue == "Check the grade")
+        for example in try [
+            stale, above,
+            modelQueue(tail: 1e-19, model: ["fully_quoted": true]),
+            modelQueue(model: ["expected_net": 116]), modelQueue(model: ["fee": 35]),
+            modelQueue(fields: ["ai_ev": NSNull()]), modelQueue(fields: ["ai_prob_map": [:]]),
+            modelQueue(fields: ["ai_prob_map": [:], "ai_ev": NSNull(), "ai_model": "frozen"])
+        ] {
+            try await reopen(example)
+            let card = try #require(store.submissionQueueCards.first)
+            #expect(card.submissionGainAmount == 115 && card.supportedAIValue == nil)
+            #expect(card.submissionEstimateIssue != nil)
+            #expect(store.submissionValuesHeld && store.submissionNet == nil)
+            #expect(await store.exportSubmissionCSV(notify: false) == nil)
+        }
+        let owner = try modelQueue(tail: 0.0005, fields: ["card_id": "owner", "own_grade": "8"]).cards[0]
+        store.state = stale
+        store.state.cards.append(owner)
+        store.state.submission = SubmissionTotals(cards: 2, fees: "50", rawValue: "20", gradedValue: "300", net: "230")
+        #expect(owner.submissionEstimateIssue == nil && owner.submissionGainAmount == 115)
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        #expect(await store.exportSubmissionCSV(notify: false) == nil)
+        #expect(seen.last(path: "/api/submission.csv") == nil)
+
+        // A new server explicitly excludes the grade and counts the fee once.
+        store.state = try modelQueue(tail: 0.0005, fields: ["submission_eligible": false, "judged_grade": "",
+                                                          "judged_price": "", "grading_gain": "", "worth_grading": false])
+        store.state.submission = SubmissionTotals(cards: 1, fees: "25", rawValue: "10", gradedValue: "10", net: "-25")
+        #expect(store.state.cards[0].submissionEstimateIssue == nil)
+        #expect(!store.submissionValuesHeld && store.submissionNet == -25)
+        #expect(await store.exportSubmissionCSV(notify: false) == "issued")
+        store.state.cards.append(owner)
+        store.state.submission = SubmissionTotals(cards: 2, fees: "50", rawValue: "20", gradedValue: "160", net: "90")
+        #expect(!store.submissionValuesHeld && store.submissionNet == 90)
+        #expect(await store.exportSubmissionCSV(notify: false) == "issued")
+
+        for example in try [modelQueue(fee: 35), modelQueue(tail: 0.0005, fee: 35, fields: ["own_grade": "8"])] {
+            store.state = example
+            #expect(!store.submissionValuesHeld && store.submissionNet == 105)
+            #expect(await store.exportSubmissionCSV(notify: false) == "issued")
+        }
+
+        // The queue compares selected grades. The model's average misses the $50 target.
+        let mixed = try modelQueue(lower: 0.49, fields: ["price_psa7": "0.10"],
+                                   model: ["expected_value": 76.55, "expected_net": 41.55, "p_profitable": 0.51])
+        try await reopen(mixed)
+        let card = try #require(store.submissionQueueCards.first)
+        #expect(card.supportedAIValue?.expectedNet == 41.55 && card.review.recommendation == "Review your target")
+        #expect(!card.meetsGradingTarget && store.worthGradingCount == 0)
+        #expect(card.submissionEstimateIssue == nil && card.modelPriceBasis == "the raw quote")
+        #expect(card.submissionGainAmount == 115 && store.submissionNet == 115)
+        #expect(await store.exportSubmissionCSV(notify: false) == "issued")
+    }
+
     @Test("AppStore Discover tab, queues, the server's totals and submission sums, and corner cache")
     @MainActor
     func appStoreQueuesAndSummary() async {
@@ -1613,14 +2734,21 @@ struct CardGradingKitTests {
             seen.record(path: url.path, query: url.query ?? "", body: MockURLProtocol.bodyData(of: request))
             let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
             switch (request.httpMethod, url.path) {
+            case ("GET", "/api/ping"):
+                return (ok, Data(#"""
+                {"ok":true,"app":"card-grading","library_key":"A","saved_scan_routes_v1":true,
+                 "feeder_routes_v1":true,"feeder_confirmation":true,"reviewed_rescans":true}
+                """#.utf8))
+            case ("POST", "/api/scan/v1"):
+                return (ok, Data(#"{"number":3,"state":"running","lane":"scan","kind":"scan"}"#.utf8))
             case ("GET", "/api/reader"):
                 let body = "{\"url\":\"http://spark1:8001\",\"model\":\"card-reader\",\"reachable\":true,\"detail\":\"\",\"checked_at\":\"2026-11-20T21:04:33+00:00\"}"
                 return (ok, Data(body.utf8))
             case ("POST", "/api/settings"):
                 let body = "{\"fee\":25.0,\"min_gain\":50.0,\"keep_value\":5.0,\"auto\":true,\"notify\":true,\"reader_url\":\"http://spark1:8001\",\"reader_model\":\"card-reader\"}"
                 return (ok, Data(body.utf8))
-            case ("POST", "/api/scan"), ("POST", "/api/import"), ("POST", "/api/upload"), ("POST", "/api/process"),
-                 ("POST", "/api/identify"), ("POST", "/api/failed_scans/retry"), ("POST", "/api/assess"):
+            case ("POST", "/api/import"), ("POST", "/api/upload"), ("POST", "/api/process"),
+                 ("POST", "/api/identify"), ("POST", "/api/failed_scans/retry/v1"), ("POST", "/api/assess"):
                 return (ok, Data(jobJSON.utf8))
             default:
                 return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
@@ -1647,18 +2775,19 @@ struct CardGradingKitTests {
 
         // No request that reads cards says which reader to ask
         _ = try await client.startScan(
-            batch: "box01", resolution: 600, device: nil, fullArea: false, flip: false, singleSided: false, secondLook: true
+            profile: .standard, batch: "box01", resolution: 600, device: "mock", fullArea: false, flip: false, singleSided: false,
+            secondLook: true, requestID: UUID(), rescanRevision: "current"
         )
-        #expect(seen.last(path: "/api/scan")?.json["resolution"] as? Int == 600)
-        #expect(seen.last(path: "/api/scan")?.json["second_look"] as? Bool == true)
+        #expect(seen.last(path: "/api/scan/v1")?.json["resolution"] as? Int == 600)
+        #expect(seen.last(path: "/api/scan/v1")?.json["second_look"] as? Bool == true)
         _ = try await client.startImportFolder(batch: "box01", folder: "/tmp/scans", singleSided: false, secondLook: false)
         _ = try await client.uploadCards(
             batch: "box01", cards: [CardUploadItem(frontJPEG: Data([0xFF, 0xD8]))], uploadId: "capture-1"
         )
         _ = try await client.startProcess(redo: false, batch: "box01")
         _ = try await client.startIdentify(redo: true, batch: "")
-        _ = try await client.retryFailedScan(name: "box02-20261119-100000", batch: "box02")
-        for path in ["/api/scan", "/api/import", "/api/upload", "/api/process", "/api/identify", "/api/failed_scans/retry"] {
+        _ = try await client.retryFailedScan(name: "box02-20261119-100000", batch: "box02", revision: String(repeating: "b", count: 64))
+        for path in ["/api/scan/v1", "/api/import", "/api/upload", "/api/process", "/api/identify", "/api/failed_scans/retry/v1"] {
             let body = try #require(seen.last(path: path)?.json, "no request seen for \(path)")
             #expect(body["url"] == nil, "\(path) still sends a reader address")
             #expect(body["model"] == nil, "\(path) still sends a model name")
@@ -2015,6 +3144,13 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
         }
         do {
             let (response, data) = try handler(request)
+            if response.statusCode == 307, let location = response.value(forHTTPHeaderField: "Location"),
+               let url = URL(string: location) {
+                var redirected = request
+                redirected.url = url
+                client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
+                // A delegate that declines the redirect receives the original response.
+            }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
@@ -2063,6 +3199,10 @@ struct AppAppearanceTests {
     #expect(partial.aiEV?.profitChance == nil)
     #expect(AIGradeValue(pProfitable: 0.8, pCovered: 0.7).profitChance == nil)
     #expect(AIGradeValue(pProfitable: 0.8, pCovered: 1).profitChance == 0.8)
+    let hypothetical = try decoder.decode(AIGradeValue.self, from: Data("""
+    {"p_profitable":0.2,"expected_net":379,"p_covered":1,"above_limit":true}
+    """.utf8))
+    #expect(hypothetical.aboveLimit && hypothetical.profitChance == nil && hypothetical.expectedNet == 379)
 }
 
 extension CardGradingKitTests {
@@ -2095,5 +3235,301 @@ extension CardGradingKitTests {
         #expect(result["ai_grade"] == nil)
         _ = try await api.recordGrading(history, action: .void(confirmed: true))
         #expect(seen.last(path: "/api/grading")?.json["action"] as? String == "void")
+    }
+}
+
+extension CardGradingKitTests {
+    private func returnCard(_ changes: [String: Any] = [:], omit: [String] = []) throws -> Card {
+        var row: [String: Any] = [
+            "card_id": "A", "specimen_id": "copy", "capture_id": "cap", "image_revision": "3",
+            "front_file": "f.jpg", "back_file": "b.jpg", "player": "Pat Hayes", "card_number": "12",
+            "year": "1977", "brand": "Test", "grading_status": "conflict", "grading_conflict": "Check this copy.",
+            "ai_grade": "10", "scan_grade": "10", "ai_expected": "9.9", "ai_prob_map": ["10": 1],
+            "price_ungraded": "5", "price_psa10": "100", "price_product": "entered by hand",
+            "judged_grade": "10", "judged_price": "100", "grading_gain": "75", "long_gain": "95",
+            "worth_grading": true, "long_shot": true, "value": "11", "own_grade": "10", "triage": "submit",
+            "price_unconfirmed": false, "submission_eligible": true,
+            "set_aside": "possible miscut, check both faces; worth grading: about $75 after the fee as a PSA 10",
+            "location": ["box": "Blue", "row": "2", "divider": "", "binder": "", "page": "", "slot": "",
+                         "title": "PSA 7 · Blue · 2", "container": "Blue", "custom": true] as [String: Any],
+            "ladder": [["grade": "10", "price": "100", "net": "80", "mark": "judged"]],
+            "grade_review": ["front_corners": 4, "back_corners": 4, "edge_status": "clear"] as [String: Any],
+            "review_summary": ["recommendation": "PSA 7", "reason": "Certificate 0000047.", "source": "owner",
+                               "grade": 10, "comparison": ["grade": 10, "fee": 2000, "price": 10000, "raw": 500,
+                                                            "gain": 7500, "above_limit": false] as [String: Any]] as [String: Any],
+        ]
+        row.merge(changes) { _, value in value }
+        for key in omit { row[key] = nil }
+        return try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: row))
+    }
+
+    private func returnedHistory(_ changes: [String: Any] = [:], record: [String: String]? = nil) throws -> GradingHistory {
+        let original = ["id": "order", "status": "returned", "card_id": "A", "ai_grade": "9", "ai_model": "old",
+                        "submitted": "2026-12-11", "player": "JAY FIELDS", "year": "1975", "brand": "Test",
+                        "card_number": "007", "grade": "7", "certificate": "0000047", "reference": "order 1"]
+        var body: [String: Any] = [
+            "card_id": "A", "capture_id": "cap", "specimen_id": "copy", "original_card_id": "A",
+            "today": "2026-12-29", "version": "v2", "blocked": "Check the originals.", "records": [record ?? original],
+            "captures": [["card_id": "A", "capture_id": "cap"]],
+        ]
+        body.merge(changes) { _, value in value }
+        return try JSONDecoder().decode(GradingHistory.self, from: JSONSerialization.data(withJSONObject: body))
+    }
+
+    @Test("A disputed return never projects a grade or a payout and preserves the submitted history separately")
+    func returnConflictProjection() throws {
+        let variants: [[String: Any]] = [
+            [:], ["grading_status": "returned"], ["grading_conflict": ""],
+            ["grading_status": "submitted"], ["grading_status": ""],
+            ["grading_status": "odd", "grading_conflict": ""], ["grading_status": true, "grading_conflict": ""],
+            ["grading_status": "returned", "grading_conflict": false],
+            ["grading_status": "returned", "grading_conflict": NSNull()],
+        ]
+        let legacy = try returnCard(["grading_status": "returned"], omit: ["grading_conflict"])
+        let partial = try returnCard(["grading_status": "returned", "grading_conflict": ""], omit: ["capture_id"])
+        let hidden = try returnCard(omit: ["grading_status", "grading_conflict", "capture_id", "specimen_id"])
+        for card in try variants.map({ try returnCard($0) }) + [legacy, partial, hidden] {
+            let reopened = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
+            for c in [card, reopened] {
+                #expect(c.hasGradingConflict && c.gradingIssue?.isEmpty == false && c.aiGradingPaused)
+                #expect(c.review.recommendation == "Check PSA history" && c.review.grade == nil && c.review.source == .none)
+                #expect(c.review.reason == c.gradingIssue && c.review.comparison == nil && c.review.interval == nil)
+                let state = c.gradingStatus == "submitted" ? "At PSA · Check PSA history" : "Check PSA history"
+                #expect(c.reviewSummary == nil && c.location?.title == state + " · Blue · 2")
+                #expect(c.setAside == "possible miscut, check both faces")
+                #expect(c.ownGrade == "10" && c.value == "11" && c.location?.box == "Blue")
+                #expect(c.priceUngraded == "5" && c.pricePsa10 == "100")
+                #expect(c.ladder.first?.price == "100" && c.ladder.first?.net == "" && c.ladder.first?.mark == "")
+                #expect(!c.canRequestAIGrade && !c.canBatchAIGrade && !c.hasAIGrade && c.gradeAction(expanded: true) == nil)
+                #expect(CardLogic.primaryGrade(of: c) == nil && c.visibleEvidenceLimit == nil && c.aiProbabilities.isEmpty)
+                #expect(!c.hasSubmissionQuote && c.gradingGainAmount == nil && c.longGainAmount == nil && c.aiEV == nil)
+                #expect(c.personalGradeScenario == nil && !c.worthGrading && !c.longShot && c.unreliableSubmission)
+            }
+        }
+        #expect(legacy.gradingStatus == "returned")
+        let verified = try returnCard(["grading_status": "returned", "grading_conflict": ""])
+        let copy = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(verified))
+        #expect(!copy.hasGradingConflict && copy.gradingConflict == "" && copy.gradingStatus == "returned")
+        let box: [String: Any] = ["box": "PSA 10", "row": "2", "binder": "", "divider": "", "page": "",
+                                  "slot": "", "title": "PSA 10 · 2", "container": "PSA 10", "custom": true]
+        let normal = try returnCard(["grading_status": "", "grading_conflict": "", "location": box],
+                                    omit: ["review_summary"])
+        #expect(!normal.hasGradingConflict && normal.location?.title == "PSA 10 · 2")
+        let ordinary = Card(cardId: "B", frontFile: "b.jpg", aiGrade: "6")
+        let ranked = CardLogic.filterAndSort(cards: [legacy, ordinary], search: "", batch: "",
+                                             filter: .all, sort: .grade, activeSet: nil)
+        #expect(ranked.first?.cardId == "B")
+        #expect(copy.location?.title == "PSA 7 · Blue · 2" && copy.reviewSummary?.reason == "Certificate 0000047.")
+    }
+
+    @Test("A saved return stays historical even with a matching title, a missing label, or a separate linked record")
+    func returnConflictHistory() throws {
+        let same = try returnCard(["player": "JAY FIELDS", "year": "1975", "card_number": "007"])
+        let switched = try returnCard()
+        let history = try returnedHistory()
+        for card in [same, switched] {
+            let access = try #require(history.access(for: card))
+            #expect(access.warning == history.blocked && !access.canSubmit && !access.canReturn && access.canVoid)
+        }
+        let record = try #require(history.latest)
+        #expect(record.submittedIdentity == "Jay Fields · 1975 · Test · #007 · A")
+        #expect(record.historicalTitle == "Historical PSA return" && record.certificate == "0000047")
+        let missing = try returnedHistory(record: ["id": "order", "status": "returned"])
+        #expect(missing.latest?.submittedIdentity == "Original identity unavailable · Original card ID unavailable")
+        #expect(missing.latest?.historicalTitle == "Historical PSA return" && missing.access(for: same)?.canVoid == false)
+        let linked = try returnedHistory(["specimen_id": "separate", "captures": []])
+        #expect(linked.access(for: same)?.canVoid == true && linked.access(for: same)?.canReturn == false)
+        let duplicate = ["id": "order", "status": "returned", "card_id": "A"]
+        let repeated = try returnedHistory(["records": [duplicate, duplicate]])
+        #expect(repeated.access(for: same)?.canVoid == false && !repeated.permits(.void(confirmed: true)))
+        let other = try returnedHistory(record: ["id": "order", "status": "returned", "card_id": "B"])
+        #expect(other.access(for: same)?.canVoid == false && !other.permits(.void(confirmed: true)))
+        let verified = try returnCard(["grading_status": "returned", "grading_conflict": ""])
+        let current = try returnedHistory(["blocked": ""])
+        #expect(current.access(for: verified)?.canSubmit == true)
+        let unknown = try returnedHistory(["blocked": ""], record: ["id": "bad", "status": "returned", "card_id": "B"])
+        #expect(unknown.access(for: verified)?.canSubmit == false)
+        #expect(!unknown.permits(.submit(day: "2026-12-29", reference: "wrong copy")))
+        let justVoided = try returnedHistory(["blocked": ""], record: ["id": "bad", "status": "voided", "card_id": "A"])
+        #expect(justVoided.latest == nil && justVoided.access(for: verified)?.canVoid == false)
+        #expect(justVoided.access(for: verified)?.canSubmit == false)
+        for fields: [String: Any] in [["card_id": "B"], ["capture_id": "other"], ["specimen_id": "other"],
+                                     ["captures": [] as [String], "blocked": ""],
+                                     ["captures": [["card_id": "B", "capture_id": "cap"]]]] {
+            let mismatch = try returnedHistory(fields)
+            #expect(mismatch.access(for: same) == nil)
+        }
+    }
+
+    @Test("Switching copies, libraries, identities or face revisions invalidates an open historical confirmation")
+    func returnConflictScope() throws {
+        let card = try returnCard()
+        func key(_ value: Card, source: String = "local", version: Int = 3, online: Bool = true) -> [String] {
+            value.gradingHistoryKey(source: source, imageVersion: version, online: online)
+        }
+        #expect(key(card) != key(card, source: "other") && key(card) != key(card, version: 4) && key(card) != key(card, online: false))
+        for field in ["card_id", "capture_id", "specimen_id", "front_file", "back_file", "front_original", "back_original",
+                      "year", "brand", "card_number", "player", "card_code", "image_revision", "edit_version",
+                      "grading_status", "grading_conflict"] {
+            let changed = try returnCard([field: "replacement"])
+            #expect(key(changed) != key(card))
+        }
+    }
+
+    @Test("A disputed copy is never prepared for rollers, queued by a stale plan or given a gain")
+    @MainActor func returnConflictRoutes() throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+        let card = try returnCard(["grading_status": "", "grading_conflict": "Check the submitted copy.",
+                                   "triage": "", "value": "", "price_ungraded": "", "own_grade": ""])
+        #expect(store.requiresNonFeederCapture(card))
+        let queued = try returnCard()
+        store.state.cards = [queued]
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        let stale = try JSONDecoder().decode(GradeDecision.self, from: Data(#"""
+        {"card_id":"A","edit_version":"v1","group":"ready","reason":"Ready","queued":false,"in_focus":true,
+         "inspection":{"checks":{},"note":"","stale":false},"cost":2000,"gain":7500,"ladder":[]}
+        """#.utf8))
+        #expect(stale.matches("hold", card: card) && !stale.matches("ready", card: card) && !stale.matches("focus", card: card))
+        let attempts: [GradingCenterAction] = [.add("A"), .recheck("A"), .propose, .queue(["B","A"])]
+        for action in attempts { #expect(action.blockedByGradingConflict(in: [card], proposed: ["A"])) }
+        #expect(!GradingCenterAction.remove("A").blockedByGradingConflict(in: [card], proposed: ["A"]))
+        #expect(!GradingCenterAction.add("B").blockedByGradingConflict(in: [card], proposed: ["A"]))
+    }
+
+    @Test("A blocked submission only permits voiding its own original record after deliberate confirmation")
+    func returnConflictCorrections() async throws {
+        let history = try returnedHistory()
+        let pendingRecord = ["id": "pending", "card_id": "A", "status": "submitted"]
+        let pending = try returnedHistory(record: pendingRecord)
+        let unblocked = try returnedHistory(["blocked": ""], record: pendingRecord)
+        let card = try returnCard(["grading_status": "submitted", "grading_conflict": ""], omit: ["review_summary", "location"])
+        #expect(card.gradingStatus == "submitted" && !card.hasGradingConflict)
+        #expect(pending.latest?.historicalTitle == "At PSA · Original submission" && pending.latest?.grade == nil)
+        #expect(unblocked.access(for: card)?.canReturn == true && pending.access(for: card)?.canReturn == false)
+        let send = GradingAction.returned(day: "2026-12-29", certificate: "0000048", grade: "6",
+                                           evidence: "PSA holder", confirmed: true)
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        MockURLProtocol.handler = { request in
+            seen.record(path: request.url!.path, query: "", body: MockURLProtocol.bodyData(of: request))
+            let body = #"""
+            {"card_id":"A","capture_id":"cap","specimen_id":"copy","original_card_id":"A",
+             "today":"2026-12-29","blocked":"","version":"v3","captures":[{"card_id":"A","capture_id":"cap"}],
+             "records":[{"id":"order","card_id":"A","status":"voided","grade":"7","certificate":"0000047"}]}
+            """#
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let blocked: [(GradingHistory, GradingAction)] = [
+            (history, .void(confirmed: false)), (history, .submit(day: "2026-12-29", reference: "")),
+            (history, send), (pending, send), (try returnedHistory(["version": ""]), .void(confirmed: true)),
+        ]
+        for (record, action) in blocked {
+            await #expect(throws: APIError.self) { _ = try await api.recordGrading(record, action: action) }
+        }
+        #expect(seen.last(path: "/api/grading") == nil)
+        let updated = try await api.recordGrading(history, action: .void(confirmed: true))
+        let payload = try #require(seen.last(path: "/api/grading")?.json)
+        #expect(payload["action"] as? String == "void" && payload["confirmed"] as? Bool == true)
+        #expect(payload["version"] as? String == "v2" && payload["submission_id"] as? String == "order")
+        #expect(payload["card_id"] as? String == "A" && payload["certificate"] == nil)
+        #expect(updated.latest == nil && updated.records.first?.historicalTitle == "Voided submission")
+        await #expect(throws: APIError.self) { _ = try await api.gradingHistory("wrong") }
+    }
+
+    @Test("Grading history keys and access update on shared, page-dispute, verify and linked holds while preserving void")
+    @MainActor func gradingHistoryUpdatesOnOwnershipHolds() throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+
+        let clean = try returnCard(["grading_status": "returned", "grading_conflict": ""], omit: ["review_summary"])
+        let submitted = try returnCard(["grading_status": "submitted", "grading_conflict": ""], omit: ["review_summary", "location"])
+        let returned = try returnedHistory(["blocked": ""])
+        let pending = try returnedHistory(["blocked": ""], record: ["id": "pending", "card_id": "A", "status": "submitted"])
+
+        // Positive baseline: clean card permits submit/return and produces a stable key.
+        store.state.cards = [clean]
+        let baseKey = clean.gradingHistoryKey(source: "local", imageVersion: 1, online: true)
+        let baseStoreKey = store.gradingHistoryKey(for: clean)
+        let cleanAccess = try #require(store.gradingHistoryAccess(returned, for: clean))
+        #expect(cleanAccess.warning.isEmpty && cleanAccess.canSubmit && cleanAccess.canVoid)
+        let pendingAccess = try #require(pending.access(for: submitted))
+        #expect(pendingAccess.warning.isEmpty && pendingAccess.canReturn && pendingAccess.canVoid)
+
+        // Direct shared_image, page_dispute, shared_faces, verify action and position_conflict invalidate key and block submit/return.
+        let heldVariants: [[String: Any]] = [
+            ["shared_image": true],
+            ["page_dispute": true],
+            ["shared_faces": "A front · B back"],
+            ["grade_review": ["action": "verify", "ai_paused": true]],
+            ["position_conflict": true],
+        ]
+        for fields in heldVariants {
+            let held = try returnCard(["grading_status": "returned", "grading_conflict": ""].merging(fields) { _, v in v },
+                                      omit: ["review_summary"])
+            #expect(held.gradingHistoryKey(source: "local", imageVersion: 1, online: true) != baseKey)
+            let access = try #require(returned.access(for: held))
+            #expect(!access.warning.isEmpty && !access.canSubmit && !access.canReturn && access.canVoid)
+            let heldSubmitted = try returnCard(["grading_status": "submitted", "grading_conflict": ""].merging(fields) { _, v in v },
+                                               omit: ["review_summary", "location"])
+            let returnAccess = try #require(pending.access(for: heldSubmitted))
+            #expect(!returnAccess.warning.isEmpty && !returnAccess.canReturn && returnAccess.canVoid)
+        }
+
+        // Linked rescan shared hold updates store.gradingHistoryKey and blocks submit/return while keeping void accessible.
+        store.state.cards = [
+            clean,
+            Card(cardId: "A_rescan", batch: "box01", sameAs: "A", duplicate: "rescan",
+                 sharedImage: true, sharedFaces: "A_rescan back · Z front"),
+        ]
+        #expect(store.gradingHistoryKey(for: clean) != baseStoreKey)
+        let linkedAccess = try #require(store.gradingHistoryAccess(returned, for: clean))
+        #expect(linkedAccess.warning.contains("A_rescan back · Z front"))
+        #expect(!linkedAccess.canSubmit && !linkedAccess.canReturn && linkedAccess.canVoid)
+    }
+
+    @Test("An open PSA editor notices a pending read or a hold on a linked capture")
+    @MainActor func historyTracksDecisionsAcrossCopies() throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+        let clean = try returnCard(["grading_status": "submitted", "grading_conflict": ""], omit: ["review_summary", "location"])
+        let pending = try returnedHistory(["blocked": ""], record: ["id": "pending", "card_id": "A", "status": "submitted"])
+        var peer = Card(cardId: "R", batch: "box01", sameAs: "A", duplicate: "rescan")
+        store.state.cards = [clean, peer]
+        let key = store.gradingHistoryKey(for: clean)
+        #expect(store.gradingHistoryAccess(pending, for: clean)?.canReturn == true)
+        func held() throws {
+            let access = try #require(store.gradingHistoryAccess(pending, for: clean))
+            #expect(!access.warning.isEmpty && !access.canReturn && access.canVoid)
+            #expect(store.gradingHistoryKey(for: clean) != key)
+        }
+        store.deviceReadingCardIds.insert(peer.cardId)
+        try held()
+        store.deviceReadingCardIds.removeAll()
+        peer.gradeReview = try JSONDecoder().decode(GradeReview.self, from: Data(#"{"action":"verify","ai_paused":true}"#.utf8))
+        store.state.cards = [clean, peer]
+        try held()
+        peer.gradeReview = nil
+        peer.positionConflict = true
+        store.state.cards = [clean, peer]
+        try held()
+        peer.positionConflict = nil
+        peer.gradingStatus = "conflict"
+        peer.gradingConflict = "Two submissions need review"
+        store.state.cards = [clean, peer]
+        try held()
+        peer.duplicate = ""
+        store.state.cards = [clean, peer]
+        #expect(store.gradingHistoryKey(for: clean) == key)
+        #expect(store.gradingHistoryAccess(pending, for: clean)?.canReturn == true)
     }
 }

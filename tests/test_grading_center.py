@@ -1,7 +1,7 @@
 """Across devices and reopens, inspectors and the planner must agree on the physical copy."""
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 from card_grading import (
     activity,
@@ -13,9 +13,11 @@ from card_grading import (
     grading_center,
     grading_plan,
     prices,
+    scan_backing,
     specimens,
     storage,
 )
+from independent_faces import linked_key
 
 CLEAR = dict.fromkeys(grading_plan.CHECKS, "ok")
 
@@ -30,12 +32,19 @@ def api(tmp_path, monkeypatch):
                    card_number=str(n + 1), batch="box", position=str(n + 1), scanned_at="2025-10-11",
                    status="ok", dpi="600", centering_worst="56", condition_grade="8", feed_edge_ceilings="[]",
                    corners_seen="4", back_corners_seen="4", own_grade="8", ai_grade="8", ai_model="frozen-model",
-                   price_ungraded="10.00", price_psa6="28.00", price_psa7="35.00",
+                   ai_probs=grader.format_probs({8: 1}),
+                   price_product=prices.BY_HAND, price_ungraded="10.00", price_psa6="28.00", price_psa7="35.00",
                    price_psa8=str(150 - 25 * n), price_psa10="499.00")
         for side in ("front", "back"):
             rel = f"images/{cid}_{side}.jpg"
-            Image.new("RGB", (40, 50), (40 + n, 100, 50)).save(tmp_path / rel)
+            # The planner's archived positive controls must have observable
+            # corners on both faces when read back without a modern receipt.
+            face = Image.new("RGB", (150, 210), (245, 242, 227))
+            face.paste((40 + n, 100 if side == "front" else 35, 50), (10, 10, 140, 200))
+            ImageOps.expand(face, 2, (198, 207, 215)).save(tmp_path / rel, quality=95)
             row[side + "_file"] = rel
+        row[grader.AI_MEDIA] = grader.pair_digest(tmp_path, row)
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
         rows.append(row)
     rows[3].update(triage="submit")
     app.write_catalogue(tmp_path, [], rows)
@@ -58,8 +67,86 @@ def inspect(api, state, cid="a", checks=CLEAR):
 
 def change(api, cid, **fields):
     columns, rows = app.read_catalogue(api.library)
-    next(r for r in rows if r["card_id"] == cid).update(fields)
+    row = next(r for r in rows if r["card_id"] == cid)
+    row.update(fields)
+    if "ai_grade" in fields and "ai_probs" not in fields:
+        row["ai_probs"] = grader.format_probs({int(row["ai_grade"]): 1}) if row["ai_grade"] else ""
+    if "ai_grade" in fields or "ai_probs" in fields:
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
     app.write_catalogue(api.library, columns, rows)
+
+
+@pytest.mark.parametrize("tail", [.0005, .0001, .00001])
+def test_fully_inspected_proposal_cannot_spend_an_unpriced_outcome(api, tail):
+    change(api, "a", own_grade="", ai_probs=grader.format_probs({8: 1 - tail, 10: tail}),
+           price_product=prices.BY_HAND, price_psa8="84.50", price_psa9="200000", price_psa10="",
+           condition_grade="10", scan_grade="10", centering_worst="55")
+    view = inspect(api, act(api))
+    costs = act(api, view, "costs", budget=3000, shipping=0, insurance=0)
+    assert item(costs)["gain"] is None and item(costs)["group"] == "price"
+    assert "a" not in costs["plan"]["proposed"]
+    with pytest.raises(app.ApiError):
+        act(api, costs, "propose", card_ids=["a"])
+    assert not app.read_catalogue(api.library)[1][0].get("triage")
+    assert item(act(api))["gain"] is None
+    change(api, "a", price_psa10="200000")
+    complete = inspect(api, act(api))
+    assert item(complete)["gain"] >= 5000 and item(complete)["group"] == "ready"
+
+
+@pytest.mark.parametrize("fields", [
+    {"centering_cropped": "top"}, {"centering_inferred": "bottom"},
+    {"corners_seen": "2"}, {"back_corners_seen": "3"}, {"condition_grade": "6"},
+])
+def test_owner_grade_cannot_restore_a_blocked_draft_gain(api, fields):
+    change(api, "a", **fields)
+    saved = inspect(api, act(api))
+    saved = act(api, saved, "costs", budget=3000, shipping=0, insurance=0)
+    entry = item(saved)
+    assert entry["group"] in {"rescan", "inspect"} and entry["reason"]
+    assert entry["gain"] is None and "a" not in saved["plan"]["proposed"]
+    draft = act(api, saved, "add", card_id="a")
+    assert draft["plan"]["gain"] is None and not draft["plan"]["can_queue"]
+    with pytest.raises(app.ApiError):
+        act(api, draft, "queue", confirmed=True, card_ids=["a"])
+    reopened = act(app.CardApp(api.library))
+    assert reopened["plan"] == draft["plan"]
+    view = next(c for c in api.state()["cards"] if c["card_id"] == "a")
+    assert view["own_grade"] == "8"
+    assert not view["grading_gain"] and not view["worth_grading"]
+    assert view["review_summary"]["comparison"]["gain"] is None
+    assert view["review_summary"]["recommendation"] != "Consider grading"
+
+
+@pytest.mark.parametrize("basis", ["owner", "model"])
+def test_submission_never_labels_a_lower_quote_as_the_actual_grade(api, basis):
+    import csv
+    import io
+
+    change(api, "a", own_grade="8" if basis == "owner" else "", triage="submit", price_psa8="",
+           price_psa7="125", ai_grade="8", ai_probs=grader.format_probs({8: 1}))
+    state = api.state()
+    card = next(c for c in state["cards"] if c["card_id"] == "a")
+    assert card["review_summary"]["grade"] == 8 and card["review_summary"]["comparison"]["price"] is None
+    assert card["price_psa7"] == "125" and not card["judged_grade"] and not card["grading_gain"]
+    assert item(act(api))["gain"] is None
+    line = next(r for r in csv.DictReader(io.StringIO(api.submission_csv().decode())) if r["card_id"] == "a")
+    assert not any(line[k] for k in ("judged_grade", "judged_price", "est_net_gain", "judged_basis"))
+    # A retains the recorded $10 raw value, while D still has its genuine $75 quote.
+    assert state["submission"]["graded_value"] == "85.00"
+
+
+def test_review_limit_is_labelled_only_for_both_visible_faces(api):
+    change(api, "a", corners_seen="2", back_corners_seen="2", condition_grade="6", own_grade="",
+           ai_grade="", ai_probs="")
+    def review():
+        return next(c for c in api.state()["cards"] if c["card_id"] == "a")["grade_review"]
+    result = review()
+    assert result["ai_paused"] and result["prediction"] is None
+    assert result["ceiling"] == result["evidence_limit"] == 6
+    for updates in ({"back_corners_seen": ""}, {"protection": "manual", "back_corners_seen": "2"}):
+        change(api, "a", **updates)
+        assert not review().get("evidence_limit")
 
 
 def test_ladder_distinguishes_unknowns_limits_and_partial_checks(api):
@@ -72,6 +159,7 @@ def test_ladder_distinguishes_unknowns_limits_and_partial_checks(api):
     assert six["net"] == 300 and six["gain"] == -700 and seven["gain"] == 0
     assert eight["gain"] == first["gain"] == 11500
     assert nine["price"] is nine["net"] is nine["gain"] is None and ten["above_limit"]
+    assert ten["price"] == 49900 and ten["net"] is None and ten["gain"] is None
     partial = inspect(api, before, checks={"edges": "ok", "gloss": "issue"})
     assert "gloss" in item(partial)["reason"] and item(partial)["group"] == "inspect"
     assert item(act(app.CardApp(api.library))) == item(partial)
@@ -85,6 +173,47 @@ def test_ladder_distinguishes_unknowns_limits_and_partial_checks(api):
     change(api, "a", player="OTHER PLAYER")
     stale = item(act(api))["inspection"]
     assert stale["stale"] and not stale["checks"]
+    assert "gloss" in stale["handling"]
+    with pytest.raises(app.ApiError, match="Recheck gloss"):
+        inspect(api, act(api), checks={"edges": "ok"})
+    checked = inspect(api, act(api), checks={"gloss": "ok"})
+    assert "handling" not in item(checked)["inspection"]
+    activity.undo(api, {"id": checked["activity_id"]})
+    assert item(act(api))["inspection"] == stale
+
+
+@pytest.mark.parametrize("area", grading_plan.CHECKS)
+def test_in_hand_warnings_follow_only_the_inspected_copy(api, area):
+    change(api, "b", card_code="card-a")
+    change(api, "c", card_code="card-a")
+    inspect(api, act(api), cid="b", checks={area: "issue"})
+    _, rows = app.read_catalogue(api.library)
+    holds = specimens.handling_holds(api.library, rows)
+    assert list(holds) == ["b"] and area in holds["b"]
+    rows[1].update(duplicate="rescan", same_as="a")
+    rows[2].update(same_as="a")
+    assert specimens.handling_holds(api.library, rows) == {"a": holds["b"], "b": holds["b"]}
+    rows[1].update(duplicate="", same_as="")
+    assert specimens.handling_holds(api.library, rows) == holds
+    rows[1].update(scanned_at="replacement")
+    assert not specimens.handling_holds(api.library, rows)
+
+
+@pytest.mark.parametrize("record", ["{", "null", "[]", "{}", '{"checks":{"creases":"ok"}}'])
+def test_unreadable_inspection_is_held_until_operator_rechecks(api, record):
+    catalogue.commit_review(api.library, lambda db: db.execute("INSERT INTO grading_checks VALUES ('a',?)", (record,)))
+    opened = act(api)
+    assert item(opened)["inspection"]["stale"] and "unreadable" in item(opened)["inspection"]["handling"]
+    assert "handling" not in item(opened, "b")["inspection"]
+    for partial in ({}, {"edges": "ok"}):
+        with pytest.raises(app.ApiError, match="all six"):
+            inspect(api, opened, checks=partial)
+    clear = inspect(api, opened)
+    assert "handling" not in item(clear)["inspection"]
+    detail = activity.detail(api.library, clear["activity_id"])
+    assert any(c["before"] == "Unreadable in-hand inspection" for c in detail["cards"][0]["changes"])
+    activity.undo(api, {"id": clear["activity_id"]})
+    assert item(act(api))["inspection"] == item(opened)["inspection"]
 
 
 @pytest.mark.parametrize("data", [dict(checks={"shape": "issue"}), dict(checks={"corners": True}),
@@ -94,6 +223,24 @@ def test_checked_fields_and_library_are_validated(api, data):
     with pytest.raises(app.ApiError):
         act(api, state, "inspect", **(dict(card_id="a", checks=CLEAR) | data))
     assert state == act(api)
+
+
+def test_model_bound_to_featureless_thumbnails_cannot_propose_a_submission(api):
+    # An old model signature authenticates these bytes. It cannot prove
+    # a physical perimeter or eight intact corners in a uniform thumbnail.
+    columns, rows = app.read_catalogue(api.library)
+    row = next(r for r in rows if r["card_id"] == "a")
+    for side in ("front", "back"):
+        Image.new("RGB", (40, 50), (40, 100 if side == "front" else 35, 50)).save(api.library / row[side + "_file"])
+    row[grader.AI_MEDIA] = grader.pair_digest(api.library, row)
+    row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
+    assert row[grader.AI_MEDIA] and row["ai_grade"] == "8"
+    app.write_catalogue(api.library, columns, rows)
+    view = inspect(api, act(api))
+    offered = act(api, view, "costs", budget=6001, shipping=800, insurance=201)
+    assert not offered["plan"]["can_queue"] and "a" not in offered["plan"]["proposed"]
+    assert item(offered)["gain"] is None and item(offered)["group"] != "ready"
+    assert app.read_catalogue(api.library)[1] == rows
 
 
 def test_budget_proposal_queue_and_undo_include_exact_postage_and_preserve_previous_queue(api):
@@ -246,6 +393,16 @@ def test_cent_inputs_only(api, money):
 def test_ties_limit_suggestions_and_rescans_are_never_independent_copies(api):
     change(api, "b", card_code="card-a", card_number="1", duplicate="copy", same_as="a")
     change(api, "c", card_code="card-a", card_number="1", duplicate="rescan", same_as="a")
+    # Until a combined measurement is approved, these independent scans
+    # cannot establish a tie or support a submission for the linked copy.
+    assert not item(act(api))["copies"]["leaders"]
+    columns, rows = app.read_catalogue(api.library)
+    group = [r for r in rows if r["card_id"] in ("a", "c")]
+    joint = "|".join(sorted(linked_key(api.library, r) for r in group))
+    for row in group:
+        row[scan_backing.MEASURE_MEDIA] = joint
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
+    app.write_catalogue(api.library, columns, rows)
     view = inspect(api, inspect(api, act(api)), "b")
     assert {i["card_id"] for i in view["items"]} == {"a", "b", "d"}
     draft = act(api, view, "costs", budget=5000, shipping=0, insurance=0)
@@ -255,6 +412,37 @@ def test_ties_limit_suggestions_and_rescans_are_never_independent_copies(api):
     view = act(api)
     assert item(view)["copies"]["leaders"] == ["a"] and view["plan"]["proposed"] == ["a"]
     assert "higher measured limit" in item(view, "b")["reason"]
+
+
+@pytest.mark.parametrize("hold", ["unreadable", "absent", "protection", "missing_tip", "pair", "no_grade", "sent"])
+def test_removing_grade_support_cannot_make_a_price_above_the_limit_look_profitable(api, hold):
+    before = item(act(api))
+    assert before["gain"] == 11500 and before["break_even"] == 7 and before["target_grade"] == 8
+    path = api.library / "images/a_back.jpg"
+    original = path.read_bytes()
+    if hold == "absent":
+        path.unlink()
+    elif hold == "unreadable":
+        path.write_bytes(b"broken")
+    elif hold == "sent":
+        info = specimens.detail(api, "a")
+        specimens.record(api, dict(action="submit", card_id="a", version=info["version"], submitted=info["today"]))
+    else:
+        change(api, "a", **{"protection": {"protection": "manual"}, "missing_tip": {"corners_seen": "3"},
+                            "pair": {"capture_checks": '[{"code":"pair"}]'},
+                            "no_grade": {"own_grade": "", "ai_grade": ""}}[hold])
+    state = act(api)
+    held = item(state)
+    assert not state["plan"]["can_queue"] and held["gain"] is None and held["group"] != "ready"
+    assert held["break_even"] is None and held["target_grade"] is None
+    assert {rung["grade"]: rung["price"] for rung in held["ladder"]} == {
+        rung["grade"]: rung["price"] for rung in before["ladder"]}
+    assert all(rung["net"] is None and rung["gain"] is None for rung in held["ladder"])
+    assert item(state, "b")["target_grade"] == 8
+    if hold in ("absent", "unreadable"):
+        path.write_bytes(original)
+        restored = item(act(api))
+        assert restored["ladder"] == before["ladder"] and restored["gain"] == before["gain"]
 
 
 def test_no_estimate_is_inferred_from_scan_and_no_missing_price_is_invented(api):
@@ -305,7 +493,7 @@ def test_scan_loss_and_unreadable_media_cannot_make_an_inspection_ready(api, mis
         inspect(api, opened)
     saved = inspect(api, act(api))
     assert item(saved)["group"] == "rescan"
-    assert "unreadable" in item(saved)["reason"]
+    assert "original files" in item(saved)["reason"]
     # In-hand notes are useful even if the image is lost. New evidence needs a fresh check.
     assert item(saved)["inspection"]["note"] == "Checked in daylight"
     path.write_bytes(original)

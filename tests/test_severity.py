@@ -25,7 +25,7 @@ def trial(front, back=None, *, dpi=600, cut=False, pair=None):
 
 
 def test_alternative_tied_tips_recalculate_the_allowance():
-    t = trial(face(.18, .21, .02, .02))
+    t = trial(face(.18, .21, .02, .02), face(0, 0, 0, 0))
     assert t["scores"] == [7, 8, 8, 10]
     assert t["without_allowance"] == 7
     assert t["minimum"] == [1, 2]
@@ -33,7 +33,8 @@ def test_alternative_tied_tips_recalculate_the_allowance():
 
 
 def test_interactions_group_both_measurements_but_keep_independent_edges_and_centering():
-    t = trial(face(.30, 0, 0, 0, center=Centering(75, 25, 50, 50), marks={"top-left": .40}, edges={"right": .20}))
+    t = trial(face(.30, 0, 0, 0, center=Centering(75, 25, 50, 50), marks={"top-left": .40}, edges={"right": .20}),
+              face(0, 0, 0, 0))
     assert len(t["groups"]) == 3
     assert t["minimum"] == [7]
     assert t["scores"] == [7] * 7 + [10]
@@ -70,8 +71,9 @@ def test_missing_data_stays_missing_and_a_last_firm_limit_can_disappear():
     assert trial(face(.2, 0, 0, 0), face(0), cut=True)["scores"] == [8, 9]
     assert not trial(face(.09, 0, 0, 0), dpi=300)["minimum"]
     # Front print ratios are rounded before the comparison, even with a measurable back.
-    assert trial(face(0, 0, 0, 0, center=Centering(604, 396, 50, 50)))["scores"] == [10]
-    assert trial(face(0, 0, 0, 0), face(0, 0, center=Centering(97, 3, 50, 50)))["scores"] == [8, 10]
+    assert trial(face(0, 0, 0, 0, center=Centering(604, 396, 50, 50)), face(0, 0, 0, 0))["scores"] == [10]
+    assert trial(face(0, 0, 0, 0), face(0, 0, center=Centering(97, 3, 50, 50)))["scores"] == [8, 9]
+    assert trial(face(0, 0, 0, 0), face(0, 0, 0, 0, center=Centering(97, 3, 50, 50)))["scores"] == [8, 10]
 
 
 def test_pixel_perturbation_changes_only_one_tip_at_a_time_and_never_invents_a_grade():

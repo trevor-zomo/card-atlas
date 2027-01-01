@@ -6,7 +6,7 @@ separate, on-demand operation. An upper bound never stands in for a prediction.
 
 from __future__ import annotations
 
-from card_grading import duplicates, grading_plan, miscut, prices
+from card_grading import confidence, duplicates, grading_plan, miscut, prices, protection
 
 
 def _interval(prediction: int | None, probabilities: dict[int, float]) -> dict | None:
@@ -27,8 +27,8 @@ def _interval(prediction: int | None, probabilities: dict[int, float]) -> dict |
 
 def _comparison(card: dict, grade: int | None, fee: float) -> dict | None:
     """A single grade's proceeds and the sale price needed to match raw, before shipping."""
-    if (miscut.held(card) or not duplicates.original(card) or not card.get("card_code")
-            or card.get("price_note") == prices.NOTE_BY_NUMBER):
+    if (protection.held(card) or miscut.held(card) or not duplicates.original(card) or not card.get("card_code")
+            or prices.unconfirmed_price(card)):
         return None
     raw = grading_plan.quote(card, "price_ungraded")
     cost = grading_plan.cents(fee)
@@ -54,7 +54,7 @@ def _below_raw(card: dict, comparison: dict, interval: dict | None) -> bool:
 
 
 def _recommendation(card: dict, settings: dict, own: int | None, comparison: dict | None,
-                    interval: dict | None) -> tuple[str, str]:
+                    interval: dict | None, captured: bool) -> tuple[str, str]:
     """Only suggest paying for grading with an exact owner quote or fully priced model result."""
     review, ev = card["grade_review"], card["ai_ev"]
     if miscut.held(card):
@@ -65,8 +65,12 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
         return "Check the original", "Use the original physical copy for the grading decision."
     if not card.get("card_code"):
         return "Check identity", "Confirm the player, year, set and number before comparing prices."
-    if card.get("price_note") == prices.NOTE_BY_NUMBER:
-        return "Check identity", "The guide matched only the card number. Confirm the player and printing."
+    if prices.unconfirmed_price(card):
+        return "Check identity", prices.CHECK_QUOTE
+    if protection.held(card):
+        return "Protected card", protection.ADVICE
+    if card.get("card_id") and not captured and card.get("price_product") != prices.BY_HAND:
+        return "Review the scan", "Add both images before relying on a guide price for grading."
     if own is not None and comparison and comparison["above_limit"]:
         return "Check the grade", (f"Your grade of {own} exceeds the scan limit of {review['ceiling']}. "
                                    "Inspect both sides before relying on that price.")
@@ -75,8 +79,19 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
                                    f"{review['ceiling']}. Check the marked areas before deciding.")
     if card.get("needs_look") or review["edge_status"] in ("sensitive", "incomplete"):
         return "Review the scan", "Check both sides and any cropped edges before relying on the grade."
+    if hold := confidence.capture_issue(card):
+        return "Review the scan", hold.advice
+    if own and (problem := confidence.owner_issue(card)):
+        return "Review the scan", problem
+    if own and review["ai_paused"] and captured:
+        return "Check saved scans", review["advice"]
     if own is None and review["action"] == "measure":
         return "Check saved scans", "Choose Measure scans to update the corner and edge checks using your saved images."
+    if own is None and review["ai_paused"]:
+        return "Review the scan", review["warnings"][0] if review["warnings"] else review["advice"]
+    if own is None and review["prediction"] is not None and (
+            review["front_corners"] != 4 or review["back_corners"] != 4 or not review["dpi"]):
+        return "Review the scan", review["advice"]
     raw = prices._price(card, "price_ungraded")
     if not raw:
         return "Raw price needed", "Add an ungraded price to compare the card with its value after fees."
@@ -96,13 +111,16 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
         return "Check the grade", "The estimate has limited support. Inspect both sides before deciding."
     elif not comparison or comparison["price"] is None:
         return "Check graded prices", f"There’s no quote at grade {review['prediction']}. Check sales at that grade."
-    elif not ev or ev["p_covered"] < 0.9995:
+    elif not ev or ev.get("fully_quoted") is not True:
         if ev and _below_raw(card, comparison, interval):
             low, high = interval["low"], review["ceiling"]
             band = f"Grade {low} falls" if low == high else f"Grades {low}–{high} fall"
             return "Keep raw", (f"{band} short of the ${comparison['break_even'] / 100:,.2f} needed to match raw "
                                 "after the fee. Some other grades have no quote.")
         return "Check graded prices", "Some likely grades lack a price. Review the price gaps before deciding."
+    elif ev.get("above_limit"):
+        return "Check the grade", ("The model includes grades above the scan limit. "
+                                   "Check the measured areas before relying on an expected gain.")
     else:
         net = ev["expected_net"]
         basis = "Across the AI estimates"
@@ -116,7 +134,7 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
     return "Consider grading", explanation + " Check the surface in hand first."
 
 
-def summary(card: dict, settings: dict, probabilities: dict[int, float]) -> dict:
+def summary(card: dict, settings: dict, probabilities: dict[int, float], *, captured: bool) -> dict:
     """Keep personal judgment, model estimates and measured limits explicitly distinct."""
     own = prices.own_grade(card)
     review = card["grade_review"]
@@ -124,6 +142,14 @@ def summary(card: dict, settings: dict, probabilities: dict[int, float]) -> dict
     source = "owner" if own else "ai" if prediction else "scan" if ceiling else "none"
     interval = _interval(prediction, probabilities)
     comparison = _comparison(card, own or prediction, settings["fee"])
-    recommendation, reason = _recommendation(card, settings, own, comparison, interval)
+    if comparison and (
+            (captured
+             and (comparison["above_limit"] or review["ai_paused"] or (own and confidence.owner_issue(card))
+                  or (not own and prediction and card.get("submission_eligible") is False)))
+            or (card.get("card_id") and not captured
+                and (not own or card.get("price_product") != prices.BY_HAND))):
+        # Preserve the requested quote and the reason it cannot fund grading.
+        comparison.update(gain=None, net=None)
+    recommendation, reason = _recommendation(card, settings, own, comparison, interval, captured)
     return {"source": source, "grade": own or prediction or ceiling,
             "interval": interval, "comparison": comparison, "recommendation": recommendation, "reason": reason}

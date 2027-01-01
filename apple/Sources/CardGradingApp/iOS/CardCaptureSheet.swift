@@ -8,12 +8,9 @@ import VisionKit
 struct CardCaptureSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
-    var sessionTarget: RescanTarget? = nil
-    @State private var target: RescanTarget?
-    @State private var source: String?
-    @State private var batch = ""
+    @State var draft: CaptureDraft
+    private var target: RescanTarget? { draft.target }
     @State private var singleSided = false
-    @State private var secondLook = false
     @State private var selection = PhotoSelection()
     private struct CameraRequest: Identifiable { let id = UUID() }
     @State private var cameraRequest: CameraRequest?
@@ -26,14 +23,9 @@ struct CardCaptureSheet: View {
     @StateObject private var reviewer = PhotoCheckController()
     @State private var error: String?
 
-    private var changed: Bool {
-        source != store.collectionSource || target != (sessionTarget ?? store.preparedTarget)
-    }
-
     private var canSave: Bool {
-        !selection.pairs.isEmpty && CardLogic.boxNameError(batch) == nil && !saving && !loading && !changed
-            && (target == nil || selection.pairs.count == 1)
-            && (target?.step == nil || selection.missingBacks == 0)
+        guard let checked = selection.approved(for: draft) else { return false }
+        return CardLogic.boxNameError(checked.batch) == nil && !saving && !loading && store.captureConflict(checked) == nil
     }
 
     var body: some View {
@@ -42,7 +34,13 @@ struct CardCaptureSheet: View {
                 destination
                 if let error { Text(error).foregroundStyle(AppColors.alert) }
                 if target == nil || selection.pairs.isEmpty { intake }
-                if !selection.pairs.isEmpty { review }
+                if !selection.pairs.isEmpty {
+                    Section {
+                        ImageHandlingPicker(selection: $selection.handling, group: selection.pairs.count > 1,
+                                            secondLook: draft.secondLook || target != nil)
+                    }
+                    review
+                }
                 if target == nil { options }
             }
             .disabled(loading || saving)
@@ -52,13 +50,6 @@ struct CardCaptureSheet: View {
             .navigationTitle(target == nil ? "Add cards" : "Rescan card")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { controls }
-            .onAppear {
-                guard source == nil else { return }
-                source = store.collectionSource
-                target = sessionTarget ?? store.preparedTarget
-                secondLook = target != nil || store.scanSecondLook
-                batch = target?.batch ?? (store.scanBatch.isEmpty ? (store.batches.last ?? "box01") : store.scanBatch)
-            }
             .photoChecks(reviewer)
             .fullScreenCover(item: $cameraRequest) { request in
                 GuidedPhotoCamera(side: .front, bothSides: !singleSided) { face, bytes in
@@ -86,28 +77,22 @@ struct CardCaptureSheet: View {
             } else {
                 HStack {
                     Text("Box").foregroundStyle(AppColors.muted)
-                    TextField("Box name", text: $batch)
+                    TextField("Box name", text: $draft.batch)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     if !store.batches.isEmpty {
                         Menu("Choose") {
                             ForEach(store.batches, id: \.self) { existing in
-                                Button(existing) { batch = existing }
+                                Button(existing) { draft.batch = existing }
                             }
                         }
                     }
                 }
-                BoxNameHelp(name: $batch)
+                BoxNameHelp(name: $draft.batch)
             }
-            if changed {
-                Text("The library or prepared rescan changed. Your photos are still here.")
-                    .foregroundStyle(AppColors.warn)
-                if target == nil && store.preparedTarget == nil {
-                    Button("Use \(store.captureDestination?.label ?? "this device")") {
-                        source = store.collectionSource
-                    }
-                }
-            } else if let library = store.captureDestination {
+            if store.captureConflict(draft) != nil {
+                CaptureConflictNotice(draft: $draft)
+            } else if let library = draft.destination {
                 let online = store.connectionStatus.isOnline
                 Label(online ? library.label : "Saved here first. Uploads to \(library.label) when reconnected.",
                       systemImage: online ? "books.vertical" : "tray.and.arrow.down")
@@ -156,7 +141,8 @@ struct CardCaptureSheet: View {
             if selection.hasBacks {
                 Text("Remove the backs first to switch to fronts only.").font(.note).foregroundStyle(AppColors.muted)
             }
-            Toggle("Second look at cards I own", isOn: $secondLook)
+            Toggle("Second look at cards I own", isOn: $draft.secondLook)
+                .disabled(selection.handling == .protectedOrUnsure && !draft.secondLook)
         }
         .tint(AppColors.accentFill)
     }
@@ -228,11 +214,11 @@ struct CardCaptureSheet: View {
         ToolbarItem(placement: .confirmationAction) {
             Button(saving ? "Saving…" : "Save (\(selection.pairs.count))") {
                 if !singleSided && selection.missingBacks > 0 { confirmMissing = true }
-                else { Task { await save() } }
+                else { save() }
             }
             .disabled(!canSave)
             .confirmationDialog("Save with missing backs?", isPresented: $confirmMissing, titleVisibility: .visible) {
-                Button("Save as shown") { Task { await save() } }
+                Button("Save as shown") { save() }
                 Button("Review pairs", role: .cancel) {}
             } message: {
                 Text("Missing backs · \(selection.missingBacks). If a page was skipped, later pairs may be out of order.")
@@ -269,17 +255,21 @@ struct CardCaptureSheet: View {
         }
     }
 
-    private func save() async {
-        guard canSave else { return }
+    private func save() {
+        guard canSave, let handling = selection.handling, let draft = selection.approved(for: draft) else { return }
         saving = true
         error = nil
-        defer { saving = false }
-        guard let approved = await reviewer.review(selection.cards, store: store, secondLook: secondLook, target: target),
-              !changed else { return }
-        let kept = await store.keepCapture(batch: batch, cards: approved, singleSided: singleSided,
-                                           secondLook: secondLook, sessionTarget: sessionTarget)
-        if kept { dismiss() }
-        else { error = "Couldn’t save these photos on this device. They’re still here. Try again." }
+        Task { [draft, cards = selection.cards, singleSided] in
+            defer { saving = false }
+            do {
+                let kept = try await store.keepCapture(draft, cards: cards, singleSided: singleSided) { photos, second, target in
+                    await reviewer.review(photos, store: store, handling: handling, secondLook: second, target: target)
+                }
+                if kept { dismiss() }
+            } catch {
+                if store.captureConflict(draft) == nil { self.error = error.localizedDescription }
+            }
+        }
     }
 }
 

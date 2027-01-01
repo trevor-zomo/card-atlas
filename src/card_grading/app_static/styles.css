@@ -358,11 +358,30 @@ a { color: var(--accent); }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 4px; }
 .two-col label { margin-top: 4px; }
 
-#failedscans { border-color: var(--warn-ring); background: color-mix(in srgb, var(--warn-solid) 5%, var(--panel)); }
 .failrow { display: flex; gap: 8px 10px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
-.failrow .grow { flex: 1; min-width: 180px; }
-.failrow .grow b { display: block; font-size: 14px; }
-.failrow .grow small { color: var(--muted); font-size: 12px; }
+.failrow .grow { flex: 1 1 290px; min-width: 0; overflow-wrap: anywhere; }
+.failrow .grow b { display: block; font-size: 15px; }
+.failrow .grow small { display: block; color: var(--muted); font-size: 14px; }
+.failrow .check { margin-top: 6px; font-size: 15px; }
+.failrow .transfer-note { margin: 6px 0 0; font-size: 15px; line-height: 1.45; }
+.failrow button { min-height: 42px; }
+.position-check { flex: 1 0 100%; min-width: 0; font-size: 15px; line-height: 1.45; overflow-wrap: anywhere; }
+.position-check p { margin: 4px 0 10px; }
+.position-check .checked-pair { padding: 7px 0; border-top: 1px solid var(--line); }
+.position-check .unchecked-pair { padding: 9px 12px; margin-top: 5px; border-radius: 10px; background: var(--accent-soft); }
+.position-check .unchecked-pair > div { margin-top: 5px; }
+.position-check small { display: block; font-size: 14px; color: var(--muted); }
+.pilot-compare { margin-top: 14px; color: var(--accent); background: var(--accent-soft); }
+.pilot-comparison { overflow-wrap: anywhere; }
+.pilot-comparison p { margin-block: 10px 0; line-height: 1.4; }
+.pilot-comparison .collection-scroll > :first-child { margin: 0; }
+.pilot-comparison .verify-repair { min-height: 44px; margin-block: 12px 0; }
+.pilot-comparison .repair-pair button.small, .pilot-comparison :is(header, footer) button.small { min-height: 44px; }
+.pilot-comparison button[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }
+.pilot-comparison figure:has([aria-pressed=true]) .repair-face { box-shadow: 0 0 0 3px var(--accent); }
+.pilot-comparison h2:focus { outline: none; }
+.pilot-summary { display: grid; gap: 6px; }
+.pilot-summary button.small { justify-content: flex-start; text-align: left; min-height: 44px; }
 
 #lastgrid { margin: 12px 0 0; }
 .asideload { margin-top: 14px; padding: 6px 0 4px; font-size: 13px; font-weight: 650; color: var(--muted); }
@@ -618,16 +637,18 @@ body.detail-open { overflow: hidden; }
 }
 .center-svg.on { display: block; }
 .overlay-hud {
-  display: none; position: absolute; left: 8px; right: 8px; bottom: 8px;
-  background: rgba(9, 13, 18, .82); backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, .22); border-radius: 9px;
-  padding: 5px 8px; font-size: 11.5px; line-height: 1.3; color: #f4f4f6;
-  font-variant-numeric: tabular-nums; pointer-events: none; text-align: center;
+  display: none; padding: 8px 12px; margin: 0 0 10px; border-radius: 8px;
+  background: var(--accent-soft); font-size: 13px; line-height: 1.45;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
 }
 .overlay-hud.on { display: block; }
+/* A comparison already includes the individual border widths and the saved result. */
+#centering-panel:has(.exposure-review) + .overlay-hud { display: none; }
 .frame-preview { margin-top: 9px; padding: 10px 12px; background: var(--accent-soft); border-radius: 8px;
   color: var(--ink); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
 .frame-preview strong { color: var(--accent); }
+.overlay-hud.warn, .frame-preview.warn { background: var(--warn-soft); box-shadow: inset 0 0 0 1px var(--warn-ring); }
+.frame-preview.warn strong { color: var(--warn); }
 .frame-preview div { margin-top: 4px; }
 .frame-preview div:last-child { color: var(--muted); }
 .inspecting .scan-wrap {
@@ -651,6 +672,7 @@ body.detail-open { overflow: hidden; }
 }
 .boundary-guide .boundary-pin { position: absolute; translate: -50% -50%; }
 .boundary-pin.unknown { border-color: #ffbf62; border-radius: 2px; rotate: 45deg; }
+.boundary-pin.provisional { border-color: #ffbf62; border-style: dashed; }
 #boundary-info {
   border-top: 1px solid rgba(255, 255, 255, .13); margin-top: 12px; padding-top: 11px;
   color: #e2e2eb; font-size: 12px; line-height: 1.4; text-align: center;
@@ -707,8 +729,14 @@ body.detail-open { overflow: hidden; }
 
 /* Side-by-side duplicate comparison */
 .dup-compare { border-color: var(--warn-ring); background: color-mix(in srgb, var(--warn-solid) 6%, var(--panel)); display: grid; gap: 10px; }
-.dup-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.dup-side { display: grid; gap: 6px; text-align: center; }
+.dup-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.dup-side { display: grid; min-width: 0; gap: 6px; text-align: center; align-content: start; }
+.dup-compare, .copy-pair { overflow-wrap: anywhere; }
+.dup-compare .notice { margin: 0; }
+.dup-compare button { white-space: normal; }
+.dup-compare .dup-face { display: grid; gap: 4px; padding: 0; min-width: 0; color: var(--muted); background: transparent; font-size: 13px; }
+.dup-compare .dup-face:focus-visible { outline: 2px solid var(--accent); }
+.dup-compare .dup-thumb { height: clamp(112px, 18dvh, 190px); }
 .dup-thumb {
   width: 100%; aspect-ratio: 5 / 7; object-fit: contain; background: var(--stage);
   border-radius: 8px; padding: 6px; cursor: zoom-in; display: block;
@@ -1083,6 +1111,10 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
 .cal-margins tbody th { font-weight: 500; }
 #cal-report { font-size: 14px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 #cal-report a { font-size: 13px; text-underline-offset: 3px; }
+.cal-corners { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.cal-corners button { display: block; min-width: 0; padding: 6px; font-size: 13px; text-align: center; cursor: zoom-in; }
+.cal-corners canvas { display: block; width: 100%; height: auto; margin-bottom: 6px; border-radius: 3px; }
+.cal-corners small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
 .cal-faces { margin: 12px 0; }
 .cal-face { border: 1px solid var(--line-strong); padding: 14px; border-radius: var(--radius-sm); }
 .cal-face .cal-head { margin: 0 0 12px; text-transform: capitalize; }

@@ -5,19 +5,23 @@ import json
 import sqlite3
 
 import pytest
+from PIL import Image
 
 from card_grading import (
     activity,
     app,
     backup,
     catalogue,
+    grader,
     guided,
     measurement_review,
     prices,
+    scan_backing,
     scanner_reference,
     specimens,
 )
 from card_grading.app_settings import ApiError
+from independent_faces import linked_key
 
 
 @pytest.fixture
@@ -28,14 +32,25 @@ def api(tmp_path):
     for i in range(3):
         row = dict(card_id=f"c{i}", batch="box", position=str(i), scanned_at="2026-01-01", status="ok",
                    year="1975", brand="TOPPS MINI", card_number="228", player="TEST NAME", dpi="300",
-                   own_grade="9", ai_grade="7", ai_model="frozen-1", triage="submit")
+                   own_grade="9", ai_grade="7", ai_model="frozen-1", triage="submit",
+                   ai_probs=grader.format_probs({7: 1}),
+                   condition_grade="8", centering_worst="52", corners_seen="4", back_corners_seen="4",
+                   feed_edge_ceilings="[]")
         for side in ("front", "back"):
             name = f"images/c{i}_{side}.jpg"
-            (library / name).write_bytes(name.encode())
+            # Valid, distinct images are required even when legacy rows lack capture receipts.
+            color = (40 + 50 * i, 60 if side == "front" else 180, 85)
+            Image.new("RGB", (75, 105), color).save(library / name)
             row[side + "_file"] = name
+        row[grader.AI_MEDIA] = grader.pair_digest(library, row)
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
         rows.append(row)
     rows[1].update(same_as="c0", duplicate="rescan", dpi="600")
     rows[2].update(same_as="c0", duplicate="copy")
+    joint = "|".join(sorted(linked_key(library, r) for r in rows[:2]))
+    for row in rows[:2]:
+        row[scan_backing.MEASURE_MEDIA] = joint
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
     app.write_catalogue(library, list(rows[0]), rows)
     return app.CardApp(library, url="http://127.0.0.1:9")
 
@@ -73,6 +88,13 @@ def test_copy_rescan_reversibility_and_backup(api, tmp_path):
     backup.back_up(api.library, destination)
     restored = app.CardApp(destination / "library")
     assert specimens.detail(restored, "c0") == value
+
+
+def test_unreadable_legacy_face_cannot_supply_a_prediction(api):
+    (api.library / "images/c0_front.jpg").write_bytes(b"c0_front.jpg")
+    view = next(card for card in api.state()["cards"] if card["card_id"] == "c0")
+    assert not view["ai_grade"] and not view["worth_grading"]
+    assert app.read_catalogue(api.library)[1][0]["ai_grade"] == "7"
 
 
 def test_evidence_stale_writes_frozen_prediction_and_corrections(api):
@@ -163,10 +185,19 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
 
     for cid in ("c0", "c2"):
         api.update_card(cid, {"price_ungraded": "20", "price_psa9": "150"})
+    for cid in ("c0", "c1", "c2"):
         catalogue.upsert_card(api.library, {   # three corners of its front do not show
             "card_id": cid, "condition_grade": "9", "centering_worst": "52", "corners_seen": "1",
             "back_corners_seen": "4", "feed_edge_ceilings": "[]", "card_code": "1975-TOPPS-228-NAME"})
-    assert card()["worth_grading"] and "worth grading: about" in card()["set_aside"] and "c0" in pulled()
+    # Model the partial inspection of these two copies, including the jointly measured pair.
+    columns, rows = app.read_catalogue(api.library)
+    joint = "|".join(sorted(linked_key(api.library, r) for r in rows[:2]))
+    rows[0][scan_backing.MEASURE_MEDIA] = rows[1][scan_backing.MEASURE_MEDIA] = joint
+    rows[2][scan_backing.MEASURE_MEDIA] = grader.measurement_key(api.library, rows[2])
+    app.write_catalogue(api.library, columns, rows)
+    assert not card()["worth_grading"] and "worth grading" not in card()["set_aside"]
+    assert "hypothetical" in card()["set_aside"] and "c0" in pulled()
+    assert not card()["grading_gain"] and not card()["submission_eligible"]
     assert to_rescan() == ["c0", "c2"]
     asked = {"stamp": "2026-01-01", "reason": "A corner is hidden.", "priority": 0}
     catalogue.commit_review(api.library, lambda db: measurement_review.save_record(db, "c0", asked))
@@ -205,7 +236,7 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
     catalogue.upsert_card(api.library, {"card_id": "c0", "own_grade": "", "ai_grade": "", "condition_grade": "",
                                         "centering_worst": "", "price_psa8": "120"})
     row = app.read_catalogue(api.library)[1][0]
-    assert any("could be worth grading" in reason for reason in prices.set_aside_reasons(row))
+    assert not any("worth grading" in reason for reason in prices.set_aside_reasons(row))
     assert card()["set_aside"] == back["set_aside"]
     assert api.set_triage({"card_ids": ["c0"], "triage": "evaluate"})["changed"] == 1
 

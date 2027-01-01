@@ -1,12 +1,18 @@
 """The scripts that install and look at the app on other machines, with stand-ins for those machines."""
 
+import io
+import json
 import os
 import re
+import runpy
 import shutil
 import socket
 import subprocess
 import sys
+import urllib.request
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -155,3 +161,34 @@ def test_no_picture_is_taken_of_a_page_that_did_not_load(serve_library, tmp_path
     assert "did not load" in said[0] and "HTTP 404" in said[1]
     assert [bool(process.returncode) for process in shots] == [True, True, False], said
     assert [path.name for path in tmp_path.glob("*.png")] == ["page.png"]
+
+
+def test_stalled_page_navigation_closes_its_disposable_browser(tmp_path, monkeypatch):
+    client = pytest.importorskip("websockets.sync.client")
+    out = tmp_path / "unavailable.png"
+    process, connection = Mock(), Mock()
+    process.poll.return_value = None
+    launch = Mock(return_value=process)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    monkeypatch.setenv("CHROME", sys.executable)
+    monkeypatch.setattr(sys, "argv", ["page_shot.py", "http://127.0.0.1:9", str(out), "--port", "1"])
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs:
+                        io.BytesIO(b'[{"type":"page","webSocketDebuggerUrl":"ws://localhost"}]'))
+    monkeypatch.setattr(client, "connect", lambda *args, **kwargs: nullcontext(connection))
+
+    def receive(*, timeout):
+        sent = json.loads(connection.send.call_args.args[0])
+        if sent["method"] == "Page.navigate":
+            assert 0 < timeout <= 40
+            raise TimeoutError
+        return json.dumps({"id": sent["id"]})
+
+    connection.recv.side_effect = receive
+    with pytest.raises(SystemExit, match="did not finish Page.navigate"):
+        runpy.run_path(str(ROOT / "scripts/page_shot.py"))
+    args = launch.call_args.args[0]
+    assert ("--use-mock-keychain" in args) == (sys.platform == "darwin")
+    profile, = [Path(arg.split("=", 1)[1]) for arg in args if arg.startswith("--user-data-dir=")]
+    process.terminate.assert_called_once_with()
+    process.wait.assert_called_once_with(timeout=5)
+    assert not out.exists() and not profile.exists()

@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 from card_grading import (
     activity,
     calibration,
+    capture,
     capture_quality,
     catalogue,
     cleanup,
@@ -37,8 +38,10 @@ from card_grading import (
     identify,
     identity_review,
     inbox,
+    local_reader,
     measurement_review,
     quick_review,
+    reader_pipe,
     repairs,
     rescan_center,
     specimens,
@@ -59,6 +62,19 @@ if TYPE_CHECKING:
     from card_grading.app import CardApp
 
 
+# The original server would start transport on the old paths, ignoring a new
+# confirmation or receipt. A client that checked an updated server must still
+# fail closed if the address changes between its last check and the actual POST.
+# Normalize only known device actions, before the existing revision and library checks.
+_FEEDER_POSTS = {path + "/v1": path for path in (
+    "/api/scan", "/api/scan/ff680w", "/api/calibration", "/api/calibration/inspect",
+)}
+# A stale server can ignore a protected declaration or permanently delete a load
+# on the legacy discard path. A preflight alone cannot cover a server restart.
+_PROTECTED_POSTS = {"/api/upload/v1", "/api/upload/scans/v1", "/api/import/v1"}
+_SAVED_POSTS = {"/api/failed_scans/retry/v1", "/api/failed_scans/delete/v1"}
+
+
 def _accepts_gzip(header: str) -> bool:
     """Use gzip only when the client explicitly accepts it with a positive weight."""
     for item in header.split(","):
@@ -71,7 +87,8 @@ def _accepts_gzip(header: str) -> bool:
 def make_handler(app: CardApp, check_host: bool = True,
                  token: str | None = None) -> type[BaseHTTPRequestHandler]:
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
-    posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
+    posts = {"/api/scan": app.scan, "/api/scan/ff680w": lambda options: app.scan(options, pilot=True),
+             "/api/import": app.import_folder, "/api/upload": app.upload_cards,
              "/api/upload/scans": lambda options: app.upload_cards(options, scan_folder=True),
              "/api/cleanup": lambda options: cleanup.update(app, options),
              "/api/inbox": lambda options: inbox.update(app, options),
@@ -90,6 +107,7 @@ def make_handler(app: CardApp, check_host: bool = True,
              "/api/rescans/pull": lambda options: rescan_center.pull(app, options),
              "/api/rescans/session": lambda options: guided.update(app, options),
              "/api/rescans/match": lambda options: rescan_center.resolve(app, options),
+             "/api/rescans/reopen": lambda options: rescan_center.reopen(app, options),
              "/api/measurements/preview": lambda options: measurement_review.preview(app, options),
              "/api/measurements/decide": lambda options: measurement_review.decide(app, options),
              "/api/identities/read": lambda options: identity_review.read_missing(app, options),
@@ -97,13 +115,16 @@ def make_handler(app: CardApp, check_host: bool = True,
              "/api/calibration": app.calibrate,
              "/api/calibration/inspect": app.inspect_scanner,
              "/api/identify": app.identify, "/api/assess": app.assess, "/api/ai_grade": app.ai_grade_batch,
-             "/api/cancel": lambda options: app.cancel(str(options.get("lane") or "")),
              "/api/prices": app.prices, "/api/prices/box": app.price_box,
              "/api/prices/import": app.import_prices_csv,
              "/api/prices/api": app.fetch_prices_api, "/api/duplicates": app.decide_duplicates,
              "/api/cards/delete": app.delete_cards, "/api/duplicates/confirm": app.confirm_duplicates,
              "/api/kept_apart": app.set_kept_apart, "/api/triage": app.set_triage,
              "/api/failed_scans/retry": app.retry_failed_scan,
+             "/api/failed_scans/inspect": app.inspect_failed_scan,
+             "/api/failed_scans/compare": app.compare_failed_scan,
+             "/api/failed_scans/recover": app.recover_failed_scan,
+             "/api/failed_scans/restore": app.restore_failed_scan,
              "/api/failed_scans/delete": app.delete_failed_scan, "/api/backup": app.back_up,
              "/api/process": app.process, "/api/settings": app.change_settings}
     expected_token = (token or "").strip() or None
@@ -192,8 +213,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                     raise ApiError("Could not verify the original calibration pages", HTTPStatus.NOT_FOUND)
                 self._json(review)
                 return
-            if view := re.fullmatch(r"source_([1-9]|1\d|20)\.png", name):
-                image = calibration.source_view(app.library, session, run, int(view[1]))
+            if view := re.fullmatch(r"(source|surround)_([1-9]|1\d|20)\.png", name):
+                image = calibration.source_view(app.library, session, run, int(view[2]), surround=view[1] == "surround")
                 if image is None:
                     raise ApiError("No such source view", HTTPStatus.NOT_FOUND)
                 self._send(image, "image/png", headers={"Cache-Control": "private, no-store"})
@@ -254,11 +275,32 @@ def make_handler(app: CardApp, check_host: bool = True,
             try:
                 if not self._allowed():
                     raise ApiError("Not allowed from here", HTTPStatus.FORBIDDEN)
-                if not self._authorized(urllib.parse.urlsplit(self.path)):
+                url = urllib.parse.urlsplit(self.path)
+                if not self._authorized(url):
                     raise ApiError("Authorization required", HTTPStatus.UNAUTHORIZED)
                 # A replacement server can have the same address, filenames and card versions.
                 # Verify the source the user saw before dispatching a request for that library.
                 expected = self.headers.get("X-Card-Library")
+                reader_only = self.headers.get("X-Card-Mac-Reader-Only")
+                # Direct links and lazy images do not send our JSON headers. Match
+                # their session before selecting a file or checking its ETag.
+                if url.path.startswith(("/image/", "/api/calibration/")) or url.path == "/api/submission.csv":
+                    query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                    if "mac_reader_only" in query or "library_key" in query:
+                        keys = query.get("library_key", [])
+                        if (query.get("mac_reader_only") != ["1"] or len(keys) != 1
+                                or reader_only not in (None, "1") or expected not in (None, keys[0])):
+                            self._json({"library_changed": True, "error": "Reopen the file from this library."},
+                                       HTTPStatus.CONFLICT)
+                            return
+                        expected, reader_only = keys[0], "1"
+                if reader_only is not None and (reader_only != "1" or not expected or not app.mac_reader_only):
+                    # Even a GET for jobs or state can check a configured model.
+                    # A reader-only tab must not trigger that on a replacement server.
+                    self._json({"library_changed": True,
+                                "error": "Mac reader mode changed. Check the library and server before continuing."},
+                               HTTPStatus.CONFLICT)
+                    return
                 if expected is not None and expected != dashboard.source(app.library)["key"]:
                     self._json({"library_changed": True,
                                 "error": "This address serves a different library. Check the library before saving."},
@@ -269,6 +311,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                 self._json({"error": str(error)} | ({"card": error.card} if error.card else {}), error.status)
             except (ValueError, TypeError, KeyError) as error:
                 self._json({"error": f"Bad request: {error}"}, HTTPStatus.BAD_REQUEST)
+            except capture.CaptureError as error:
+                self._json({"error": str(error)}, HTTPStatus.CONFLICT)
             except catalogue.CatalogueError as error:   # (the message says what to do about it)
                 self._json({"error": str(error)}, HTTPStatus.CONFLICT if isinstance(error, catalogue.CatalogueChanged)
                            else HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -307,7 +351,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                 elif url.path == "/api/rescans/alignment":
                     args = urllib.parse.parse_qs(url.query)
                     self._json(rescan_center.alignment(app, args.get("card_id", [""])[0],
-                                                       args.get("target_id", [""])[0]))
+                                                       args.get("target_id", [""])[0],
+                                                       corner_sources=args.get("corner_sources") == ["1"]))
                 elif url.path == "/api/identities":
                     args = urllib.parse.parse_qs(url.query)
                     self._json(identity_review.detail(app, args.get("card_id", [""])[0], args.get("q", [""])[0]))
@@ -318,7 +363,11 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.job.as_dict() if app.job else None)
                 elif url.path == "/api/jobs":
                     # the job of each lane, and how the cards that wait stand
-                    self._json(app.jobs_view() | {"queue": app.queue_state()})
+                    jobs = app.jobs_view() | {"queue": app.queue_state()}
+                    if app.mac_reader_only:
+                        jobs.update(mac_reader_only=True, library_key=dashboard.source(app.library)["key"],
+                                    library=str(app.library.resolve()))
+                    self._json(jobs)
                 elif url.path == "/api/guide":
                     # the set lists and prices for the phone to keep (see ``offline``)
                     self._snapshot(guide=True)
@@ -331,11 +380,13 @@ def make_handler(app: CardApp, check_host: bool = True,
                     asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower() not in (
                         "", "0", "false", "no")
                     self._json(app.asked_again(app.grader_state(refresh=True)) if asked else app.grader_state())
-                elif url.path == "/api/scanners":
+                elif url.path in ("/api/scanners", "/api/scanners/v1"):
                     self._json(app.list_scanners())
                 elif url.path == "/api/calibration":
                     session = urllib.parse.parse_qs(url.query).get("session", [""])[0]
-                    self._json(calibration.history(app.library, session))
+                    result = calibration.history(app.library, session)
+                    result["comparison"] = calibration.display_comparison(result["comparison"])
+                    self._json(result)
                 elif (sample := re.fullmatch(r"/api/calibration/([^/]+)/([^/]+)/([^/]+)", url.path)):
                     self._calibration_file(*sample.groups())
                 elif url.path == "/api/failed_scans":
@@ -356,6 +407,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     side = query.get("side", ["front"])[0]
                     self._json(app.inspect_boundary(urllib.parse.unquote(boundary_match.group(1)), side,
                                                     with_defects=query.get("defects") == ["1"]))
+                elif (original := re.fullmatch(r"/image/original/([^/]+)/(front|back)", url.path)):
+                    body = app.original_image(urllib.parse.unquote(original[1]), original[2])
+                    self._send(body, "image/jpeg", headers={"Cache-Control": "private, no-store"})
                 elif (corner_match := re.fullmatch(r"/image/corner/([^/]+)/([^/]+)/([^/]+)", url.path)):
                     body, tag = app.corner_image(
                         urllib.parse.unquote(corner_match.group(1)),
@@ -382,7 +436,11 @@ def make_handler(app: CardApp, check_host: bool = True,
 
         def do_POST(self) -> None:   # noqa: N802
             def respond() -> None:
-                path = urllib.parse.urlsplit(self.path).path
+                route = urllib.parse.urlsplit(self.path).path
+                file_action = route in _PROTECTED_POSTS or route in _SAVED_POSTS
+                path = route.removesuffix("/v1") if file_action else _FEEDER_POSTS.get(route, route)
+                stopping = app.running("scan") if path == "/api/cancel" else None
+                stopping_work = app.running("work") if path == "/api/cancel" else None
                 images = ("/api/upload", "/api/upload/scans", "/api/capture/check",
                           "/api/repairs/preview", "/api/repairs/apply")
                 limit = MAX_UPLOAD_BYTES if path in images else MAX_REQUEST_BYTES
@@ -392,6 +450,32 @@ def make_handler(app: CardApp, check_host: bool = True,
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise ApiError("A JSON object is expected")
+                if path in ("/api/scan", "/api/scan/ff680w", "/api/calibration"):
+                    # An old page or client cannot know whether a different window
+                    # has used the feeder. Do not supply today's receipt on its behalf.
+                    body.setdefault("feeder_revision", None)
+                # An upload can take long enough for a library to be restored
+                # or replaced between the header check and the first write.
+                expected = self.headers.get("X-Card-Library")
+                if file_action and not expected:
+                    raise ApiError("Reconnect to the original library before continuing.", HTTPStatus.CONFLICT)
+                if route in _PROTECTED_POSTS and body.get("protected") is not True:
+                    raise ApiError("Confirm that these are protected images before importing.")
+                if route in _SAVED_POSTS:
+                    revision = body.get("revision")
+                    if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{64}", revision):
+                        raise ApiError("Refresh and check the current saved pages first.", HTTPStatus.CONFLICT)
+                if path in ("/api/failed_scans/compare", "/api/failed_scans/recover") and not expected:
+                    raise ApiError("Reconnect to this library to review saved positions.", HTTPStatus.CONFLICT)
+                if expected is not None and path in ("/api/scan", "/api/scan/ff680w", "/api/calibration",
+                                                     "/api/upload", "/api/upload/scans", "/api/import",
+                                                     "/api/failed_scans/retry", "/api/failed_scans/delete",
+                                                     "/api/failed_scans/restore", "/api/failed_scans/inspect",
+                                                     "/api/failed_scans/compare", "/api/failed_scans/recover"):
+                    if (body.get("library_key", expected) != expected
+                            or expected != dashboard.source(app.library)["key"]):
+                        raise ApiError("The destination changed. Reconnect before adding cards.", HTTPStatus.CONFLICT)
+                    body["library_key"] = expected
                 card = re.fullmatch(
                     r"/api/card/([^/]+)(/rotate|/swap|/measure|/ai_grade|/device_read|/delete|/boundary|/evidence)?",
                     path)
@@ -402,6 +486,23 @@ def make_handler(app: CardApp, check_host: bool = True,
                     if self.headers.get("Origin", "").startswith("https://"):
                         cookie += "; Secure"
                     self._send(b'{"ok":true}', "application/json", headers={"Set-Cookie": cookie})
+                elif path == "/api/identities/local/v1":
+                    self._json(local_reader.start(app, body, expected))
+                elif path == "/api/rescans/local/v1":
+                    self._json(local_reader.start(app, body, expected, rescan=True))
+                elif path == "/api/cancel":
+                    lane = str(body.get("lane") or "")
+                    with app.lock:
+                        # Also protect older clients that only tell us the lane.
+                        # Never let time spent receiving Stop select a newer pass.
+                        if lane in ("", "scan") and app.running("scan") is not stopping:
+                            raise ApiError("The scanner job changed. Check Jobs before stopping another pass.",
+                                           HTTPStatus.CONFLICT)
+                        if ((lane == "work" or (not lane and stopping is None))
+                                and app.running("work") is not stopping_work):
+                            raise ApiError("This job changed. Check Jobs before stopping it.", HTTPStatus.CONFLICT)
+                        result = app.cancel(lane, displayed=body)
+                    self._json(result)
                 elif card and card.group(2) == "/evidence":
                     self._json(app.review_finding(urllib.parse.unquote(card.group(1)), body))
                 elif card and card.group(2) == "/boundary":
@@ -413,7 +514,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                 elif card and card.group(2) == "/ai_grade":
                     self._json(app.ai_grade_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/device_read":
-                    self._json(app.device_read_card(urllib.parse.unquote(card.group(1)), body))
+                    self._json(app.device_read_card(urllib.parse.unquote(card.group(1)), body, library_key=expected))
                 elif card and card.group(2) == "/delete":
                     self._json(app.delete_card(urllib.parse.unquote(card.group(1)), body.get("_version")))
                 elif card and card.group(2) == "/rotate":
@@ -442,24 +543,44 @@ def make_handler(app: CardApp, check_host: bool = True,
 
 def make_server(library: Path, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
                 url: str = identify.DEFAULT_URL, token: str | None = None,
-                grader_url: str = grader.DEFAULT_GRADER_URL) -> ThreadingHTTPServer:
-    library.mkdir(parents=True, exist_ok=True)
-    from card_grading.app import CardApp
-    card_app = CardApp(library, url, grader_url=grader_url)
+                grader_url: str = grader.DEFAULT_GRADER_URL, *, mac_reader: bool = False,
+                mac_reader_only: bool = False) -> ThreadingHTTPServer:
+    if mac_reader_only:
+        if host not in ("localhost", "127.0.0.1"):
+            raise ApiError("Mac reader only requires this Mac. Use --host 127.0.0.1 without --lan.")
+        host, url, grader_url = "127.0.0.1", "", ""
+    helper = reader_pipe.installed() if mac_reader or mac_reader_only else None
 
     class Server(ThreadingHTTPServer):
         # A library view can request many thumbnails and API responses at once.
         request_queue_size = 32
+        card_app: CardApp | None = None
 
         def server_close(self) -> None:
-            card_app.close()
-            super().server_close()
+            try:
+                if self.card_app is not None:
+                    self.card_app.close()
+            finally:
+                super().server_close()
 
-    server = Server((host, port), make_handler(card_app, check_host=host in LOCAL_HOSTS, token=token))
-    server.daemon_threads = True
-    server.card_app = card_app
-    card_app.watch()
-    return server
+    # Reserve the actual socket first. Checking a port in a separate process
+    # cannot prevent a different listener from winning the race. Opening a
+    # library can already repair an interrupted import, even before watch().
+    from card_grading.app import CardApp
+    server = Server((host, port), BaseHTTPRequestHandler)
+    try:
+        library.mkdir(parents=True, exist_ok=True)
+        card_app = CardApp(library, url, grader_url=grader_url)
+        server.card_app = card_app
+        card_app.mac_reader = helper
+        card_app.mac_reader_only = mac_reader_only
+        server.RequestHandlerClass = make_handler(card_app, check_host=host in LOCAL_HOSTS, token=token)
+        server.daemon_threads = True
+        card_app.watch()
+        return server
+    except BaseException:
+        server.server_close()
+        raise
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -482,12 +603,22 @@ def main(argv: list[str] | None = None) -> None:
                         help="Address of the ConvNeXt-V2 PSA grader server (Tools sets it; default: %(default)s)")
     parser.add_argument("--no_browser", action="store_true", help="Do not open the app in the browser")
     parser.add_argument("--open-calibration", action="store_true", help="Open the scanner calibration panel")
+    readers = parser.add_mutually_exclusive_group()
+    readers.add_argument("--mac-reader", action="store_true",
+                         help="Offer the local Mac reader alongside the configured model servers")
+    readers.add_argument("--mac-reader-only", action="store_true",
+                         help="Use only the local Mac reader and price guide on this Mac. "
+                              "Disable model servers, online pricing and automatic model jobs for this session.")
     args = parser.parse_args(argv)
     host = "0.0.0.0" if args.lan else args.host
 
     try:
-        server = make_server(args.library, host, args.port, args.url, token=args.token, grader_url=args.grader_url)
-    except catalogue.CatalogueError as error:
+        extra = {"mac_reader": True} if args.mac_reader else {}
+        if args.mac_reader_only:
+            extra["mac_reader_only"] = True
+        server = make_server(args.library, host, args.port, args.url, token=args.token, grader_url=args.grader_url,
+                             **extra)
+    except (catalogue.CatalogueError, ApiError) as error:
         raise SystemExit(str(error)) from error
     except OSError as error:
         if error.filename is not None:   # it is not about the port

@@ -7,7 +7,7 @@ struct CardsView: View {
 
     @State private var visibleLimit: Int = 180
     @State private var storagePage: CollectionPage?
-    @State private var pendingBulkDecision: (selection: DuplicateSelection, decision: String)?
+    @State private var pendingBulkDecision: DuplicateSelection?
 
     private struct QuickChip: Identifiable {
         let filter: CardFilter
@@ -58,15 +58,14 @@ struct CardsView: View {
         let unit = store.selectedFilter == .rescans
             ? (totalPool == 1 ? "rescan" : "rescans")
             : (totalPool == 1 ? "card" : "cards")
-        // The whole library's value is the server's own total. A narrowed view adds up the server's
-        // worth of the cards it shows, which is the only place such a sum can be made.
+        // The whole library's value is the server's own total. A narrowed view adds up the
+        // trusted worth of the cards it shows, withholding totals when a shown card has an
+        // untrusted guide quote under a hold.
         let showsWholeLibrary = store.selectedFilter == .all
             && store.selectedCardBatch.isEmpty
             && store.activeSetFilter == nil
             && store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let filteredValue = showsWholeLibrary
-            ? (store.libraryValue ?? 0)
-            : filtered.reduce(0) { $0 + $1.worthAmount }
+        let valueSummary = store.cardsValueSummary(for: filtered, showsWholeLibrary: showsWholeLibrary)
         let viewIds = filtered.map(\.cardId)
 
         return VStack(spacing: 0) {
@@ -157,14 +156,14 @@ struct CardsView: View {
                     HStack(spacing: 8) {
                         boxAndSortPills
                         Spacer(minLength: 4)
-                        countSummary(filtered: filtered.count, pool: totalPool, unit: unit, value: filteredValue)
+                        countSummary(filtered: filtered.count, pool: totalPool, unit: unit, value: valueSummary)
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             boxAndSortPills
                             Spacer(minLength: 0)
                         }
-                        countSummary(filtered: filtered.count, pool: totalPool, unit: unit, value: filteredValue)
+                        countSummary(filtered: filtered.count, pool: totalPool, unit: unit, value: valueSummary)
                     }
                 }
 
@@ -245,9 +244,14 @@ struct CardsView: View {
         .onChange(of: store.selectedSort) { _, _ in visibleLimit = 180 }
     }
 
-    private func countSummary(filtered: Int, pool: Int, unit: String, value: Double) -> some View {
-        Text((filtered == pool ? "\(pool.formatted()) \(unit)" : "\(filtered.formatted()) of \(pool.formatted())")
-             + (value > 0 ? " \u{00b7} \(CollectorStyle.compactMoney(value))" : ""))
+    private func countSummary(filtered: Int, pool: Int, unit: String, value: CollectionValueSummary) -> some View {
+        let countText = filtered == pool ? "\(pool.formatted()) \(unit)" : "\(filtered.formatted()) of \(pool.formatted())"
+        let valueText: String = switch value {
+        case .none: ""
+        case .amount(let amount): " \u{00b7} \(CollectorStyle.compactMoney(amount))"
+        case .unavailable: " \u{00b7} Value unavailable"
+        }
+        return Text(countText + valueText)
             .font(.note.monospacedDigit())
             .foregroundStyle(AppColors.muted)
             .lineLimit(1)
@@ -361,28 +365,33 @@ struct CardsView: View {
     private func bulkDuplicateBar(filtered: [Card]) -> some View {
         let current = DuplicateSelection(cards: filtered, source: store.collectionSource,
                                          libraryKey: store.state.home?.source.key)
+        let readIssue = store.duplicateBatchIssue(for: filtered)
         return FlowLayout(spacing: 8) {
-            if let proposal = pendingBulkDecision, proposal.selection == current {
-                let desc = proposal.decision == "rescan" ? "rescans (hidden)" : "other copies"
+            if let readIssue {
+                Label(readIssue, systemImage: "exclamationmark.triangle.fill")
+                    .font(.note.weight(.medium))
+                Button("Refresh") { Task { await store.refresh() } }
+                    .buttonStyle(.tonal)
+                    .disabled(!store.connectionStatus.isOnline)
+            } else if let proposal = pendingBulkDecision, proposal == current {
                 let box = store.selectedCardBatch.isEmpty ? "" : " in \(store.selectedCardBatch)"
-                Text("Mark \(Activity.cards(filtered.count))\(box) as \(desc)?").font(.note.weight(.medium))
+                Text("Keep \(Activity.cards(filtered.count))\(box) as separate copies?").font(.note.weight(.medium))
                 Button("Confirm") {
                     pendingBulkDecision = nil
-                    Task { await store.decideDuplicates(proposal.selection, duplicate: proposal.decision) }
+                    Task { await store.decideDuplicates(proposal, duplicate: "copy") }
                 }.buttonStyle(.primary).disabled(!store.connectionStatus.isOnline)
                 Button("Cancel") { pendingBulkDecision = nil }.buttonStyle(.tonal)
             } else if let current {
                 Label("\(filtered.count) possible \(filtered.count == 1 ? "duplicate" : "duplicates")",
                       systemImage: "doc.on.doc.fill").font(.note.weight(.medium))
-                Button("All rescans") { pendingBulkDecision = (current, "rescan") }
-                    .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
-                Button("All copies") { pendingBulkDecision = (current, "copy") }
+                Button("Keep all separate") { pendingBulkDecision = current }
                     .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
             } else {
                 Text("Refresh or update the server to confirm multiple cards.").font(.note)
             }
         }
         .onChange(of: current) { _, _ in pendingBulkDecision = nil }
+        .onChange(of: readIssue) { _, issue in if issue != nil { pendingBulkDecision = nil } }
         .onDisappear { pendingBulkDecision = nil }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

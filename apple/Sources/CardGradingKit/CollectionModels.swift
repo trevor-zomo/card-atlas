@@ -143,10 +143,50 @@ public struct RepairItem: Codable, Sendable, Equatable, Identifiable {
     enum CodingKeys: String, CodingKey { case kind, reason, cardID = "card_id" }
 }
 
+/// Only a verified pair of coordinates can locate a physical card in the original stack.
+/// A recovery may have saved fewer pairs than the scanner was asked to read.
+public struct StackPosition: Equatable, Sendable {
+    public static let unverified = "Stack position unverified"
+    public let place, total: Int
+
+    init?(_ place: Int?, of total: Int?) {
+        guard let place, let total, place > 0, place <= total else { return nil }
+        self.place = place
+        self.total = total
+    }
+
+    public var title: String { "Card \(place) of \(total)" }
+}
+
+extension Card {
+    public var stackPosition: StackPosition? { StackPosition(loadPlace, of: loadSize) }
+
+    public var stackHint: String? {
+        guard let position = stackPosition else { return StackPosition.unverified }
+        return position.total > 1 ? "\(position.total - position.place + 1) from end" : nil
+    }
+}
+
 public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     public var id: String { cardID }
     public let cardID, version, frontName, backName, number, warning: String
     public let frontFile, backFile, imageRevision: String?
+    /// Only the repair's own versioned destination can vouch for stored protection.
+    /// Older servers omit this field. A library display warning is insufficient.
+    public var protectedCards: Bool?
+
+    public var sharedImage: Bool?
+    public var pageDispute: Bool?
+    public var sharedFaces: String?
+    public var sharedRetake: String?
+
+    public var needsSeparateImages: Bool {
+        sharedImage == true || pageDispute == true || sharedFaces?.isEmpty == false
+    }
+
+    public func canReplace(_ side: RepairSide) -> Bool {
+        !needsSeparateImages || (sharedImage == true && pageDispute != true && sharedRetake == side.rawValue)
+    }
 
     /// An explicit empty path means this face is missing. Only earlier servers omit the paths.
     public func path(_ side: RepairSide, fallback: Card?) -> String {
@@ -155,12 +195,60 @@ public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     }
 
     public let place, total, frontRotation, backRotation: Int
+    public var stackPosition: StackPosition? { StackPosition(place, of: total) }
     public let manual: Bool
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", version, number, manual, warning, place, total
+        case protectedCards = "protected"
+        case sharedImage = "shared_image", pageDispute = "page_dispute"
+        case sharedFaces = "shared_faces", sharedRetake = "shared_retake"
         case frontName = "front_name", backName = "back_name"
         case frontFile = "front_file", backFile = "back_file", imageRevision = "image_revision"
         case frontRotation = "front_rotation", backRotation = "back_rotation"
+    }
+}
+
+extension RepairScan {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cardID = try c.decode(String.self, forKey: .cardID)
+        version = try c.decode(String.self, forKey: .version)
+        frontName = try c.decode(String.self, forKey: .frontName)
+        backName = try c.decode(String.self, forKey: .backName)
+        number = try c.decode(String.self, forKey: .number)
+        warning = try c.decode(String.self, forKey: .warning)
+        frontFile = try c.decodeIfPresent(String.self, forKey: .frontFile)
+        backFile = try c.decodeIfPresent(String.self, forKey: .backFile)
+        imageRevision = try c.decodeIfPresent(String.self, forKey: .imageRevision)
+        protectedCards = try c.decodeIfPresent(Bool.self, forKey: .protectedCards)
+        place = try c.decode(Int.self, forKey: .place)
+        total = try c.decode(Int.self, forKey: .total)
+        frontRotation = try c.decode(Int.self, forKey: .frontRotation)
+        backRotation = try c.decode(Int.self, forKey: .backRotation)
+        manual = try c.decode(Bool.self, forKey: .manual)
+        // A missing field is valid on earlier servers. A malformed flag or an
+        // ownership conflict must never unlock either replacement button.
+        let flag = try? c.decode(Bool.self, forKey: .sharedImage)
+        let dispute = c.contains(.pageDispute) && (try? c.decode(Bool.self, forKey: .pageDispute)) != false ? true : nil
+        let decodedFaces: String?
+        let malformedFaces: Bool
+        if c.contains(.sharedFaces) {
+            if let text = try? c.decode(String.self, forKey: .sharedFaces) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                decodedFaces = trimmed.isEmpty ? nil : trimmed
+                malformedFaces = false
+            } else {
+                decodedFaces = nil
+                malformedFaces = true
+            }
+        } else {
+            decodedFaces = nil
+            malformedFaces = false
+        }
+        pageDispute = dispute
+        sharedFaces = decodedFaces
+        sharedImage = dispute == true || decodedFaces != nil || malformedFaces || (c.contains(.sharedImage) && flag == nil) ? true : flag
+        sharedRetake = flag == true && dispute != true && !malformedFaces ? try? c.decode(String.self, forKey: .sharedRetake) : nil
     }
 }
 
@@ -214,6 +302,48 @@ public struct RepairRequest: Sendable {
         return nil
     }
 
+    /// Reused images and disputed originals only permit an explicitly authorized single-side replacement.
+    public var isPermitted: Bool {
+        switch source {
+        case .replacement:
+            return card.canReplace(side)
+        case .exchange(let other):
+            return !card.needsSeparateImages && !other.needsSeparateImages
+        case .suggested(let plan, _):
+            return !card.needsSeparateImages && !plan.moves.isEmpty
+                && plan.moves.allSatisfy { !$0.target.needsSeparateImages }
+        }
+    }
+
+    /// A shift may be opened on a different card from the one receiving the new back.
+    /// Reject ambiguous or incomplete plans rather than falling back to the focused card.
+    public var photoDestination: RepairScan? {
+        guard let replacement, !replacement.isEmpty else { return nil }
+        guard let plan = suggestion else { return card }
+        let ids = Set(plan.moves.map(\.id))
+        let missing = plan.moves.filter { $0.sourceID.isEmpty }
+        guard side == .back, !plan.missingID.isEmpty, !plan.key.isEmpty,
+              plan.moves.first(where: { $0.id == card.id })?.target == card,
+              !ids.contains(""), ids.count == plan.moves.count, ids.count > 1,
+              missing.count == 1, missing.first?.id == plan.missingID,
+              plan.moves.allSatisfy({ ($0.targetID ?? $0.id) == $0.id && !$0.target.version.isEmpty })
+        else { return nil }
+        // Every moved back must belong to this single chain ending at the new photo.
+        var chain: Set<String> = [plan.missingID]
+        var current = plan.missingID
+        while let previous = plan.moves.first(where: { $0.sourceID == current }) {
+            guard chain.insert(previous.id).inserted else { return nil }
+            current = previous.id
+        }
+        return chain == ids ? missing.first?.target : nil
+    }
+
+    public func acceptsPhoto(_ handling: ImageHandling?) -> Bool {
+        guard let handling, let destination = photoDestination,
+              !destination.id.isEmpty, !destination.version.isEmpty else { return false }
+        return !handling.protects || destination.protectedCards == true
+    }
+
     /// The preview and on-device reads must use the identical proposed pairs.
     public func original(for scan: RepairScan, side face: RepairSide) -> RepairScan? {
         guard face == side else { return scan }
@@ -241,10 +371,12 @@ public struct RepairPreview: Decodable, Sendable {
 
 public struct RepairResult: Decodable, Sendable {
     public let cardIDs, manual, needsRead: [String]
+    public let imageRevisions: [String: String]?
     public let activityID: String
     public let reviewed: Bool?
     public let quotes: [String: String]?
     enum CodingKeys: String, CodingKey {
         case manual, reviewed, quotes, cardIDs = "card_ids", needsRead = "needs_read", activityID = "activity_id"
+        case imageRevisions = "image_revisions"
     }
 }

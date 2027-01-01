@@ -145,3 +145,9 @@ def test_checklist_series_ignores_stale_suggestions_and_the_saved_athlete():
     matches = search.candidates(index, {"player": "FIRST ATHLETE"}, record, {}, "", "")
     assert [card["player"] for card in matches] == ["CHECKLIST SERIES TWO"]
     assert matches[0]["reasons"] == ["Checklist series"]
+
+
+def test_a_shared_offline_amount_cannot_be_assigned_to_an_individual_alias():
+    index = search.Index(guide(("1981", "TOPPS", [("20", "ALEX SMITH | LEE PARKER"), ("21", "JIM FINCH")])))
+    assert [(r["player"], r["ungraded"]) for r in find(index, "#20")] == [("ALEX SMITH", ""), ("LEE PARKER", "")]
+    assert find(index, "#21")[0]["ungraded"] == "3.25"

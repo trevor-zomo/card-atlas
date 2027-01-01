@@ -9,6 +9,7 @@ import pytest
 from PIL import Image, ImageDraw, ImageFilter
 
 from card_grading import (
+    acquisition_positions,
     activity,
     app,
     capture,
@@ -167,6 +168,8 @@ def test_exchanging_backs_reads_both_and_restores_drafts_and_original_bytes(libr
     assert pics(api) == images
     result = repairs.apply(api, data)
     assert measured == read == result["card_ids"] == [A, B]
+    assert result["image_revisions"] == {cid: rows(api)[cid]["image_revision"] for cid in (A, B)}
+    assert all(result["image_revisions"].values()) and len(set(result["image_revisions"].values())) == 2
     assert not result["needs_read"]
     assert all(identity_review.detail(api, k)["status"] == "suggested" for k in (A, B))
     assert pics(api)[A + "_back.jpg"] == images[B + "_back.jpg"]
@@ -508,6 +511,7 @@ def test_repair_paths_and_revision_are_frozen_with_the_preview_version(library):
 
 def test_stopping_physical_load_keeps_mocked_scans_for_retry(library, monkeypatch):
     api = library
+    monkeypatch.setattr(capture, "list_scanners", lambda: [dict(device="stub", preferred=True)])
 
     def feed(folder, *args, **kwargs):
         pages = [folder / "page_0001.tif", folder / "page_0002.tif"]
@@ -516,7 +520,8 @@ def test_stopping_physical_load_keeps_mocked_scans_for_retry(library, monkeypatc
         return pages
 
     monkeypatch.setattr(capture, "scan_pages", feed)
-    api.scan({"device": "stub", "batch": "mock", "resolution": 300, "check_before_add": True})
+    api.scan({"device": "stub", "batch": "mock", "resolution": 300, "check_before_add": True,
+              "request_id": "stub-approval-1", "loose_confirmed": True})
     job = api.jobs["scan"]
     try:
         wait_until(lambda: job.quality_review is not None or job.state != "running")
@@ -528,6 +533,18 @@ def test_stopping_physical_load_keeps_mocked_scans_for_retry(library, monkeypatc
         assert len(rows(api)) == 4
         kept = api.state()["failed_scans"]
         assert len(kept) == 1 and kept[0]["pages"] == 2
+        item, = kept
+        meta = capture._load_failed_meta(api.library, api.library / capture.FAILED_SCANS_DIR / item["name"])
+        api.retry_failed_scan({"name": item["name"], "revision": item["revision"], "check_before_add": True})
+        job = api.jobs["scan"]
+        wait_until(lambda: job.quality_review is not None or job.state != "running")
+        retry = job.as_dict()
+        assert retry["kind"] == "import" and "request_id" not in retry and retry["load_id"] == meta["load_id"]
+        assert retry["quality_review"]["items"] == check["items"]
+        quality.decide(api, {"token": retry["quality_review"]["token"], "action": "stop"})
+        wait_until(lambda: job.state != "running")
+        assert job.step == "stopped" and "Saved scans" in job.message and "Do not reload" in job.message
+        assert api.state()["failed_scans"] == kept and len(rows(api)) == 4
         api.retry_failed_scan({"name": kept[0]["name"]})
         wait_until(lambda: api.jobs["scan"].state != "running")
         assert len(rows(api)) == 5 and not api.state()["failed_scans"]
@@ -542,6 +559,33 @@ def suggested(api, cid=A):
     request = dict(card_id=cid, version=detail["card"]["version"], side="back", plan=plan["key"],
                    library_key=api.state()["home"]["source"]["key"])
     return plan, request
+
+
+@pytest.mark.parametrize("path", ["photo", "exchange", "suggestion"])
+def test_face_repair_cannot_dissolve_a_conflicting_copy_group(library, monkeypatch, path):
+    api = library
+    columns, original = app.read_catalogue(api.library)
+    original[-1].update(same_as=B, duplicate=duplicates.RESCAN)
+    app.write_catalogue(api.library, columns, original)
+    if path == "photo":
+        request = options(api, B, other=None)
+    elif path == "exchange":
+        request = options(api)
+    else:
+        _, request = suggested(api)
+    proposal = checked(api, request)
+    before, images, drafts = rows(api), pics(api), identity_drafts.records(api.library)
+
+    def resolve(library, members):
+        return {r["card_id"]: (acquisition_positions.Position(frozenset({"same"}), 1 if r["card_id"] == B else 2)
+                               if r["card_id"] in {B, D} else acquisition_positions.Position()) for r in members}
+
+    monkeypatch.setattr(acquisition_positions, "resolve", resolve)
+    for op in (repairs.preview, repairs.apply):
+        with pytest.raises(app.ApiError, match="feeder positions") as error:
+            op(api, proposal)
+        assert error.value.status == 409
+        assert rows(api) == before and pics(api) == images and identity_drafts.records(api.library) == drafts
 
 
 def test_suggested_exchange_checks_every_copy_and_prices_new_drafts(library):
@@ -694,3 +738,80 @@ def test_missing_back_name_with_correct_number_is_not_a_donor(library):
                                      version=identity_review.detail(api, A)["version"]))
     assert not repairs.detail(api, A)["suggestion"]["moves"]
     assert not repairs.detail(api, B)["suggestion"]["moves"]
+
+
+@pytest.mark.parametrize("stale_grade", [False, True])
+def test_exchanging_a_protected_face_transfers_its_source_and_holds_grading_until_review(library, stale_grade):
+    api = library
+    columns, current = app.read_catalogue(api.library)
+    original = f"originals/box/{A}_source_2.jpg"
+    path = api.library / original
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_bytes(quality.jpeg(card(79)))
+    current[0].update(protection="detected", back_original=original)
+    if not stale_grade:
+        current[0]["ai_grade"] = ""
+    capture.write_catalogue(api.library / "cards.csv", columns, current)
+    before = rows(api)
+    result = repairs.apply(api, checked(api, options(api)))
+    after = rows(api)
+    assert not after[A].get("back_original") and after[B]["back_original"] == original
+    assert api.original_image(B, "back") and path.exists()
+    for key in (A, B):
+        assert after[key]["protection"] == "detected"
+        assert not after[key].get("ai_grade") and not after[key].get("corners_seen")
+    if stale_grade:
+        # The old fixture restored a 9.0 onto a protected face. Unsafe
+        # histories must refuse the whole undo, including the file exchange.
+        assert before[A]["ai_grade"] == "9.0"
+        files = pics(api)
+        with pytest.raises(app.ApiError, match="marked protected") as error:
+            activity.undo(api, {"id": result["activity_id"]})
+        assert error.value.status == 409
+        assert rows(api) == after and pics(api) == files and api.original_image(B, "back")
+        return
+    activity.undo(api, {"id": result["activity_id"]})
+    assert rows(api) == before and api.original_image(A, "back")
+
+
+def test_protected_replacement_keeps_the_original_photo_and_undo_removes_it(library):
+    api = library
+    api.update_card(A, {"protection": "manual"})
+    data = checked(api, options(api, other=None))
+    result = repairs.apply(api, data)
+    current = rows(api)[A]
+    path = api.library / current["back_original"]
+    assert current["protection"] == "manual" and not current.get("centering_worst")
+    assert path.read_bytes() == base64.b64decode(data["photo"]) and api.original_image(A, "back")
+    activity.undo(api, {"id": result["activity_id"]})
+    assert not path.exists() and not rows(api)[A].get("back_original")
+
+
+@pytest.mark.parametrize("shifted", [False, True])
+def test_protection_is_bound_to_the_destination_before_preview_and_save(library, shifted):
+    api = library
+    target = C if shifted else A
+    if shifted:
+        three_card_load(api, gap=True)
+    api.update_card(target, {"protection": "manual"})
+    data = repairs.detail(api, B)
+    assert data["card"]["protected"] is False
+    assert {item["card_id"] for item in data["neighbors"] if item["protected"]} == {target}
+    assert repairs.detail(api, target)["card"]["protected"] is True
+    if shifted:
+        plan, request = suggested(api, B)
+        assert plan["missing_id"] == target
+        assert {m["target_id"] for m in plan["moves"] if m["target"]["protected"]} == {target}
+        request["photo"] = encoded(card(83))
+        receipt = checked(api, request) | {"checked_ids": [m["target_id"] for m in plan["moves"]]}
+    else:
+        request = options(api, other=None)
+        receipt = checked(api, request)
+    api.update_card(target, {"protection": ""})
+    before, media = rows(api), pics(api)
+    with pytest.raises(app.ApiError, match="changed"):
+        repairs.preview(api, request)
+    with pytest.raises(app.ApiError, match="changed"):
+        repairs.apply(api, receipt)
+    assert rows(api) == before and pics(api) == media
+    assert repairs.detail(api, target)["card"]["protected"] is False

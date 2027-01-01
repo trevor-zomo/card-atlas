@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import duplex
+from card_grading import duplex, partial_artwork, scans
 
 COLOR = {"chipping", "discoloration", "scanner_shadow", "unclassified_marks"}
 WEAR = {"tip_wear", "rounding"}
@@ -20,6 +20,14 @@ ARTWORK_LONG = 160
 # The middle of the print that is looked for in the other scan: this share of each side, so that
 # the border and every tested corner stay out of it
 ARTWORK_MIDDLE = .7
+# Near-square crops have no reliable long axis for fast two-turn parity assumptions, and
+# strongly aspect-mismatched crops can flip across square without a 90-degree turn.
+_NEAR_SQUARE_RATIO = .88
+_ASPECT_MISMATCH = 1.08
+
+
+# Cross-axis interior trim for checking whether an opposite-parity past-square clip competes.
+_CROSS_TRIM = .07
 
 
 def _artwork(image: Image.Image, size: tuple[int, int]) -> np.ndarray:
@@ -27,30 +35,161 @@ def _artwork(image: Image.Image, size: tuple[int, int]) -> np.ndarray:
     return cv2.GaussianBlur(np.asarray(image.convert("L").resize(size), dtype=np.float32), (0, 0), 1.5)
 
 
+def _native_size(image: Image.Image) -> tuple[int, int]:
+    return tuple(max(1, round(side * ARTWORK_LONG / max(image.size))) for side in image.size)
+
+
+def _has_interior_detail(art: np.ndarray) -> bool:
+    h, w = art.shape
+    x, y = round(w * (1 - ARTWORK_MIDDLE) / 2), round(h * (1 - ARTWORK_MIDDLE) / 2)
+    if x >= w - x or y >= h - y:
+        return False
+    return min(float(art.std()), float(art[y:h - y, x:w - x].std())) >= 4
+
+
+def _fast_one_way(whole: np.ndarray, other: np.ndarray, parity: tuple[int, int]) -> tuple[int, float] | None:
+    """One-directional fast template orientation check with margin and mirror guards."""
+    h, w = whole.shape
+    scores, reflected = [], []
+    for turns in parity:
+        rotated = np.rot90(other, turns)
+        rh, rw = rotated.shape
+        x, y = round(rw * (1 - ARTWORK_MIDDLE) / 2), round(rh * (1 - ARTWORK_MIDDLE) / 2)
+        middle = rotated[y:rh - y, x:rw - x]
+        if middle.shape[0] > h or middle.shape[1] > w or min(middle.shape) < 8 or middle.std() < 4:
+            return None
+        found = cv2.matchTemplate(whole, np.ascontiguousarray(middle), cv2.TM_CCOEFF_NORMED)
+        scores.append((float(found.max()), turns))
+        # A rotation can never mirror printed text. Compare the reflected
+        # alternatives only to reject a false orientation on a shared frame.
+        mirrored = cv2.matchTemplate(whole, np.ascontiguousarray(middle[:, ::-1]), cv2.TM_CCOEFF_NORMED)
+        reflected.append(float(mirrored.max()))
+    (second, _), (best, turns) = sorted(scores)
+    if best >= .6 and best - second >= .1 and max(reflected) - best < .1:
+        return turns, best
+    return None
+
+
+def _bilateral_fast(art_ref: np.ndarray, art_cand: np.ndarray, parity: tuple[int, int]) -> tuple[int, float] | None:
+    """Require symmetric agreement in both (reference, candidate) and (candidate, reference) orders."""
+    fwd = _fast_one_way(art_ref, art_cand, parity)
+    if fwd is None:
+        return None
+    rev = _fast_one_way(art_cand, art_ref, parity)
+    if rev is None or (fwd[0] + rev[0]) % 4 != 0:
+        return None
+    return fwd[0], min(fwd[1], rev[1])
+
+
+def _cross_axis_score(reference: Image.Image, candidate: Image.Image, odd: bool) -> float:
+    """Best isotropic opposite-parity match, catching clips flipped past square across any DPI."""
+    other_parity = (0, 2) if odd else (1, 3)
+    best = -1.0
+    for first, second in ((reference, candidate), (candidate, reference)):
+        sa = _native_size(first)
+        whole = _artwork(first, sa)
+        for factor in (1.0, 0.88):
+            scale = factor * min(sa) / max(second.size)
+            sb = (max(1, round(second.width * scale)), max(1, round(second.height * scale)))
+            if min(sb) < 12:
+                continue
+            other = _artwork(second, sb)
+            for turns in other_parity:
+                rotated = np.rot90(other, turns)
+                rh, rw = rotated.shape
+                tx, ty = round(rw * _CROSS_TRIM), round(rh * _CROSS_TRIM)
+                patch = rotated[ty:rh - ty, tx:rw - tx]
+                if (patch.shape[0] <= whole.shape[0] and patch.shape[1] <= whole.shape[1]
+                        and min(patch.shape) >= 8 and patch.std() >= 4):
+                    val = float(cv2.matchTemplate(whole, np.ascontiguousarray(patch), cv2.TM_CCOEFF_NORMED).max())
+                    if val > best:
+                        best = val
+    return best
+
+
+def _isotropic_fast_pairs(reference: Image.Image, candidate: Image.Image) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Shared isotropic grids (short-aligned and long-aligned), identical under pair swap and quarter turns."""
+    sr, lr = sorted(reference.size)
+    sc, lc = sorted(candidate.size)
+    long_per_short = max(lr / sr, lc / sc)
+    # Short-aligned (long-side clip) and long-aligned (short-side clip) isotropic scales.
+    scales = (
+        (ARTWORK_LONG / (long_per_short * sr), ARTWORK_LONG / (long_per_short * sc)),
+        (ARTWORK_LONG / lr, ARTWORK_LONG / lc),
+    )
+    pairs = []
+    for kr, kc in scales:
+        size_r = (max(1, round(reference.width * kr)), max(1, round(reference.height * kr)))
+        size_c = (max(1, round(candidate.width * kc)), max(1, round(candidate.height * kc)))
+        pairs.append((_artwork(reference, size_r), _artwork(candidate, size_c)))
+    return pairs
+
+
+def _fast_turns(reference: Image.Image, candidate: Image.Image, *,
+                aspect_gap: bool, fragments: bool) -> int | None:
+    """Symmetric two-turn fast path guarded against opposite-parity past-square axis flips."""
+    lies = [width > height for width, height in (reference.size, candidate.size)]
+    odd = lies[0] != lies[1]
+    parity = (1, 3) if odd else (0, 2)
+    if not aspect_gap:
+        sa, sb = _native_size(reference), _native_size(candidate)
+        fwd = _fast_one_way(_artwork(reference, sa), _artwork(candidate, sa[::-1] if odd else sa), parity)
+        if fwd is None:
+            return None
+        rev = _fast_one_way(_artwork(candidate, sb), _artwork(reference, sb[::-1] if odd else sb), parity)
+        if rev is None or (fwd[0] + rev[0]) % 4 != 0:
+            return None
+        turn, best = fwd[0], min(fwd[1], rev[1])
+    else:
+        if not fragments:
+            return None
+        hits = [
+            hit for art_r, art_c in _isotropic_fast_pairs(reference, candidate)
+            if (hit := _bilateral_fast(art_r, art_c, parity)) is not None
+        ]
+        if not hits or len({t for t, _ in hits}) > 1:
+            return None
+        turn = hits[0][0]
+        best = max(score for _, score in hits)
+    if _cross_axis_score(reference, candidate, odd) >= best - .1:
+        return None
+    return turn
+
+
 def pixel_id(image: Image.Image) -> bytes:
     return hashlib.sha256(image.convert("RGB").tobytes()).digest()
 
 
-def artwork_turns(reference: Image.Image, candidate: Image.Image) -> int | None:
+def artwork_turns(reference: Image.Image, candidate: Image.Image, *, fragments: bool = True) -> int | None:
     """Counterclockwise quarter turns that put the print of a face the same way up as in another scan of it.
 
     None when that is not clear. Never evidence of the same copy. No two passes of a card are cut
     and tilted alike, so the middle of the print is looked for around its place, not only at it.
     """
-    size = tuple(max(1, round(side * ARTWORK_LONG / max(reference.size))) for side in reference.size)
-    lies = [width > height for width, height in (reference.size, candidate.size)]
-    odd = lies[0] != lies[1]   # a card that stands in one scan and lies in the other: a quarter turn
-    whole, other = _artwork(reference, size), _artwork(candidate, size[::-1] if odd else size)
-    x, y = (round(side * (1 - ARTWORK_MIDDLE) / 2) for side in size)
-    scores = []
-    for turns in (1, 3) if odd else (0, 2):
-        middle = np.rot90(other, turns)[y:size[1] - y, x:size[0] - x]
-        if min(whole.std(), middle.std()) < 4:
-            return None   # nothing printed there
-        found = cv2.matchTemplate(whole, np.ascontiguousarray(middle), cv2.TM_CCOEFF_NORMED)
-        scores.append((float(found.max()), turns))
-    (second, _), (best, turns) = sorted(scores)
-    return turns if best >= .6 and best - second >= .1 else None
+    return artwork_registration(reference, candidate, fragments=fragments)[0]
+
+
+def artwork_registration(reference: Image.Image, candidate: Image.Image, *,
+                         fragments: bool = True) -> tuple[int | None, bool]:
+    """Return the turn, or distinguish a failed print match from insufficient interior detail."""
+    # A uniform centre with a contrasting border cannot contradict a different scan.
+    if not (_has_interior_detail(_artwork(reference, _native_size(reference)))
+            and _has_interior_detail(_artwork(candidate, _native_size(candidate)))):
+        return None, False
+    ratios = [min(im.size) / max(im.size) for im in (reference, candidate)]
+    near_square = max(ratios) >= _NEAR_SQUARE_RATIO
+    aspect_gap = max(ratios) / min(ratios) > _ASPECT_MISMATCH
+    if fragments and (near_square or aspect_gap):
+        # Near-square or strongly clipped pairs must check all four turns without aspect stretch.
+        if (turn := partial_artwork.fragment_turns(reference, candidate)) is not None:
+            return turn, False
+    if not near_square:
+        if (turn := _fast_turns(reference, candidate, aspect_gap=aspect_gap, fragments=fragments)) is not None:
+            return turn, False
+        if fragments and not aspect_gap:
+            if (turn := partial_artwork.fragment_turns(reference, candidate)) is not None:
+                return turn, False
+    return None, True
 
 
 def align(reference: Image.Image, candidate: Image.Image, dpi: float, other_dpi: float,
@@ -58,14 +197,14 @@ def align(reference: Image.Image, candidate: Image.Image, dpi: float, other_dpi:
     """Only for already confirmed same-card rescans. Resolve turns without using defects."""
     if not (150 <= other_dpi <= 4800 and 150 <= dpi <= 4800):
         return None
-    turns = artwork_turns(reference, candidate)
+    turns = artwork_turns(reference, candidate, fragments=False)
     if turns is None:
         return None
     size = candidate.size[::-1] if turns % 2 else candidate.size
     if any(abs(x / dpi - y / other_dpi) > .08 * x / dpi
            for x, y in zip(reference.size, size, strict=True)):
         return None
-    aligned = candidate.rotate(90 * turns, expand=True) if turns else candidate
+    aligned = scans.rotated_card(candidate, -90 * turns) if turns else candidate
     digest = pixel_id(aligned)
     if digest in seen:
         return None

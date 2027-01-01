@@ -3,7 +3,7 @@ import SwiftUI
 
 extension ImportReceipt {
     var title: String {
-        [batch.isEmpty ? "Import" : batch, CardLogic.shortScannedAt(scannedAt)]
+        [batch.isEmpty ? "Import" : batch, CardLogic.shortScannedAt(scannedAt), firstCardID ?? cardIDs.first ?? ""]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
@@ -41,6 +41,7 @@ struct OrganizerHomeView: View {
     let showQueue, showScanner: () -> Void
 
     var body: some View {
+        let opportunityCards = store.activeOpportunityCards(from: inbox.opportunities)
         VStack(alignment: .leading, spacing: 16) {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 410, maximum: 720), spacing: 16, alignment: .top)],
                       alignment: .leading, spacing: 16) {
@@ -49,7 +50,7 @@ struct OrganizerHomeView: View {
                 if let load = home.loads?.first(where: { !$0.cardIDs.isEmpty }) { latest(load) }
                 if let storage = home.storage { organize(storage) }
             }
-            if !inbox.opportunities.isEmpty { opportunities }
+            if !opportunityCards.isEmpty { opportunities(opportunityCards) }
             secondary
         }
     }
@@ -85,12 +86,12 @@ struct OrganizerHomeView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(.title2.bold()).monospacedDigit()
                     if let session {
-                        Text(session.message).font(.reading)
+                        Text(FeederReview.displayAdvice(session.message)).font(.reading)
                     } else if let next {
                         Text(next.title).font(.reading.weight(.medium))
                         Text(card?.location?.title ?? next.id).font(.note).foregroundStyle(AppColors.muted)
                     } else {
-                        Text("Your scans and copy decisions are up to date.").font(.reading).foregroundStyle(AppColors.muted)
+                        Text("No open inbox checks. Import summaries show corner coverage and backing separately.").font(.reading).foregroundStyle(AppColors.muted)
                     }
                 }.fixedSize(horizontal: false, vertical: true)
             }
@@ -115,7 +116,29 @@ struct OrganizerHomeView: View {
     }
 
     private var portfolio: some View {
+        let summary = store.libraryValueSummary
         let priced = store.valuedCardCount
+        let headline: String
+        let subtitle: String
+        switch summary {
+        case .amount(let total):
+            headline = CardLogic.formatMoney(total)
+            subtitle = priced == 0
+                ? "Server collection total."
+                : "Estimated from \(priced.formatted()) \(priced == 1 ? "card" : "cards") with a value."
+        case .none:
+            headline = "No prices yet"
+            subtitle = "Enter a value or match a card to the local guide."
+        case .unavailable(let valuedCount, let held):
+            headline = "Value unavailable"
+            if held {
+                subtitle = valuedCount == 0
+                    ? "Verify held scans before relying on guide prices."
+                    : "\(valuedCount.formatted()) \(valuedCount == 1 ? "card has" : "cards have") a confirmed value. Verify held scans to update the total."
+            } else {
+                subtitle = "\(valuedCount.formatted()) \(valuedCount == 1 ? "card has" : "cards have") a value. Refresh to update the total."
+            }
+        }
         return SectionCard(spacing: 14) {
             HStack {
                 Text("Your collection").font(.heading)
@@ -124,11 +147,11 @@ struct OrganizerHomeView: View {
                     .buttonStyle(.tonal).controlSize(.small)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(store.libraryValue.map(CardLogic.formatMoney) ?? "No prices yet")
+                Text(headline)
                     .font(.largeTitle.bold()).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                Text(priced == 0 ? "Enter a value or match a card to the local guide." :
-                        "Estimated from \(priced.formatted()) \(priced == 1 ? "card" : "cards") with a value.")
+                Text(subtitle)
                     .font(.note).foregroundStyle(AppColors.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 Text(store.libraryCountLabel).font(.item.weight(.semibold))
@@ -186,9 +209,10 @@ struct OrganizerHomeView: View {
         }
     }
 
-    private var opportunities: some View {
-        let ids = Set(inbox.opportunities)
-        let gains = store.state.cards.lazy.filter { $0.worthGrading && ids.contains($0.id) }.count
+    private func opportunities(_ cards: [Card]) -> some View {
+        let opportunityIDs = cards.map(\.id)
+        let ids = Set(opportunityIDs)
+        let gains = cards.filter(\.meetsGradingTarget).count
         return SectionCard {
             HStack {
                 Text("Grading opportunities").font(.heading)
@@ -204,8 +228,8 @@ struct OrganizerHomeView: View {
             Text(gains > 0 ? "Optional · \(gains) meet your gain target. Check condition before submitting." :
                     "Optional · A higher grade could make these worth submitting. Check condition first.")
                 .font(.reading).foregroundStyle(AppColors.muted)
-            RecentCardStrip(cards: inbox.opportunities.prefix(6).compactMap { store.card(withId: $0) }) {
-                page = home.gradingCenter == nil ? .card($0.id, inbox.opportunities) : .grading($0.id)
+            RecentCardStrip(cards: Array(cards.prefix(6))) {
+                page = home.gradingCenter == nil ? .card($0.id, opportunityIDs) : .grading($0.id)
             }.frame(maxWidth: 620)
         }
     }
@@ -213,7 +237,7 @@ struct OrganizerHomeView: View {
     private var secondary: some View {
         SectionCard {
             FlowLayout(spacing: 10) {
-                Button("PSA queue · \(store.submissionCount)", systemImage: "checkmark.seal", action: showQueue)
+                Button("PSA queue · \(store.submissionSummary.cardCount)", systemImage: "checkmark.seal", action: showQueue)
                 Button("Card Show Mode", systemImage: "viewfinder", action: showScanner)
                 if home.cleanup?.active == true {
                     Button("Resume cleanup", systemImage: "checklist") { page = .cleanup }

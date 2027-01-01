@@ -107,16 +107,18 @@ struct CleanupView: View {
 
     private func card(_ step: CleanupPass.Step) -> some View {
         let scan = step.scan
+        let sharedIssue = store.sharedImageIssue(for: step.cardID)
+        let shared = scan.needsSeparateImages || sharedIssue != nil
         let record = store.card(withId: step.cardID)
         let title = record.flatMap { $0.cardCode.isEmpty || $0.player.isEmpty ? nil : CardLogic.displayTitle($0) }
-        let facts = [title == nil ? "" : step.title, record?.batch ?? "", "Card \(scan.place) of \(scan.total)",
+        let facts = [title == nil ? "" : step.title, record?.batch ?? "", scan.stackPosition?.title ?? StackPosition.unverified,
                      record?.copyLabel ?? "", step.cardID]
         return SectionCard(spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title ?? step.title).font(.heading)
                 Text(facts.filter { !$0.isEmpty }.joined(separator: " · ")).font(.note).foregroundStyle(AppColors.muted)
             }
-            if let clue = step.clue {
+            if !shared, let clue = step.clue {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Compare with the checklist").font(.note).foregroundStyle(AppColors.muted)
                     Text("\(clue.setAndNumber) · \(CardLogic.nice(clue.player))")
@@ -130,8 +132,16 @@ struct CleanupView: View {
                     RepairFaceView(scan: scan, side: side, height: 255, showReadAs: true)
                 }
             }
-            Text(step.reason).font(.reading).fixedSize(horizontal: false, vertical: true)
-            if step.kind == .pair {
+            Text(FeederReview.displayAdvice(step.reason)).font(.reading).fixedSize(horizontal: false, vertical: true)
+            if shared {
+                if let faces = scan.sharedFaces ?? store.sharedFaces(for: step.cardID) {
+                    Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
+                }
+                Text(sharedIssue ?? (scan.pageDispute == true
+                    ? "An original image may belong to more than one pair. Compare both sides and check the original files."
+                    : "Restore separate images before checking the identity or grade."))
+                    .font(.note).foregroundStyle(AppColors.muted)
+            } else if step.kind == .pair {
                 Text("Compare both sides with the physical card.")
                     .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
             }
@@ -180,7 +190,10 @@ struct CleanupView: View {
             if !pass.active {
                 primary("Start cleanup") { update(.start, pass) }
             } else if let step = pass.current {
-                switch step.kind {
+                let pending = store.state.identityQueue?.items.first { $0.id == step.cardID }
+                let shared = step.scan.needsSeparateImages || store.sharedImageIssue(for: step.cardID) != nil
+                let verifyBlock = step.kind == .rescan && store.card(withId: step.cardID)?.gradeReview?.action == "verify"
+                switch (shared || verifyBlock) ? .pair : step.kind {
                 case .pair:
                     primary("Compare and repair") { editor = .repair(step.cardID) }
                 case .identity:
@@ -198,7 +211,7 @@ struct CleanupView: View {
                     }
                 }
                 FlowLayout(spacing: 10) {
-                    if step.kind == .pair && store.state.identityQueue?.items.contains(where: { $0.id == step.cardID }) == true {
+                    if step.kind == .pair, !shared, pending != nil {
                         Button("Verify identity") { editor = .identity(step.cardID) }
                     }
                     Button("Skip for now") { update(.skip, pass) }

@@ -43,11 +43,16 @@ struct SessionLaunch: View {
 
     private func start(_ entries: [RescanItem]) {
         guard !starting, let client = store.client else { return }
+        let eligible = entries.filter { store.card(withId: $0.cardID).map { store.canPrepareRescan($0) } ?? false }
+        guard !eligible.isEmpty else {
+            error = "Check the selected scans before starting a guided rescan."
+            return
+        }
         starting = true
         Task {
             defer { starting = false }
             do {
-                try await client.changeSession(.start, cardIDs: entries.map(\.cardID))
+                try await client.changeSession(.start, cardIDs: eligible.map(\.cardID))
                 await store.refresh()
                 navigate(.session)
             } catch { self.error = error.localizedDescription }
@@ -63,9 +68,12 @@ struct GuidedSessionView: View {
     let navigate: (RescanPage) -> Void
     @State private var busy = false
     @State private var ending = false
-    @State private var photoTarget: RescanTarget?
+    @State private var photoDraft: CaptureDraft?
+    #if os(macOS)
+    @State private var sessionFolder: FolderSelection?
+    #endif
     @State private var error: String?
-    @State private var startedJob: Int?
+    @State private var startedJob: JobStatus?
     @StateObject private var reviewer = PhotoCheckController()
 
     private var busyJob: JobStatus? {
@@ -87,32 +95,40 @@ struct GuidedSessionView: View {
             Text("\(session.accepted) accepted · \(session.aside) set aside · \(session.skipped) skipped")
                 .font(.note).foregroundStyle(AppColors.muted)
             if let error { NoticeBanner(text: error, tone: .alert) }
+            if store.needsFeederCheck { FeederCheckPanel() }
             if let review = store.jobs.scan?.qualityReview {
                 Text("The load is paused before adding.").font(.reading)
                 LoadReviewButton(review: review, guided: true).id(review.id)
             } else if let job = busyJob {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text(job.latestLogLine.isEmpty ? job.name : job.latestLogLine).font(.note)
+                    Text(FeederReview.displayAdvice(job.latestLogLine.isEmpty ? job.name : job.latestLogLine)).font(.note)
                     if job.cancellable {
                         Spacer()
-                        Button("Stop") { Task { await store.cancelJob(in: job.lane == "scan" ? .scan : .work) } }
+                        Button("Stop") { Task { await store.cancelJob(in: job.lane == "scan" ? .scan : .work, matching: job) } }
                             .buttonStyle(.tonal)
                     }
                 }
-            } else if let job = [store.jobs.scan, store.jobs.work].compactMap({ $0 }).first(where: { $0.number == startedJob }),
+            } else if let startedJob,
+                      let job = [store.jobs.scan, store.jobs.work].compactMap({ $0 }).first(where: { $0.sameRun(as: startedJob) }),
                       job.isFailed || job.finishedWithProblem {
-                NoticeBanner(text: job.problem.isEmpty ? job.message : job.problem, tone: .alert)
+                let reason = job.problem.isEmpty ? job.message : job.problem
+                NoticeBanner(text: job.isFeederJob ? FeederReview.failureAdvice(reason) : reason, tone: .alert)
             }
             if let item = session.current { request(item) }
             else { summary }
         }
         .photoChecks(reviewer)
-        .sheet(item: $photoTarget) { target in
+        #if os(macOS)
+        .onChange(of: session.step) { sessionFolder = nil }
+        .onChange(of: store.collectionSource) { sessionFolder = nil }
+        .onChange(of: store.protectedFolder) { sessionFolder = nil }
+        #endif
+        .sheet(item: $photoDraft) { draft in
             #if os(iOS)
-            CardCaptureSheet(sessionTarget: target)
+            CardCaptureSheet(draft: draft)
             #else
-            SessionPhotoPair(target: target)
+            SessionPhotoPair(draft: draft)
             #endif
         }
         .confirmationDialog("End this session?", isPresented: $ending, titleVisibility: .visible) {
@@ -126,6 +142,11 @@ struct GuidedSessionView: View {
     private func request(_ item: RescanSession.Request) -> some View {
         let original = store.card(withId: item.cardID)
         let scan = item.scanID.flatMap { store.card(withId: $0) }
+        let ownershipIssue = store.sharedImageIssue(for: item.cardID) ?? item.scanID.flatMap { store.sharedImageIssue(for: $0) }
+        let readIssue = item.scanID.flatMap { store.pendingReadIssue(for: $0) } ?? store.pendingReadIssue(for: item.cardID)
+        let blocked = ownershipIssue != nil || readIssue != nil
+            || original?.gradeReview?.action == "verify" || scan?.gradeReview?.action == "verify"
+        let macOutcome = scan.flatMap { store.visibleDirectedMacReadOutcome(scanID: $0.cardId, originalID: item.cardID) }
         return VStack(alignment: .leading, spacing: 12) {
             SectionCard(padding: 16) {
                 if let original {
@@ -139,7 +160,7 @@ struct GuidedSessionView: View {
                         }
                     }
                 } else { Text(item.cardID).font(.heading) }
-                Text(item.reason).font(.reading)
+                Text(FeederReview.displayAdvice(item.reason)).font(.reading)
                 if !item.locations.isEmpty {
                     Text(RescanItem.locationSummary(item.locations)).font(.item.weight(.medium)).foregroundStyle(AppColors.accent)
                 }
@@ -150,34 +171,134 @@ struct GuidedSessionView: View {
             }
             SectionCard(padding: 16) {
                 Text(phaseTitle(item)).font(.heading)
-                Text(item.message).font(.reading)
+                if blocked {
+                    let banner = ownershipIssue ?? readIssue ?? "Check the scan pair before continuing this rescan."
+                    NoticeBanner(text: banner, tone: .warn)
+                    if let conflict = AppStore.guidedBlockedDetail(for: item, scan: scan, banner: banner) {
+                        Text(conflict).font(.reading)
+                    }
+                } else if item.phase == .ready && (item.feederAllowed != true || original.map(store.requiresNonFeederCapture) == true) {
+                    if let reason = original?.feederHold, !reason.isEmpty {
+                        Text(reason).font(.reading).foregroundStyle(AppColors.warn)
+                    }
+                    Text("Keep this card out of the feeder. Use photos or existing files to check both sides.")
+                        .font(.reading).foregroundStyle(AppColors.warn)
+                } else if item.phase == .ready {
+                    Text("Include both sides. Use photos or files for valuable, damaged or coated cards. Import protected photos separately from rescans.")
+                        .font(.reading)
+                } else {
+                    Text(FeederReview.displayAdvice(item.message)).font(.reading)
+                }
+                if item.phase == .result, let count = item.backed, (0...8).contains(count) {
+                    Text("\(count) of 8 corners have confirmed 0.5 mm backing across these scans.").font(.reading)
+                }
                 if item.ok == false, let missing = item.missing, !missing.isEmpty {
-                    Text("Still missing · " + RescanItem.locationSummary(missing)).font(.note).foregroundStyle(AppColors.muted)
+                    Text("Still unconfirmed · " + RescanItem.locationSummary(missing)).font(.note).foregroundStyle(AppColors.muted)
+                }
+                if let review = item.jpegReview, !review.isEmpty {
+                    Text("Check the original Epson JPEG before another pass · " + RescanItem.locationSummary(review))
+                        .font(.note).foregroundStyle(AppColors.warn)
+                }
+                if let macOutcome {
+                    if macOutcome.kind == .running {
+                        if busyJob == nil {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(macOutcome.message).font(.note).foregroundStyle(AppColors.muted)
+                            }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            NoticeBanner(text: macOutcome.message, tone: macOutcome.kind == .failed ? .alert : .warn)
+                            if !macOutcome.detail.isEmpty {
+                                Text(macOutcome.detail).font(.note).foregroundStyle(AppColors.muted)
+                            }
+                            if macOutcome.needsReconciliation {
+                                Button("Check Jobs & refresh") {
+                                    perform {
+                                        _ = await store.reconcileMacRescanRead(target: macOutcome.target)
+                                    }
+                                }
+                                .buttonStyle(.tonal)
+                                .disabled(busy || store.isReadingOnDevice)
+                            }
+                        }
+                    }
+                }
+                if let scan, store.hasUnsavedPairReview(for: scan.cardId) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        NoticeBanner(text: "Pair review not saved for \(scan.cardId). Refresh and check both scans before continuing.", tone: .warn)
+                        Button("Refresh") {
+                            perform { await store.refresh() }
+                        }
+                        .buttonStyle(.tonal)
+                        .disabled(busy || store.isReadingOnDevice)
+                        Button("Retry review from saved images") {
+                            perform { await store.retryPairReview(scan.cardId) }
+                        }
+                        .buttonStyle(.tonal)
+                        .disabled(busy || store.isReadingOnDevice || store.isWorkLaneBusy)
+                    }
                 }
                 if let waiting {
                     NoticeBanner(text: waiting.failure.isEmpty ? "Both photos are saved on this device and waiting to upload."
                         : waiting.failure, tone: waiting.failure.isEmpty ? .neutral : .warn)
-                } else if item.phase == .ready, let original {
+                } else if !blocked, item.phase == .ready, let original {
+                    if store.connectionStatus.isOnline && store.state.scanner && !store.protectedFolder
+                        && !store.needsFeederCheck && !store.requiresNonFeederCapture(original) {
+                        ScannerSelection()
+                    }
+                    #if os(macOS)
+                    if store.isRemoteServer || !store.connectionStatus.isOnline {
+                        Text(ScanFolder.copyNotice).font(.note).foregroundStyle(AppColors.muted)
+                    }
+                    #endif
                     capture(original)
+                    #if os(macOS)
+                    if store.protectedFolder {
+                        Text("Protected images can’t be used for a rescan. Add them separately. For a loose folder, finish protected folder mode in Add cards first.")
+                            .font(.note).foregroundStyle(AppColors.warn)
+                    } else if let folder = sessionFolder,
+                              folder.draft.target == RescanTarget(original, library: store.state.library, step: session.step) {
+                        checkFolder(folder)
+                    }
+                    #endif
                 }
                 FlowLayout(spacing: 8) {
-                    if item.phase == .identify, let scan {
+                    if !blocked, item.phase == .identify, let scan {
+                        if let read = store.macRescanRead(scanID: scan.cardId, originalID: item.cardID, guided: true) {
+                            Button(read.label) {
+                                startedJob = nil
+                                perform {
+                                    do {
+                                        try await store.readOnMac(read)
+                                    } catch {
+                                        if !store.hasUncertainMacRescanRead(scanID: scan.cardId, originalID: item.cardID) {
+                                            throw error
+                                        }
+                                    }
+                                }
+                            }.buttonStyle(.tonal).disabled(!canSave)
+                            .accessibilityHint("Reads this saved pair. You confirm the physical copy separately.")
+                        }
                         Button("Read on \(store.deviceReaderName)") {
                             perform {
-                                if !(await store.readCardOnDevice(scan.cardId)) {
-                                    error = store.toastMessage ?? "Check the card details or use the library reader."
+                                if !(await store.readCardOnDevice(scan.cardId)), !store.hasUnsavedPairReview(for: scan.cardId) {
+                                    error = store.toastMessage ?? "Check the saved scans or enter the card details."
                                 }
                             }
                         }.buttonStyle(.primary).disabled(!canSave)
-                        Button("Use library reader") {
-                            perform {
-                                try await store.readMissingIdentities(cardID: scan.cardId)
-                                startedJob = store.jobs.work?.number
-                            }
-                        }.buttonStyle(.tonal).disabled(!canSave)
+                        if !store.macReaderOnly && store.state.identityQueue?.allowsExternalReader != false {
+                            Button(store.state.identityQueue?.localReader == true ? "Use external model" : "Use library reader") {
+                                perform {
+                                    try await store.readMissingIdentities(cardID: scan.cardId)
+                                    startedJob = store.jobs.work
+                                }
+                            }.buttonStyle(.tonal).disabled(!canSave)
+                        }
                         Button("Enter details") { edit(scan) }.buttonStyle(.tonal).disabled(!canSave)
                     }
-                    if item.ok == true {
+                    if !blocked, item.ok == true {
                         Button("Accept & continue") { decide(.accept) }.buttonStyle(.primary).disabled(!canSave)
                     }
                     if let scan {
@@ -187,8 +308,8 @@ struct GuidedSessionView: View {
                     if item.phase == .multiple {
                         Button("Check matches") { navigate(.matches) }.buttonStyle(.primary)
                     }
-                    if item.phase != .ready && item.phase != .changed {
-                        Button("Scan again") { decide(.retry) }
+                    if !blocked, item.phase == .separate || (item.phase == .result && item.ok == false && item.jpegReview?.isEmpty != false) {
+                        Button("Choose another capture") { decide(.retry) }
                             .buttonStyle(item.ok == false ? AppButtonStyle.primary : .tonal).disabled(!canSave)
                     }
                     if busy { ProgressView().controlSize(.small) }
@@ -208,32 +329,62 @@ struct GuidedSessionView: View {
     private func capture(_ card: Card) -> some View {
         let target = RescanTarget(card, library: store.state.library, step: session.step)
         return FlowLayout(spacing: 8) {
-            if store.scannerAvailable {
-                Button("Scan at 600 dpi") {
+            if store.scannerAvailable && !store.requiresNonFeederCapture(card) && !store.protectedFolder {
+                FeederButton(purpose: .guided(target)) { pass in
                     perform {
-                        try await store.scanSessionCard(card, step: session.step)
-                        startedJob = store.jobs.scan?.number
+                        try await store.scanSessionCard(card, step: session.step, confirmed: pass)
+                        startedJob = store.jobs.scan
                     }
-                }.buttonStyle(.primary).disabled(!canSave)
+                } label: {
+                    Text(store.feederProfile == .ff680w ? "Review one-card FF-680W pilot…" : "Review 600 dpi feeder pass…")
+                }.buttonStyle(.tonal).disabled(!canSave)
             }
             #if os(iOS)
-            Button("Camera or Photos") { photoTarget = target }
-                .buttonStyle(store.scannerAvailable ? AppButtonStyle.tonal : .primary)
+            Button("Camera or Photos") { photoDraft = store.captureDraft(sessionTarget: target) }
+                .buttonStyle(.primary)
             #else
-            Button("Choose photos") { photoTarget = target }.buttonStyle(.tonal)
-            Button("Import folder") {
+            Button("Choose photos") {
+                sessionFolder = nil
+                photoDraft = store.captureDraft(sessionTarget: target)
+            }.buttonStyle(.primary)
+            Button("Choose folder…") {
+                let draft = store.captureDraft(sessionTarget: target)
                 if let path = pickFolderMac(title: "Select the front and back of \(card.rescanTitle)") {
+                    sessionFolder = FolderSelection(path: path, draft: draft)
+                }
+            }.buttonStyle(.tonal).disabled(store.protectedFolder)
+            #endif
+        }.disabled(busy || store.isScanLaneBusy || store.isPreparingFolder || store.isSubmittingFeeder)
+    }
+
+    #if os(macOS)
+    private func checkFolder(_ folder: FolderSelection) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(folder.path).font(.note)
+            ImageHandlingPicker(selection: Binding(
+                get: { sessionFolder?.handling },
+                set: { if folder.id == sessionFolder?.id { sessionFolder?.handling = $0 } }
+            ), secondLook: true)
+            HStack {
+                Button("Import rescan") {
+                    guard let selected = sessionFolder, selected.id == folder.id, let handling = selected.handling,
+                          let draft = selected.approved(protectedFolder: store.protectedFolder) else { return }
+                    sessionFolder?.handling = nil
                     perform {
-                        try await store.importSessionFolder(path, target: target) { cards, second, selected in
-                            await reviewer.review(cards, store: store, secondLook: second, target: selected)
+                        let kept = try await store.startImportFolder(selected.path, draft: draft, singleSided: false) { cards, second, target in
+                            await reviewer.review(cards, store: store, handling: handling, secondLook: second, target: target)
                         }
-                        startedJob = store.jobs.scan?.number
+                        if kept { sessionFolder = nil; startedJob = store.jobs.scan }
                     }
                 }
-            }.buttonStyle(.tonal)
-            #endif
-        }.disabled(busy || store.isScanLaneBusy || store.isPreparingFolder)
+                .buttonStyle(.primary)
+                .disabled(folder.approved(protectedFolder: store.protectedFolder) == nil)
+                Button("Cancel folder") { sessionFolder = nil }.buttonStyle(.tonal)
+            }
+        }
+        .disabled(busy || store.isScanLaneBusy || store.isPreparingFolder || store.isSubmittingFeeder)
     }
+    #endif
 
     private func coverage(_ label: String, _ limit: Int?, _ front: String?, _ back: String?) -> some View {
         func count(_ value: String?) -> String { if let value, !value.isEmpty { return value + "/4" }; return "—" }
@@ -247,7 +398,7 @@ struct GuidedSessionView: View {
 
     private func phaseTitle(_ item: RescanSession.Request) -> String {
         switch item.phase {
-        case .ready: "Load this card only"
+        case .ready: "Capture this card only"
         case .identify: "Check the new scan"
         case .compare: "Confirm the copy"
         case .changed: "Original changed"
@@ -290,6 +441,7 @@ struct GuidedSessionView: View {
         Task {
             defer { busy = false }
             do { try await action() }
+            catch is CancellationError { return }
             catch { self.error = error.localizedDescription }
         }
     }
@@ -308,50 +460,55 @@ struct GuidedSessionView: View {
 private struct SessionPhotoPair: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
-    let target: RescanTarget
+    let draft: CaptureDraft
     @State private var front: Data?
     @StateObject private var reviewer = PhotoCheckController()
     @State private var back: Data?
+    @State private var handling: ImageHandling?
     @State private var saving = false
     @State private var error: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Photos for \(target.cardID)").font(.heading)
+            Text("Photos for \(draft.target?.cardID ?? "this card")").font(.heading)
             HStack(spacing: 12) { choose("Front", $front); choose("Back", $back) }
-            if let error { NoticeBanner(text: error, tone: .alert) }
+            if front != nil && back != nil {
+                ImageHandlingPicker(selection: $handling, secondLook: true).disabled(saving)
+            }
+            if let message = store.captureConflict(draft) ?? error { NoticeBanner(text: message, tone: .alert) }
             HStack {
-                Button("Cancel") { dismiss() }.buttonStyle(.tonal).keyboardShortcut(.cancelAction)
+                Button("Cancel") { dismiss() }.buttonStyle(.tonal).keyboardShortcut(.cancelAction).disabled(saving)
                 Spacer()
                 Button("Save both photos") {
-                    guard let front, let back else { return }
+                    guard let front, let back, !saving, let handling,
+                          let draft = handling.applying(to: draft) else { return }
                     saving = true
+                    error = nil
                     Task {
                         defer { saving = false }
-                        let source = store.collectionSource
                         let cards = [CapturedCard(front: front, back: back)]
-                        guard let checked = await reviewer.review(cards, store: store, secondLook: true, target: target) else { return }
-                        guard source == store.collectionSource else {
-                            error = "The library changed. Return to the selected card to save this rescan."
-                            return
-                        }
-                        if await store.keepCapture(batch: target.batch, cards: checked,
-                                                   singleSided: false, secondLook: true, sessionTarget: target) {
-                            dismiss()
-                        } else { error = store.toastMessage ?? "The photos could not be saved." }
+                        do {
+                            let kept = try await store.keepCapture(draft, cards: cards, singleSided: false) { photos, second, target in
+                                await reviewer.review(photos, store: store, handling: handling, secondLook: second, target: target)
+                            }
+                            if kept { dismiss() }
+                        } catch { self.error = error.localizedDescription }
                     }
-                }.buttonStyle(.primary).disabled(front == nil || back == nil || saving)
+                }.buttonStyle(.primary)
+                    .disabled(front == nil || back == nil || handling?.applying(to: draft) == nil
+                              || saving || store.captureConflict(draft) != nil)
             }
-        }.padding(20).frame(width: 520).photoChecks(reviewer)
+        }.padding(20).frame(width: 520).photoChecks(reviewer).interactiveDismissDisabled(saving)
     }
 
     private func choose(_ side: String, _ photo: Binding<Data?>) -> some View {
         Button {
             let panel = NSOpenPanel()
-            panel.title = "Select the \(side.lowercased()) of \(target.cardID)"
+            panel.title = "Select the \(side.lowercased()) of \(draft.target?.cardID ?? "this card")"
             panel.allowedContentTypes = [.jpeg, .png, .heic, .tiff]
             if panel.runModal() == .OK, let url = panel.url {
                 guard let data = ScanFolder.jpegData(from: url) else { error = "Choose a readable image."; return }
+                handling = nil
                 photo.wrappedValue = data
                 error = nil
             }

@@ -63,7 +63,8 @@ def load(library: Path, card_id: str, side: str, digest: str, size: tuple[int, i
     return data
 
 
-def save(library: Path, card_id: str, side: str, source: bytes, size: tuple[int, int], body: dict) -> dict:
+def save(library: Path, card_id: str, side: str, source: bytes, size: tuple[int, int], body: dict, *,
+         before_save=None) -> dict:
     """Caller holds the same library lock used for rotations, swaps and catalogue edits."""
     if set(body) != {"side", "image_sha256", "revision", "labels"}:
         raise ApiError("Expected the scan, revision and reviewed corners")
@@ -81,6 +82,8 @@ def save(library: Path, card_id: str, side: str, source: bytes, size: tuple[int,
     pending = path.with_suffix("." + result["revision"] + ".tmp")
     try:
         pending.write_text(json.dumps(result, indent=2, allow_nan=False))
+        if before_save is not None:
+            before_save()
         pending.replace(path)
     finally:
         pending.unlink(missing_ok=True)

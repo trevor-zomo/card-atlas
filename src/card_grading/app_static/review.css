@@ -195,6 +195,95 @@
 .value-link strong { font-size: 20px; font-weight: 620; letter-spacing: -.025em; }
 .value-link svg, #detail .value-link:hover { color: var(--accent); }
 
+/* Saved support is in the primary card's orientation. Keep it off the
+   current scan's corner crops, which can come from a different pass. */
+.paper-summary { display: grid; gap: 4px; font-size: 14px; line-height: 1.38; overflow-wrap: anywhere; }
+.paper-counts, .original-actions, .paper-heading {
+  display: flex; align-items: center; justify-content: space-between; gap: 4px 10px; flex-wrap: wrap;
+}
+.paper-counts { font-size: 16px; font-variant-numeric: tabular-nums; }
+.paper-counts strong { font-weight: 620; }
+.paper-summary .muted { font-size: 13px; }
+.rim-review {
+  display: grid; gap: 7px; padding: 12px; border-radius: 12px; background: var(--warn-soft);
+  font-size: 14px; line-height: 1.4; overflow-wrap: anywhere;
+}
+.rim-review > strong { font-size: 16px; color: var(--warn); }
+.rim-review ul { margin: 3px 0 0; padding-inline-start: 1.25em; }
+.review-advice .rim-review { margin-top: 10px; }
+.paper-advice b { font-weight: 600; }
+.original-actions { margin-top: 5px; align-items: stretch; }
+.original-actions button.small {
+  flex: 1 1 110px; min-height: 40px; font-size: 14px; white-space: normal; line-height: 1.25;
+  flex-direction: column; gap: 1px; color: var(--accent); background: var(--accent-soft);
+}
+.original-actions small { font-size: 12px; font-weight: 500; }
+#repair-body .paper-counts { justify-content: start; column-gap: 22px; }
+@container (max-width: 310px) {
+  .paper-counts { font-size: 14px; }
+}
+
+/* The two row markers belong to the uncropped JPEG only. */
+#lightbox.original-view[open] {
+  display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr) minmax(290px, 30%);
+  column-gap: 18px; height: min(94dvh, 900px); overflow: hidden;
+}
+.original-view .bar { grid-column: 1 / -1; }
+.original-loading #lightbox-media { visibility: hidden; }
+#original-data {
+  align-self: center; max-height: 100%; min-width: 0; min-height: 0; overflow: auto;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px;
+  font-size: 14px; font-variant-numeric: tabular-nums; line-height: 1.4;
+  color: var(--stage-ink); overflow-wrap: anywhere; color-scheme: dark;
+}
+#original-data p { margin: 0; color: #c6c6cf; }
+.paper-heading strong { font-size: 18px; font-weight: 600; }
+.paper-heading a { color: #b8beff; text-decoration: none; font-weight: 550; }
+.paper-heading a:hover { text-decoration: underline; }
+#original-data select {
+  width: 100%; min-height: 38px; padding: 6px 9px; background: #ffffff15; color: inherit;
+  border: 0; font-size: 14px; text-overflow: ellipsis;
+}
+#original-data button { background: #ffffff1f; color: inherit; }
+#original-data button:hover { background: #ffffff33; }
+.paper-readings { border-collapse: collapse; width: 100%; font-size: 14px; }
+.paper-readings :is(th, td) { text-align: right; padding: 6px 0; color: inherit; }
+.paper-readings th { font-weight: 500; }
+.paper-readings thead th { color: #c6c6cf; font-size: 13px; }
+.paper-readings tr > :first-child { text-align: left; }
+.paper-readings tbody tr { border-top: 1px solid #ffffff26; }
+.paper-key { display: grid; gap: 6px; }
+.paper-key > div { display: flex; align-items: center; gap: 9px; }
+.paper-key i { flex: none; width: 21px; }
+.paper-guide { position: absolute; inset: 0; pointer-events: none; }
+.hide-guides .paper-guide { display: none; }
+.paper-guide > * { position: absolute; left: 0; width: 100%; }
+.paper-guide i { transform: translateY(-50%) scaleY(var(--line-scale, 1)); box-shadow: 0 0 0 1px #111115; }
+.paper-end { border-top: 2px dashed white; }
+.tiff-end { border-top: 2px solid #929bff; }
+.paper-tail { background: #606dff4d; bottom: 0; }
+.paper-key .paper-tail { height: 12px; border-left: 3px solid #929bff; }
+@media (max-width: 760px) and (orientation: portrait), (max-width: 539px) {
+  #lightbox.original-view[open] {
+    width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border: none; border-radius: 0;
+    grid-template: minmax(0, 1fr) auto auto / minmax(0, 1fr);
+    padding: max(10px, env(safe-area-inset-top)) 14px max(10px, env(safe-area-inset-bottom));
+  }
+  #original-data { gap: 7px; max-height: 46dvh; font-size: 13px; }
+  .paper-readings :is(th, td) { padding: 3px 0; }
+  .paper-key { gap: 4px; }
+  .original-view #lightboxcap { position: absolute; width: 1px; height: 1px; overflow: hidden; }
+  .original-view .lightbox-tools { width: 100%; justify-content: space-between; gap: 4px; }
+  .original-view .lightbox-tools .small { min-width: 40px; min-height: 40px; padding-inline: 8px; }
+}
+@media (max-width: 359px) {
+  .original-view #lb-zoom { display: none; }
+  .original-view .lightbox-tools .small { min-width: 36px; padding-inline: 6px; }
+}
+@media (max-height: 520px) {
+  .original-view #lightboxcap { position: absolute; width: 1px; height: 1px; overflow: hidden; }
+}
+
 /* Every crop is square. Position labels and wear readings stay off the image. */
 #loupe-panel { padding-top: 12px; border-top: 1px solid var(--line-strong); }
 #loupe-panel .icard-head { margin: 0 0 9px; }
@@ -242,6 +331,10 @@
   /* Give the editor more space when a field has focus. */
   #detail:has(#card-details :is(input,textarea):focus) .detail-info { height: min(76dvh, 620px, calc(100dvh - 125px)); }
   #detail:not([data-panel=review]) .detail-info { height: min(59dvh, 600px); }
+  /* Leave room to check four faces together, with each available at full size. */
+  #detail[data-panel=details]:has(#dup-compare:not([hidden])) .detail-info {
+    height: min(79dvh, calc(100dvh - 180px));
+  }
 }
 @media (max-width: 760px) {
   #detail { --pad: 16px; }
@@ -335,7 +428,7 @@
 .review-quotes > div:first-child { padding-left: 0; border: none; }
 .review-quotes > div:last-child { padding-right: 0; }
 .review-quotes dt { color: var(--muted); font-size: 13px; font-weight: 520; }
-.review-quotes dd { font-size: 19px; font-weight: 650; margin: 2px 0 0; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.review-quotes dd { font-size: clamp(14px, 4.7cqw, 19px); font-weight: 650; margin: 2px 0 0; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
 #detail .review-comparison {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 13px 10px;
   margin: 16px 0 8px; font-variant-numeric: tabular-nums;

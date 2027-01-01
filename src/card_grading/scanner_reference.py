@@ -33,6 +33,8 @@ def match(pilot, library, rows, links=None, outcomes=None):
     for cid, group in roots.items():
         groups[group].append(cards[cid])
     used = Counter(roots[r["card_id"]] for r in pilot if r["card_id"] in roots)
+    current = (specimens.projections(library, rows, links=links, selected={r["card_id"] for r in pilot})
+               if links is not None else {})
     for item in pilot:
         result = {k: item[k] for k in FIELDS[:8]}
         result["evaluation_status"] = "pending"
@@ -80,7 +82,8 @@ def match(pilot, library, rows, links=None, outcomes=None):
         result.update(specimen_id=sid, capture_id=links[cid]["capture_id"])
         confirmed = []
         for cap, snapshot, outcome in outcomes.get(sid, []):
-            if (cap == result["capture_id"] and snapshot["hashes"] == expected and
+            if (cid in current and current[cid].graded == outcome and
+                    cap == result["capture_id"] and snapshot["hashes"] == expected and
                     all(snapshot[k] == item[k] for k in specimens.IDENTITY) and
                     outcome.get("verification") == "operator_confirmed" and
                     outcome.get("evidence") in specimens.SOURCES):

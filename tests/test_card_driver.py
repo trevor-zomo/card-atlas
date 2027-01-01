@@ -8,11 +8,13 @@ import random
 import socket
 import struct
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
 
-from card_grading import capture, card_driver, sane_client
+from card_grading import capture, card_driver, sane_client, scanner_evidence
 
 # FF-680W Wi-Fi control-mode responses. The idle format is not a supported color transfer.
 CAPTURE_FLAGS = b"#ADFPEDT#ADFDFL1DFL3#ADFLDF #ADFEJCT#ADFRSMSLISTd300d600#JPGRANGd001d100"
@@ -24,6 +26,14 @@ POSITION_VALUES = b"#ADFORGMd000#ADFTOPFd%03d#ADFTOPBd%03d#ERRPJ  PJ  PJ  PJ  PJ
 RESULT = b"RESAx0000000"
 COLOR_300 = b"#COLC024#FMTJPG #JPGd090#RSMd300#RSSd300"
 WINDOW_300 = b"#ACQd625d000i0001296i0001181"
+FRONT, BACK = b"#typIMGA", b"#typIMGB"
+START, END = b"#pstd064d000d064", b"#peni0000064i0000064"
+
+
+def _jpeg(color, **options):
+    stream = io.BytesIO()
+    Image.new("RGB", (64, 64), color).save(stream, "JPEG", quality=100, subsampling=1, **options)
+    return stream.getvalue()
 
 
 def _frames(raw, pairs, quality=90):
@@ -51,8 +61,8 @@ def _frames(raw, pairs, quality=90):
 def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False, speed=b"",
               maintenance=True, limits=b"", current=b"", pairs=1, ack=b"#parOK  ", readback=None,
               readback_header=b"", frames=None, idle=b"", quality=90, status=b"", transfer=b"",
-              positions=None, serial=b"TESTONLY"):
-    info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREAd850i0001550#ADFPREF"
+              positions=None, serial=b"TESTONLY", area_width=b"d850"):
+    info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREA" + area_width + b"i0001550#ADFPREF"
             b"#ADFOVSNd010d020#S/Nh008" + serial + b"#PRDh007" + model + b"#---")
     capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + speed + (b"#ADFOVSN" if overscan else b"")
             + b"#COLLISTC024#FMTLIST" + (b"RAW " if raw else b"JPG ") + b"#RSMLISTd300d600#---")
@@ -131,7 +141,7 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
 
 
 @pytest.fixture
-def loopback():
+def loopback(monkeypatch):
     """Use only the backend's fixed localhost port, and only after binding our own listener."""
     if not card_driver.PLUGIN.is_file():
         pytest.skip("Build drivers/ff680w first to test the compiled backend")
@@ -148,14 +158,17 @@ def loopback():
         commands = []
 
         def run(folder=None, mode=None, *, card_speed="default", calibration_cards=1, dpi=300,
-                card_options=card_driver.DEFAULT_OPTIONS, **options):
+                card_options=card_driver.DEFAULT_OPTIONS, pilot_cards=0, **options):
             sim = pool.submit(_simulate, listener, commands, **options)
             try:
+                if pilot_cards:
+                    return capture.scan_pages(folder, device="epsonds:net:127.0.0.1", resolution=600,
+                                              pilot_cards=pilot_cards, operator_confirmed=True)
                 if mode is None:
                     return capture.inspect_scanner("epsonds:net:127.0.0.1")
                 return capture.scan_pages(folder, device="epsonds:net:127.0.0.1", calibration=True, resolution=dpi,
                                           calibration_cards=calibration_cards, card_mode=mode, card_speed=card_speed,
-                                          card_options=card_options)
+                                          card_options=card_options, operator_confirmed=True)
             finally:
                 sim.result()
 
@@ -366,6 +379,28 @@ def test_existing_double_feed_blocks_capture_without_retry(loopback, tmp_path, w
     assert not any(c.startswith(b"IMG ") for c in commands)
     if "status" in warning:
         assert not any(c.startswith(b"PARA") for c in commands)
+
+
+@pytest.mark.parametrize("flag,expected", [(b"", "unreported"), (b"DFL0", "off")])
+def test_speed_alone_requires_active_readback_and_distinguishes_detection(loopback, tmp_path, flag, expected):
+    run, commands = loopback
+    run(tmp_path, "native", card_speed="slow", speed=b"#ADFSLOW",
+        readback=b"#ADFDPLXSLOW" + flag + COLOR_300 + WINDOW_300)
+    receipt = json.loads((tmp_path / "sane.json").read_text())
+    assert receipt["applied_speed"] == "slow" and receipt["applied_double_feed"] == expected
+    assert commands[commands.index(b"TRDTx0000000") - 1] == RESULT
+    assert receipt["verified_window_px"] == [625, 0, 1296, 1181]
+    assert card_driver.confirmed(receipt, "native", "slow", 300, 1, require_readback=False)
+    for key, value in (("applied_speed", "fast"), ("img_reader", "v1"), ("verified_window_px", None)):
+        assert not card_driver.confirmed(receipt | {key: value}, "native", "slow", 300, 1, require_readback=False)
+
+
+def test_coerced_native_speed_does_not_feed(loopback, tmp_path):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="did not confirm"):
+        run(tmp_path, "native", card_speed="slow", speed=b"#ADFSLOW",
+            readback=b"#ADFDPLXFAST" + COLOR_300 + WINDOW_300)
+    assert not any(c.startswith((b"TRDT", b"IMG ")) for c in commands)
 
 
 def test_speed_is_sent_only_in_the_scan_request(loopback, tmp_path):
@@ -593,7 +628,97 @@ def test_unknown_side_or_error_with_page_end_never_becomes_a_front(loopback, tmp
     frames = [(invalid + b"#peni0000064i0000064", jpeg.getvalue())]
     with pytest.raises(capture.CaptureError, match="transfer failed"):
         run(tmp_path, "software-overscan", speed=b"#ADFOVTN", frames=frames)
-    assert commands.count(b"IMG x0000000") == 1 and not list(tmp_path.iterdir())
+    assert commands.count(b"IMG x0000000") == 1
+    if invalid.startswith(b"#typ"):
+        assert list(tmp_path.iterdir()) == [tmp_path / "unassigned.part"]
+        assert (tmp_path / "unassigned.part").read_bytes() == jpeg.getvalue()
+    else:
+        assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("order", ["front", "back", "interleaved"])
+def test_each_reply_identifies_its_own_pixels_or_metadata(loopback, tmp_path, order):
+    run, commands = loopback
+    front, back = _jpeg("red"), _jpeg("blue")
+    a = [(START + FRONT + FRONT, front[:1]), (FRONT, front[1:]), (END + FRONT, b"")]
+    b = [(BACK + START, b""), (BACK, back[:-1]), (BACK + END, back[-1:])]
+    frames = {"front": a + b, "back": b + a, "interleaved": [a[0], b[0], b[1], a[1], b[2], a[2]]}[order]
+    # Empty replies, even ones mentioning the completed side, never assign the next block.
+    frames[5:5] = [(b"", b""), (BACK, b"")]
+    pages = run(tmp_path, pilot_cards=1, speed=CAPTURE_FLAGS, idle=IDLE, frames=frames)
+    assert commands.count(b"TRDTx0000000") == 1 and commands.count(b"IMG x0000000") == len(frames)
+    assert [page.with_suffix(".jpg").read_bytes() for page in pages] == [front, back]
+    receipt = json.loads((tmp_path / "sane.json").read_text())
+    assert receipt["img_reader"] == "v2"
+    assert [page["side"] for page in receipt["pages"]] == ["front", "back"]
+
+
+@pytest.mark.parametrize("fields", [
+    b"", END, FRONT + BACK + END, FRONT + END + BACK, FRONT + END + END,
+    FRONT + b"#pend064d063" + END, FRONT + b"#peni0000064", FRONT + b"#pend064d06x",
+    FRONT + b"#pend064d064X", FRONT + START + b"#pstd064d001d064",
+])
+def test_ambiguous_img_never_assigns_pixels_or_reads_again(loopback, tmp_path, fields):
+    run, commands = loopback
+    payload = _jpeg("red")
+    with pytest.raises(capture.CaptureError, match="duplex image headers"):
+        run(tmp_path, pilot_cards=1, speed=CAPTURE_FLAGS, idle=IDLE, frames=[(fields, payload)])
+    assert commands.count(b"TRDTx0000000") == commands.count(b"IMG x0000000") == 1
+    assert list(tmp_path.iterdir()) == [tmp_path / "unassigned.part"]
+    assert (tmp_path / "unassigned.part").read_bytes() == payload
+
+
+@pytest.mark.parametrize("fields,payload", [(b"", b"continuation"), (START, b""), (END, b""), (FRONT + BACK, b"")])
+def test_missing_or_conflicting_side_never_inherits_a_poll_or_previous_block(loopback, tmp_path, fields, payload):
+    run, commands = loopback
+    back, prefix = _jpeg("blue"), _jpeg("red")[:74]
+    frames = [(BACK + END, back), (FRONT, prefix), (FRONT, b""), (fields, payload)]
+    with pytest.raises(capture.CaptureError, match="duplex image headers"):
+        run(tmp_path, pilot_cards=1, speed=CAPTURE_FLAGS, idle=IDLE, frames=frames)
+    assert commands.count(b"TRDTx0000000") == 1 and commands.count(b"IMG x0000000") == len(frames)
+    assert (tmp_path / "page_0001.part").read_bytes() == prefix
+    assert (tmp_path / "page_0002.jpg").read_bytes() == back
+    assert json.loads((tmp_path / "sane.json").read_text())["pages"][0] is None
+    if payload:
+        assert (tmp_path / "unassigned.part").read_bytes() == payload
+    with pytest.raises(capture.CaptureError, match="Incomplete"):
+        scanner_evidence.archive(tmp_path, tmp_path / "library", {"pilot_cards": 1})
+
+
+def test_first_block_cannot_inherit_the_last_side_of_an_earlier_pair(loopback, tmp_path):
+    run, commands = loopback
+    front, back, unknown = _jpeg("red"), _jpeg("blue"), _jpeg("green")
+    frames = [(FRONT + END, front), (BACK + END, back), (END, unknown)]
+    with pytest.raises(capture.CaptureError, match="duplex image headers"):
+        run(tmp_path, pilot_cards=3, speed=CAPTURE_FLAGS, idle=IDLE, frames=frames)
+    assert commands.count(b"TRDTx0000000") == 1 and commands.count(b"IMG x0000000") == 3
+    assert [p.read_bytes() for p in sorted(tmp_path.glob("*.jpg"))] == [front, back]
+    assert (tmp_path / "unassigned.part").read_bytes() == unknown
+    assert not (tmp_path / "page_0004.part").exists()
+
+
+@pytest.mark.parametrize("warning,error", [(b"#dfiDFED", "double feed"), (b"#atnCAN ", "cancel")])
+def test_ambiguous_header_cannot_mask_device_errors(loopback, tmp_path, warning, error):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match=f"(?i){error}"):
+        run(tmp_path, "native", frames=[(FRONT + BACK + END + warning, _jpeg("red"))])
+    assert commands.count(b"TRDTx0000000") == commands.count(b"IMG x0000000") == 1
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("first_complete", [True, False])
+def test_missing_end_cannot_join_two_same_side_jpegs(loopback, tmp_path, first_complete):
+    run, commands = loopback
+    front, back, other = _jpeg("red"), _jpeg("blue"), _jpeg("green")
+    first = front if first_complete else front[:-2]
+    frames = [(FRONT, first), (BACK + END, back), (FRONT + END, other)]
+    with pytest.raises(capture.CaptureError, match="JPEG"):
+        run(tmp_path, pilot_cards=1, speed=CAPTURE_FLAGS, idle=IDLE, frames=frames)
+    assert commands.count(b"TRDTx0000000") == 1 and commands.count(b"IMG x0000000") == 3
+    assert (tmp_path / "page_0001.part").read_bytes() == first + other
+    assert (tmp_path / "page_0002.jpg").read_bytes() == back
+    assert not (tmp_path / "page_0001.tif").exists()
+    assert json.loads((tmp_path / "sane.json").read_text())["pages"][0] is None
 
 
 def test_archived_overscan_confirmation_cannot_replace_a_verified_pass():
@@ -610,11 +735,121 @@ def test_archived_overscan_confirmation_cannot_replace_a_verified_pass():
         assert not card_driver.confirmed(report | {"pages": pages}, *args, require_readback=True)
 
 
+@pytest.mark.parametrize("speed,level", [("slow", "default"), ("default", "low")])
+def test_old_reader_cannot_apply_unverified_feeder_settings(speed, level):
+    settings = {"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100, "resolution": 600}
+    lib = SimpleNamespace(sane_epsonds_card_read_v2=Mock(), sane_epsonds_card_prepare_v2=Mock())
+    with pytest.raises(RuntimeError, match="verify feeder controls.*No feed"):
+        card_driver.prepare(lib, None, "native", settings, speed, card_driver.Options(double_feed=level))
+    lib.sane_epsonds_card_prepare_v2.assert_not_called()
+
+
+@pytest.mark.parametrize("flags,expected", [((2, -1), "unreported"), ((2, 0), "off"), ((2, 128), "low")])
+def test_native_receipt_checks_applied_feed_fields(flags, expected):
+    def window(handle, values):
+        values[:] = card_driver.PILOT_WINDOW
+        return 1
+
+    def applied(handle, values):
+        values[:] = flags
+        return 0
+
+    lib = SimpleNamespace(sane_epsonds_card_window_v1=Mock(side_effect=window),
+                          sane_epsonds_card_applied_v1=Mock(side_effect=applied))
+    options = card_driver.Options(double_feed="low" if expected == "low" else "default")
+    report = {"backend": "epsonds-card-v1", "mode": "native", "speed": "slow", "img_reader": "v2",
+              "overscan_requested": False, "advertised_modes": ["native"], "settings": {"resolution": 600},
+              **options.fields(), "pages": [{"expected_lines": 1080, "received_lines": 1080}] * 2}
+    card_driver.record_window(lib, None, report, True)
+    assert report["applied_speed"] == "slow" and report["applied_double_feed"] == expected
+    args = ("native", "slow", 600, 1)
+    assert card_driver.confirmed(report, *args, require_readback=False, options=options)
+    for key, value in (("applied_speed", "fast"), ("applied_double_feed", "high"), ("verified_window_px", None)):
+        assert not card_driver.confirmed(report | {key: value}, *args, require_readback=False, options=options)
+
+
 def test_old_binary_cannot_silently_run_unverified_overscan():
     settings = {"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100}
     for mode in ("overscan", *card_driver.EXTRA_MODES):
         with pytest.raises(RuntimeError, match="Rebuild"):
             card_driver.prepare(object(), None, mode, settings)
+
+
+def test_previous_reader_cannot_start_a_new_verified_pass_or_upgrade_an_old_receipt():
+    lib = SimpleNamespace(sane_epsonds_card_read_v1=Mock(), sane_epsonds_card_prepare_v2=Mock(return_value=7),
+                          sane_epsonds_card_window_v1=Mock(), sane_epsonds_card_options_v1=Mock())
+    settings = {"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100, "resolution": 600}
+    for mode in ("native", "overscan", "overscan-end"):
+        with pytest.raises(RuntimeError, match="Rebuild.*duplex.*No feed started"):
+            card_driver.prepare(lib, None, mode, settings, options=card_driver.Options(True))
+    lib.sane_epsonds_card_prepare_v2.assert_not_called()
+    lib.sane_epsonds_card_options_v1.assert_not_called()
+    lib.sane_epsonds_card_read_v1.assert_not_called()
+    control = card_driver.prepare(lib, None, "native", settings)
+    assert control["img_reader"] == "v1"
+    control.update(verified_window_px=[1251, 0, 2592, 2362], pages=[{"expected_lines": 1, "received_lines": 1}] * 2)
+    args = ("native", "default", 600, 1)
+    assert card_driver.confirmed(control, *args, require_readback=False)
+    assert not card_driver.confirmed(control, *args, require_readback=True)
+    # A saved receipt predating this change is still measurable as before.
+    del control["img_reader"]
+    assert card_driver.confirmed(control, *args, require_readback=True)
+
+
+def test_pilot_with_a_previously_capable_v1_plugin_stops_before_start(tmp_path, monkeypatch, capsys, sane_profile):
+    def open_stub(device, handle):
+        handle._obj.value = 1
+        return 0
+
+    def formats(handle, limits):
+        limits[0], limits[1] = 1, 100
+        return card_driver.FORMATS["JPEG"]
+
+    lib = SimpleNamespace(sane_init=Mock(return_value=0), sane_open=open_stub, sane_close=Mock(), sane_exit=Mock(),
+                          sane_start=Mock(side_effect=AssertionError("No feed with the previous reader")),
+                          sane_epsonds_card_prepare_v2=Mock(return_value=7), sane_epsonds_card_window_v1=Mock(),
+                          sane_epsonds_card_formats_v1=Mock(side_effect=formats),
+                          sane_epsonds_card_options_v1=Mock(return_value=0), sane_epsonds_card_read_v1=Mock(),
+                          sane_epsonds_card_applied_v1=Mock())
+    settings = {"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100, "resolution": 600, "adf-crp": 0, "adf-skew": 0}
+    monkeypatch.setattr(sane_client, "_load_libsane", lambda path: lib)
+    monkeypatch.setattr(sane_client, "_calibration_settings", lambda *args: settings)
+    args = ["scan", "--confirm-loose", "--device", "epsonds:net:127.0.0.1", "--output-dir", str(tmp_path),
+            "--width-mm", "110", "--height-mm", "100", "--calibration", "--resolution", "600",
+            "--card-driver", "overscan-end", "--card-detail", "--pilot-cards", "1"]
+    assert sane_client.main(args) == 1
+    assert "No feed started" in capsys.readouterr().err
+    lib.sane_start.assert_not_called()
+    lib.sane_epsonds_card_read_v1.assert_not_called()
+    lib.sane_close.assert_called_once()
+    lib.sane_exit.assert_called_once()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_repeated_side_or_changed_padding_preserves_both_blocks_without_reassignment(tmp_path, completed):
+    original, unrelated = _jpeg("red"), _jpeg("green")
+    payloads = [ctypes.create_string_buffer(data) for data in (original, unrelated)]
+    responses = iter([(sane_client.SANE_STATUS_EOF if completed else sane_client.SANE_STATUS_GOOD, 0),
+                      (sane_client.SANE_STATUS_GOOD, 1)])
+
+    def read(handle, output):
+        rc, index = next(responses)
+        chunk = output._obj
+        chunk.data = ctypes.addressof(payloads[index])
+        chunk.size = len(payloads[index].raw) - 1
+        chunk.back, chunk.jpeg, chunk.dummy = 0, 1, index
+        chunk.width = chunk.height = 64
+        return rc
+
+    lib = SimpleNamespace(sane_epsonds_card_read_v2=Mock(side_effect=read))
+    receipt = {"pages": [], "img_reader": "v2"}
+    with pytest.raises(RuntimeError, match="Unexpected page" if completed else "row padding"):
+        card_driver.receive_pair(lib, None, tmp_path, 600, receipt, 0, 0)
+    assert lib.sane_epsonds_card_read_v2.call_count == 2
+    assert (tmp_path / ("page_0001.jpg" if completed else "page_0001.part")).read_bytes() == original
+    assert (tmp_path / "unassigned.part").read_bytes() == unrelated
+    assert receipt["pages"][1] is None
 
 
 def test_private_short_load_keeps_completed_pages_without_restarting(loopback, tmp_path):
@@ -626,7 +861,7 @@ def test_private_short_load_keeps_completed_pages_without_restarting(loopback, t
 
 
 @pytest.mark.parametrize("count", [1, 10])
-def test_standard_wifi_calibration_caps_the_reader_and_cancels(tmp_path, monkeypatch, count):
+def test_standard_wifi_calibration_caps_the_reader_and_cancels(tmp_path, monkeypatch, count, sane_profile):
     class Reader:
         starts = 0
         cancelled = False
@@ -664,9 +899,7 @@ def test_standard_wifi_calibration_caps_the_reader_and_cancels(tmp_path, monkeyp
 
     reader = Reader()
     monkeypatch.setattr(sane_client, "_load_libsane", lambda: reader)
-    monkeypatch.setattr(sane_client, "_read_options", lambda *a: {})
-    monkeypatch.setattr(sane_client, "_set_option", lambda *a, **kw: {})
-    args = ["scan", "--device", "epsonds:net:127.0.0.1", "--output-dir", str(tmp_path)]
+    args = ["scan", "--confirm-loose", "--device", "epsonds:net:127.0.0.1", "--output-dir", str(tmp_path)]
     if count == 10:
         args += ["--calibration-cards", "10"]
         assert sane_client.main(args) == 1 and reader.starts == 0
@@ -716,3 +949,137 @@ def test_decode_checks_strides_and_truncation():
         card_driver._decode(data, 32, 33, True, 0)
     with pytest.raises(RuntimeError, match="page size"):
         card_driver._decode(data, card_driver.MAX_EDGE + 1, 32, True, 0)
+
+
+@pytest.mark.parametrize("progressive", [True, False])
+def test_single_jpeg_framing_skips_embedded_thumbnails_but_not_a_second_stream(progressive):
+    thumbnail = _jpeg("blue")
+    image = _jpeg("red", progressive=progressive)
+    # A length-delimited APP segment may contain a complete nested JPEG.
+    metadata = b"\xff\xef" + struct.pack(">H", len(thumbnail) + 2) + thumbnail
+    frame = image[:2] + metadata + image[2:]
+    assert frame.count(b"\xff\xd8") == frame.count(b"\xff\xd9") == 2
+    for valid in (frame, bytearray(frame + b"\0" * 124)):
+        assert card_driver._decode(valid, 64, 64, True, 0).getpixel((0, 0))[0] >= 250
+    for invalid in (frame + thumbnail, frame[:-2] + thumbnail, frame + b"\0\1\xff\xd9",
+                    frame[:-1], frame[:4] + b"\0\1" + frame[6:], frame[:4] + b"\xff\xff" + frame[6:]):
+        with pytest.raises(RuntimeError, match="JPEG"):
+            card_driver._decode(invalid, 64, 64, True, 0)
+
+
+def test_jpeg_framing_accepts_stuffed_bytes_restart_markers_and_marker_fill(monkeypatch):
+    # A framing-only fixture. Image decompression is a separate check.
+    framed = b"\xff\xd8\xff\xda\x00\x02\x03\xff\x00\xd9\xff\xd2\x04\xff\xff\xd9"
+    card_driver.check_jpeg_stream(framed)
+    with pytest.raises(RuntimeError, match="Incomplete JPEG"):
+        card_driver.check_jpeg_stream(framed[:-1])
+    monkeypatch.setattr(card_driver, "MAX_BYTES", len(framed))
+    with pytest.raises(RuntimeError, match="size"):
+        card_driver.check_jpeg_stream(framed + b"\0")
+
+
+@pytest.mark.parametrize("count", [1, 3, 4, 5, 10])
+def test_pilot_uses_one_fixed_transfer_and_never_requests_an_extra_page(loopback, tmp_path, count):
+    run, commands = loopback
+    pages = run(tmp_path, pilot_cards=count, speed=CAPTURE_FLAGS, quality=100, pairs=count + 1, idle=IDLE)
+    assert commands.count(b"TRDTx0000000") == 1 and commands.count(b"IMG x0000000") == 4 * count
+    parameters, = [c for c in commands if c.startswith(b"#ADFDPLX")]
+    assert parameters.startswith(b"#ADFDPLXOVSNPEDT#COLC024#FMTJPG #JPGd100")
+    assert b"#RSMd600" in parameters and b"#RSSd600" in parameters
+    assert not any(token in parameters for token in (b"FAST", b"SLOW", b"DFL", b"SKEW", b"CRP "))
+    report = json.loads((tmp_path / "sane.json").read_text())
+    assert report["verified_window_px"] == [1251, 0, 2592, 2362]
+    assert b"#ACQi0001251i0000000i0002592i0002362" in parameters
+    assert len(pages) == 2 * count and scanner_evidence.page_count(tmp_path) == 2 * count
+    for i, (page, receipt) in enumerate(zip(pages, report["pages"], strict=True)):
+        assert receipt["page"] == i + 1
+        assert receipt["side"] == ("front" if i % 2 == 0 else "back")
+        assert receipt["sha256"] == scanner_evidence.digest(page.with_suffix(".jpg"))
+        assert receipt["tiff_sha256"] == scanner_evidence.digest(page)
+    # The default simulator uses undersized 300 dpi payloads. Correct control flags
+    # cannot certify that these files contain the requested frame.
+    with pytest.raises(capture.CaptureError, match="disagrees"):
+        scanner_evidence.archive(tmp_path, tmp_path / "library", {"dpi": 600, "pilot_cards": count})
+
+
+@pytest.mark.parametrize("where", ["request", "readback"])
+def test_pilot_rejects_an_off_center_origin_before_transfer(loopback, tmp_path, where):
+    run, commands = loopback
+    if where == "request":
+        # A different bed width can move left even with the same 110 mm request.
+        options = {"area_width": b"d840"}
+    else:
+        options = {"readback": (b"#ADFDPLXOVSNPEDT#ACQi0001250d000i0002592i0002362"
+                                b"#COLC024#RSMd600#RSSd600#FMTJPG #JPGd100")}
+    with pytest.raises(capture.CaptureError, match="No feed started"):
+        run(tmp_path, pilot_cards=1, speed=CAPTURE_FLAGS, quality=100, idle=IDLE, **options)
+    assert commands.count(RESULT) == (1 if where == "request" else 2)
+    assert not any(c.startswith((b"TRDT", b"IMG ")) for c in commands)
+    assert not list(tmp_path.iterdir())
+
+
+def test_pilot_full_resolution_prefix_and_archive(loopback, tmp_path):
+    run, commands = loopback
+    folder = tmp_path / "transfer"
+    folder.mkdir()
+    frames = []
+    for face, tail in ((b"A", "backing"), (b"B", "white")):
+        data = _paper_end_jpeg(2592, 2362, 2146, tail)
+        for offset in range(0, len(data), 65536):
+            piece = data[offset:offset + 65536]
+            marker = b"#peni0002592i0002146" if offset + len(piece) == len(data) else b""
+            frames.append((b"#typIMG" + face + marker, piece))
+    run(folder, pilot_cards=1, speed=CAPTURE_FLAGS, quality=100, frames=frames, idle=IDLE)
+    assert commands.count(b"TRDTx0000000") == 1
+    transfer = scanner_evidence.archive(folder, tmp_path / "catalogue", {"dpi": 600, "pilot_cards": 1})
+    assert transfer.private and transfer.verified_transfer and transfer.dpi == 600
+    for path, height in zip(transfer.pages, (2362, 2146), strict=True):
+        with Image.open(path) as page, Image.open(path.with_suffix(".jpg")) as raw:
+            assert page.size == (2592, height) and raw.size == (2592, 2362)
+            assert page.tobytes() == raw.crop((0, 0, *page.size)).tobytes()
+    with pytest.raises(capture.CaptureError, match="Expected 6 pages"):
+        scanner_evidence.archive(folder, tmp_path / "missing", {"dpi": 600, "pilot_cards": 3})
+
+
+def test_jpeg_cut_short_is_kept_verbatim_without_a_second_start(loopback, tmp_path):
+    run, commands = loopback
+    chunk = b"\xff\xd8incomplete source"
+    with pytest.raises(capture.CaptureError, match="Incomplete JPEG"):
+        run(tmp_path, pilot_cards=1, speed=CAPTURE_FLAGS, quality=100, idle=IDLE,
+            frames=[(b"#typIMG" + b"A#peni0002592i0002146", chunk)])
+    assert (tmp_path / "page_0001.part").read_bytes() == chunk
+    assert not list(tmp_path.glob("*.tif"))
+    assert commands.count(b"TRDTx0000000") == 1
+
+
+@pytest.mark.parametrize("options", [
+    {"operator_confirmed": False}, {"resolution": 300}, {"duplex": False}, {"calibration": True},
+    {"driver_crop": True}, {"card_speed": "fast"}, {"pilot_cards": True}, {"pilot_cards": 20},
+    {"extra_options": ("--mode=Gray",)}, {"device": None}, {"scan_area_mm": None},
+])
+def test_invalid_pilot_never_looks_for_a_feeder(tmp_path, monkeypatch, options):
+    def forbidden(*a, **kw):
+        pytest.fail("Do not discover a scanner or issue a command.")
+    monkeypatch.setattr(capture, "find_scanner", forbidden)
+    monkeypatch.setattr(capture.subprocess, "run", forbidden)
+    params = {"pilot_cards": 1, "operator_confirmed": True, "resolution": 600, "device": "epsonds:net:127.0.0.1"}
+    with pytest.raises(capture.CaptureError):
+        capture.scan_pages(tmp_path, **(params | options))
+
+
+@pytest.mark.parametrize("tail", ["repeat", "flat_patch", "mirror_patch", "backing"])
+def test_obscured_parts_of_a_full_size_captured_tail_are_a_veto_only(tail):
+    width, height, end = 2592, 2362, 2146
+    encoded = _paper_end_jpeg(width, height, end, "repeat" if tail == "repeat" else "backing")
+    with Image.open(io.BytesIO(encoded)) as frame:
+        if tail == "flat_patch":
+            frame.paste((205, 205, 205), (320, end + 25, 332, end + 37))
+        elif tail == "mirror_patch":
+            patch = frame.crop((1485, end - 16, 1497, end))
+            frame.paste(patch.transpose(Image.Transpose.FLIP_LEFT_RIGHT), (1485, end + 85))
+        if tail.endswith("_patch"):
+            out = io.BytesIO()
+            frame.save(out, format="JPEG", quality=100, subsampling=1)
+            encoded = out.getvalue()
+    received = card_driver._decode(bytearray(encoded), width, end, True, 0, paper_window=(width, height))
+    assert received.height == (height if tail == "backing" else end)

@@ -130,18 +130,44 @@ def _scanner_edge(strip: np.ndarray, short: int, *, tilted: bool = False) -> Edg
     return _fit(np.where(strength.any(axis=1), at + (step + 1) / 2, np.nan), short, tilted=tilted)
 
 
-def backed_inset(pixels: np.ndarray, side: str) -> float | None:
-    """Confirm a paper edge independently of the print, allowing one missing feeder edge."""
+def _backed_edges(pixels: np.ndarray, extra: int = 0) -> dict[str, tuple[Edge, np.ndarray]]:
+    """Keep the scanlines beside each fit. Extra stock samples must not extend the edge search."""
     short = min(pixels.shape[:2])
     if short < MIN_SIDE:
+        return {}
+    depth = round(short * MAX_INSET) + 2
+    strips = _strips(pixels, depth + extra)
+    return {name: (edge, strip) for name, strip in zip(("left", "top", "right", "bottom"), strips, strict=True)
+            if (edge := _scanner_edge(strip[:, :depth], short)) is not None}
+
+
+def backed_inset(pixels: np.ndarray, side: str) -> float | None:
+    """Confirm a paper edge independently of the print, allowing one missing feeder edge."""
+    edges = _backed_edges(pixels)
+    if side not in edges or len(edges) < 3:
         return None
-    strips = _strips(pixels, round(short * MAX_INSET) + 2)
-    edges = {name: _scanner_edge(strip, short)
-             for name, strip in zip(("left", "top", "right", "bottom"), strips, strict=True)}
-    edge = edges[side]
-    if edge is None or min(edge.start, edge.end) < 2 or sum(e is not None for e in edges.values()) < 3:
+    edge, _ = edges[side]
+    if min(edge.start, edge.end) < 2:
         return None
     return edge.at(.5)
+
+
+def paper_bands(pixels: np.ndarray, width: int) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Paired exterior and stock samples along each independently located paper edge."""
+    bands = {}
+    along = np.linspace(.08, .92, SAMPLES, endpoint=False)
+    # Leave the same tolerance as the line fit for interpolated transition pixels.
+    start = max(1, round(min(pixels.shape[:2]) * .002))
+    if width <= start:
+        return {}
+    offsets = np.arange(start, width)
+    for name, (edge, strip) in _backed_edges(pixels, width).items():
+        if min(edge.start, edge.end) < 2:
+            continue
+        at = np.rint(edge.at(along)).astype(int)[:, None] + offsets
+        if at.max() < strip.shape[1]:
+            bands[name] = strip[:, 0], strip[np.arange(SAMPLES)[:, None], at]
+    return bands
 
 
 @dataclass(frozen=True)

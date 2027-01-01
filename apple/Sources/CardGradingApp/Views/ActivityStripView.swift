@@ -15,8 +15,16 @@ struct ActivityStripView: View {
             // A paused queue stays in Tools and the menu bar. A running job or failure takes priority here.
             let rows = [store.scannerRow, store.labelAndScoreRow(at: context.date, includePaused: false)]
                 .compactMap { $0 }
-            if !rows.isEmpty {
+            let showCheck = store.needsFeederCheck && store.selectedTab != .scan
+            if !rows.isEmpty || showCheck {
                 VStack(spacing: 8) {
+                    if showCheck {
+                        Button { store.selectedTab = .scan } label: {
+                            Label("Scan status uncertain. Check jobs and saved scans.", systemImage: "exclamationmark.triangle")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.tonal)
+                    }
                     ForEach(rows, id: \.lane) { row in
                         ActivityRowView(row: row, openCard: openCard)
                     }
@@ -94,7 +102,7 @@ struct ActivityRowView: View {
         guard row.lane == .scan else { return row.lane.title }
         switch store.jobs.scan?.kind {
         case "upload": return "Photo upload"
-        case "import": return "Folder import"
+        case "import": return store.jobs.scan?.recoveryID == nil ? "Folder import" : "Saved scans"
         default: return row.lane.title
         }
     }
@@ -234,7 +242,7 @@ struct ActivityRowView: View {
                 switch action {
                 case .stop:
                     Button("Stop") {
-                        Task { await store.cancelJob(in: row.lane) }
+                        Task { await store.cancelJob(in: row.lane, signature: row.signature) }
                     }
                     .buttonStyle(.tonal)
                 case .checkNow:

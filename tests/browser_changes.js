@@ -1,6 +1,6 @@
 // Loaded by scripts/app_screens.py only for a newly made, disposable demo.
 // Drive the shipped controls and HTTP server, including the conflict and Undo paths.
-async function checkLibraryChanges(expectedLibrary) {
+async function checkLibraryChanges(expectedLibrary, repeatedSample) {
   function check(ok, message) {
     if (!ok) throw Error(message);
   }
@@ -185,11 +185,69 @@ async function checkLibraryChanges(expectedLibrary) {
   await step("Finish cleanup", () => !cleanupDialog.open && !cleanup().active);
   check(versions() === original && cleanup().total === 2, "Cleanup changed skipped cards");
 
+  // Hold decoding even with a warm cache. Neither a shortcut nor the editor may
+  // approve a disputed pair until both current photos have actually decoded.
+  const decode = HTMLImageElement.prototype.decode, request = window.fetch;
+  const approvals = [];
+  let release;
+  const pendingFaces = new Promise(resolve => { release = resolve; });
+  try {
+    HTMLImageElement.prototype.decode = async function() {
+      await decode.call(this);
+      if (this.closest(".identity-photos")) await pendingFaces;
+    };
+    window.fetch = (url, options) => {
+      if (url !== "/api/identities/decide") return request(url, options);
+      approvals.push(JSON.parse(options.body));
+      return Promise.resolve(new Response(JSON.stringify({error:"Test only"}), {status:409}));
+    };
+    await openIdentities("active", pair);
+    const agreed = identityDialog.querySelector(".identity-pair input");
+    const faces = [...identityDialog.querySelectorAll(".identity-face img")];
+    check(idReview.data?.card_id === pair && agreed && faces.length === 2, "Missing disputed identity");
+    await Promise.all(faces.map(image => decode.call(image)));
+    const press = () => identityDialog.dispatchEvent(new KeyboardEvent("keydown",{key:"1",bubbles:true}));
+    agreed.click();
+    press();
+    await identityDecision("confirm",card(pair));
+    check(agreed.disabled && !agreed.checked && !approvals.length, "Approved undecoded faces");
+    release();
+    await until(() => !agreed.disabled, "Decoded identity never became reviewable");
+    agreed.click();
+    check(agreed.checked, "Physical pair check stayed unavailable");
+    const replacement = faces[1].cloneNode();
+    faces[1].replaceWith(replacement);
+    press();
+    await identityDecision("confirm",card(pair));
+    check(!approvals.length && agreed.disabled && !agreed.checked, "Approved a replacement image");
+    await showIdentity(pair);
+    const current = identityDialog.querySelector(".identity-pair input");
+    await until(() => current && !current.disabled, "Could not recheck the current pair");
+    current.click();
+    await identityDecision("confirm",card(pair));
+    check(approvals.length === 1 && approvals[0].checked_pair === true && approvals[0].card_id === pair &&
+      current.disabled && !current.checked, "Missing identity approval or stale approval after a conflict");
+  } finally {
+    release();
+    HTMLImageElement.prototype.decode = decode;
+    window.fetch = request;
+    if (identityDialog.open) $("identity-close").click();
+  }
+
   showTab("cards");
+  openDetail("demo-0001", ["demo-0001"]);
+  click("#review-summary", "Why?");
+  check($("grade-details").open && document.querySelectorAll("#grade-review .grade-factor").length === 2 &&
+    [...document.querySelectorAll("#grade-review .grade-cap")].every(el => el.textContent === "Paused"),
+    "Missing grade evidence or an unverified limit on an unmeasured scan");
+  $("close").click();
   openDetail(pair, [pair]);
   click("#review-summary", "Why?");
   check($("grade-details").open && $("ai-panel").hidden, "A flagged pair invited grading");
-  check(document.querySelectorAll("#grade-review .grade-factor").length === 2, "Missing grade evidence");
+  check(current().grade_review.action === "verify" && current().grade_review.ai_paused === true &&
+    current().grade_review.explanation.factors.length === 0 && !$("grade-review").querySelector(".grade-factor") &&
+    !$("grade-review").querySelector(".grade-binding") && $("grade-review").innerText.includes("physical card"),
+    "An unverified pair suggested a grade or omitted the physical comparison");
   click("#grade-review", "Check pair");
   await until(() => repairDialog.open && $("repair-body").innerText.includes(pair), "Wrong pair in scan repair");
   $("repair-close").click();
@@ -364,21 +422,96 @@ async function checkLibraryChanges(expectedLibrary) {
   openInbox("review",load().id,"duplicate");
   const comparing = () => !reviewFlow.busy && reviewFlow.focus === neighbor && card(neighbor).same_as === id;
   check(comparing(), "Expected a duplicate in this import");
-  const prior = versions(), value = load().value, added = load().added;
+  const checkBoth = async (host, selector, action, title, conflict = false) => {
+    const button = () => [...document.querySelectorAll(action + " button")].find(b => b.textContent === title);
+    const loaded = async side => {
+      click(host,side);
+      const pictures = [...document.querySelectorAll(host + " " + selector)];
+      check(pictures.length === 2, "Expected both " + side + " images");
+      await Promise.all(pictures.map(image => image.decode()));
+      check(pictures.every(image => image.isConnected && image.naturalWidth && image.naturalHeight),
+        "Both original faces must finish loading");
+    };
+    check(button()?.disabled,"Confirmation appeared before checking the two faces");
+    await loaded("Front");
+    check(button()?.disabled,"Fronts alone enabled a physical confirmation");
+    await loaded("Back");
+    if (conflict) {
+      await until(() => $(host.slice(1)).innerText.includes("Printed details disagree"),
+        "Two different designs with the same name were treated as one copy");
+      check(button()?.disabled, "A print conflict still permitted linking");
+      return;
+    }
+    await until(() => button() && !button().disabled, "Both faces did not unlock " + title);
+  };
+  const inboxFaces = () => checkBoth("#inbox-body",".copy-pair img","#inbox-actions","Same card");
+  const checkRepeatKey = button => {
+    const key = (key,repeat) => button.dispatchEvent(new KeyboardEvent("keydown",
+      {bubbles:true,cancelable:true,key,repeat}));
+    check(!key("Enter",true) && !key(" ",true) && key("Enter",false) && key("Tab",true),
+      "A held key could confirm a physical match, or a normal key was blocked");
+  };
+  const different = versions(), initialValue = load().value, initialCount = load().added;
   click("#inbox-body","Back");
   check($("inbox-body").querySelector(".change-tabs button:last-child").getAttribute("aria-pressed") === "true",
     "Unable to compare backs");
+  openInbox("review",load().id,"duplicate");
+  await checkBoth("#inbox-body",".copy-pair img","#inbox-actions","Same card",true);
+  click("#inbox-actions","Separate copy");
+  await until(() => !reviewFlow.busy && card(neighbor).duplicate === "copy" && !reviewFlow.focus &&
+    load().added === initialCount, "A rejected link lost one of the distinct copies");
+  click("#inbox-note","Undo");
+  await until(() => comparing() && versions() === different && load().value === initialValue,
+    "Undo did not restore the conflicting pair");
+  inboxDialog.close();
+  await api("/api/activity/undo",{id:setup.activity_id});
+  await refresh();
+  check(!card(neighbor).same_as && card(neighbor).card_number === "2", "Could not restore the different design");
+
+  // Re-import both originals together. Repeated files do not decide a physical match.
+  const batch = "repeat";
+  const upload = await api("/api/import",{batch,folder:repeatedSample,library_key:state.home.source.key});
+  trackJob(upload);
+  await until(() => state.cards.length === 7 && !busy("scan"), "The sample replay did not finish");
+  const repeat = state.cards.find(c=>c.batch===batch)?.card_id;
+  check(repeat && !ids.includes(repeat), "Repeat upload lost its independent position");
+  const entry = () => home().loads.find(item=>item.card_ids.includes(repeat));
+  await openIdentities("active",repeat);
+  await until(() => idReview.data?.card_id === repeat && identityDialog.open, "Repeat missing from Identify cards");
+  const replayFaces = [...identityDialog.querySelectorAll(".identity-face img")];
+  check(replayFaces.length === 2,"Repeat lost a face");
+  await Promise.all(replayFaces.map(img => img.decode()));
+  if (idReview.data.check_pair) {
+    const agree = identityDialog.querySelector(".identity-pair input");
+    check(agree && !agree.checked && !agree.disabled, "Missing physical pair review");
+    agree.click();
+  }
+  await identityDecision("confirm",card(id));
+  if (identityDialog.open) $("identity-close").click();
+  await refresh();
+  openInbox("review",entry().id,"duplicate");
+  const reviewing = () => !reviewFlow.busy && reviewFlow.focus === repeat && card(repeat).same_as === id;
+  check(reviewing(), "Expected a separate comparison for the repeated faces");
+  const prior = versions(), value = entry().value, added = entry().added;
   for (const link of [false,true]) {
+    if (link) await inboxFaces();
     click("#inbox-actions", link ? "Same card" : "Separate copy");
-    if (link) click("#inbox-actions","Confirm rescan");
-    await until(() => !reviewFlow.busy && card(neighbor).duplicate === (link ? "rescan" : "copy") &&
-      !reviewFlow.focus && load().added === added - Number(link), "Wrong copy decision or receipt");
     if (link) {
-      await showPair(card(neighbor), null, "back");
+      checkRepeatKey($("inbox-actions").querySelector(".primary"));
+      click("#inbox-actions","Confirm rescan");
+    }
+    await until(() => !reviewFlow.busy && card(repeat).duplicate === (link ? "rescan" : "copy") &&
+      !reviewFlow.focus && entry().added === added - Number(link), "Wrong copy decision or receipt");
+    if (link) {
+      await showPair(card(repeat), null, "back");
       const table = () => $("center-content").querySelector(".scan-readings");
       await until(() => table()?.querySelectorAll("td").length === 8 &&
         !table().innerText.includes("…"), "Missing per-scan corner checks");
-      check($("center-tabs").hidden && $("center-content").querySelector(".saved-pair").innerText.includes("Saved result") &&
+      const savedPair = $("center-content").querySelector(".saved-pair").innerText;
+      check($("center-tabs").hidden &&
+        card(id).measurement_hold === "yes" && card(repeat).measurement_hold === "yes" &&
+        savedPair.includes("Previous measurement · Measure again from saved scans") &&
+        !savedPair.includes("Saved result") &&
         [...$("center-content").querySelectorAll(".match-art img")].every(img => img.alt.includes("back")) &&
         !table().innerText.includes("Retry"), "Comparison switched face, misplaced saved results or lost a reading");
       table().querySelector("button").click();
@@ -388,7 +521,7 @@ async function checkLibraryChanges(expectedLibrary) {
       $("center-close").click();
     }
     click("#inbox-note", "Undo");
-    await until(() => comparing() && versions() === prior && load().value === value && load().added === added,
+    await until(() => reviewing() && versions() === prior && entry().value === value && entry().added === added,
       "Undo did not recover the comparison and value");
   }
   // A third possible original needs an explicit match. Keep the comparison
@@ -396,23 +529,40 @@ async function checkLibraryChanges(expectedLibrary) {
   const third = await api("/api/card/demo-0003", {_version:card("demo-0003").edit_version,
     player:card(id).player,card_number:card(id).card_number});
   await refresh();
+  await inboxFaces();
   click("#inbox-actions","Same card");
   click("#inbox-actions","Confirm rescan");
-  const held = () => load().matches === 1 && home().inbox.items.some(i => i.kind === "match" && i.card_id === neighbor);
+  const held = () => entry().matches === 1 && home().inbox.items.some(i => i.kind === "match" && i.card_id === repeat);
   await until(() => !reviewFlow.busy && held(), "Several originals were linked without review");
   const pending = state.activity.items[0].id;
-  openInbox("review",load().id,"match");
+  openInbox("review",entry().id,"match");
   click("#inbox-actions","Compare scans");
-  await loseRefresh(reviewFlow, "/api/rescans/match", () => click("#center-content","Confirm same copy"),
-    () => load().linked === 1 && !load().matches && card(neighbor).same_as === id);
+  const picker = $("center-content").querySelector('select[aria-label="Original copy"]');
+  check(picker && picker.value === "" && [...picker.options].some(o => o.value === id),
+    "A different physical copy was preselected");
+  picker.value = id;
+  await picker.onchange();
+  await checkBoth("#center-content",".match-art img","#center-content","Confirm same copy");
+  const accept = [...$("center-content").querySelectorAll("button")].find(b=>b.textContent === "Confirm same copy");
+  half(accept,1);
+  half(accept,2);
+  await new Promise(resolve=>setTimeout(resolve,60));
+  check(centerDialog.open && !accept.disabled && accept.textContent === "Confirm rescan", "Double click linked two copies");
+  checkRepeatKey(accept);
+  check($("center-content").innerText.includes(repeat + " and " + id) && held(), "Pair was not named before linking");
+  await loseRefresh(reviewFlow, "/api/rescans/match", () => click("#center-content","Confirm rescan"),
+    () => entry().linked === 1 && !entry().matches && card(repeat).same_as === id);
   click("#inbox-note","Undo");
-  await until(() => !reviewFlow.busy && held() && reviewFlow.focus === neighbor, "Lost the pending comparison");
+  await until(() => !reviewFlow.busy && held() && reviewFlow.focus === repeat, "Lost the pending comparison");
   inboxDialog.close();
   await api("/api/activity/undo",{id:pending});
   await api("/api/activity/undo",{id:third.activity_id});
-  await api("/api/activity/undo",{id:setup.activity_id});
   await refresh();
-  check(!card(neighbor).same_as && card(neighbor).card_number === "2", "Could not restore the demo");
+  check(card(repeat).same_as === id && !card(repeat).duplicate && !awaitingMatch(card(repeat)), "The repeat remained linked");
+  await confirmCards("/api/cards/delete",freezeCards([repeat]),[repeat]);
+  await refresh();
+  check(state.cards.length === 6 && !card(repeat) && !card(neighbor).same_as &&
+    card(neighbor).card_number === "2" && card("demo-0003").card_number === "3", "Could not restore the demo");
 
   // Move a real selection, then walk a filtered list. The neighboring scans never change.
   openStorage("card",{cid:id});

@@ -20,7 +20,8 @@ from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
 
-from card_grading.centering import measure_centering, scan_start
+from card_grading import condition
+from card_grading.centering import Centering, measure_centering, scan_start_candidates
 
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
 CENTERING_COLUMNS = ["centering_left_right", "centering_top_bottom", "centering_worst"]
@@ -32,12 +33,22 @@ def find_images(folder: Path, pattern: str = "*") -> list[Path]:
                   if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES)
 
 
+def front_measurement(image: Image.Image, candidates: tuple[str, ...]) -> Centering | None:
+    """Use a ratio only when plausible feed directions agree on the print landmarks."""
+    if len(candidates) < 2:
+        return measure_centering(image, candidates[0] if candidates else "")
+    measured, _, check = condition.resolve_tied_front(image, candidates, include_review=True)
+    if measured is None or measured.landmark_conflict or (check and check.get("conflict")):
+        return None
+    return measured
+
+
 def centering_row(path: Path, cut_off: bool = False) -> dict:
     """The centring columns of the image of a front. ``cut_off`` says that its scan may not show the
     edge that went into the scanner first (see ``centering.scan_start``)."""
     try:
         with Image.open(path) as image:
-            centering = measure_centering(image, scan_start(image) if cut_off else "")
+            centering = front_measurement(image, scan_start_candidates(image) if cut_off else ())
     except (UnidentifiedImageError, OSError):
         centering = None
     if centering is None:

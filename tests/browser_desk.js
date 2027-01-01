@@ -134,9 +134,22 @@ async function checkGradingDesk(expectedLibrary) {
 
   // A saved limit can come from another scan or the opposite face.
   const c = current();
-  renderCardReview({...c, grade_review:{...c.grade_review, action:"inspect",
-    explanation:{factors:[{area:"corners", side:"back", binding:true, limit:8}]}}});
+  const limit = {action:"inspect", explanation:{factors:[{area:"corners", side:"back", binding:true, limit:8}]}};
+  // Simulate a stale limit on hold and a separate, current review. The demo
+  // drawings have no guaranteed paper evidence. Never lift their saved hold.
+  renderCardReview({...c, grade_review:{...c.grade_review, ...limit, ai_paused:true}});
   $("panel-inspect").click();
+  check(!$("condition-overview").querySelector('[data-area="corners"] .sets-limit'),
+    "A paused grade still shows a binding corner");
+  $("condition-overview").querySelector('[data-area="corners"]').click();
+  await until(() => activeEvidence?.report, "Did not open the active side during a grade hold");
+  check(activeEvidence.side === "front" && activeEvidence.category === "corners" &&
+    $("face-front").getAttribute("aria-pressed") === "true", "A stale limit redirected a held inspection");
+  $("stage-card").click();
+  renderCardReview({card_id:c.card_id, front_file:c.front_file, back_file:c.back_file,
+    grade_review:{...limit, ai_paused:false}});
+  check($("condition-overview").querySelector('[data-area="corners"] .sets-limit')?.textContent.includes("Back"),
+    "A current back limit lost its face");
   $("condition-overview").querySelector('[data-area="corners"]').click();
   await until(() => activeEvidence?.report, "Did not load evidence for the limiting corner");
   check(activeEvidence.side === "back" && activeEvidence.category === "corners" &&

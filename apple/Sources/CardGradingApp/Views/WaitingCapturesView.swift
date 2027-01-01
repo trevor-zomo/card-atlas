@@ -61,7 +61,10 @@ struct WaitingCapturesView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { choice in
-            Text("\(choice.destination.label)\nBox \(choice.capture.batch). This capture will leave the device after the library accepts it.")
+            let handling = choice.capture.protectedCards == true
+                ? "Protected images. Automatic grading stays paused."
+                : "No protection mark is saved. If any image shows plastic or you’re unsure, cancel and add it separately as protected."
+            Text("\(choice.destination.label)\nBox \(choice.capture.batch). \(handling) This capture will leave the device after the library accepts it.")
         }
         #if os(macOS)
         .frame(minWidth: 520, idealWidth: 640, minHeight: 460, idealHeight: 620)
@@ -103,6 +106,7 @@ struct WaitingCapturesView: View {
         let facts = [
             "\(cards) \(cards == 1 ? "card" : "cards")",
             capture.singleSided ? "fronts only" : nil,
+            capture.protectedCards == true ? "protected · grading paused" : "no protection mark",
             capture.rescanTarget.map { "Rescan for \($0.cardID)" } ?? (capture.secondLook ? "second look" : nil),
             ByteCountFormatter.string(fromByteCount: Int64(capture.bytes), countStyle: .file),
         ].compactMap { $0 }.joined(separator: " \u{00b7} ")

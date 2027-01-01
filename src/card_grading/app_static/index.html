@@ -52,6 +52,20 @@
     <button type="button" id="later">Cancel</button>
   </form>
 </dialog>
+<dialog id="feed-dialog" class="review-dialog" aria-labelledby="feed-title" aria-describedby="feed-settings feed-safety feed-stop">
+  <div class="review-dialog-head">
+    <h2 id="feed-title">Check this pass</h2>
+    <button type="button" id="feed-cancel" autofocus>Cancel</button>
+  </div>
+  <div id="feed-settings"></div>
+  <p id="feed-safety">Use Photos or Folder for protected, valuable, graded, damaged, thick or coated cards and unknown stock. Never feed plastic, sleeves, top loaders, holders, slabs or thick stacks.</p>
+  <p id="feed-stop"><strong>Stop immediately</strong> for jams, bends, resistance, misfeeds, double feeds, damage, a wrong count or lost connection. Do not reload. Check saved originals for missing cards. No automatic retry. Confirm every pass.</p>
+  <label class="check">
+    <input type="checkbox" id="feed-check" autocomplete="off">
+    <span><strong id="feed-load"></strong> Every card is inexpensive, flat, undamaged, loose and made of plain, uncoated paper.</span>
+  </label>
+  <button type="button" class="primary big wide" id="feed-start" disabled>Confirm and scan</button>
+</dialog>
 <header id="top">
   <div class="brand">
     <div class="brand-mark" aria-hidden="true">
@@ -77,6 +91,11 @@
     <span id="connection-status" role="status"></span>
     <button id="open-new-library" type="button" class="small" hidden>Open new library in another tab</button>
     <button id="reconnect" type="button" class="small">Retry</button>
+  </div>
+  <div id="feed-recovery" hidden>
+    <span id="feed-result" role="alert"></span>
+    <button id="feed-inspect" class="small" type="button">Check jobs and saved pages</button>
+    <button id="feed-ack" class="small" type="button" hidden disabled>I checked the tray and saved pages</button>
   </div>
   <section id="activity" aria-live="polite"></section>
 
@@ -159,26 +178,45 @@
             </div>
             <div id="photo-list"></div>
             <div id="photo-checks" role="status" hidden></div>
-            <div class="photo-actions">
-              <button type="button" id="more-photos">Add more photos</button>
-              <button class="primary big" type="button" id="upload">Add to library</button>
-            </div>
           </div>
         </div>
 
         <div id="from-feeder" hidden>
           <div class="feed-guide">
             <svg viewBox="0 0 144 98" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="2" aria-hidden="true">
-              <path d="M25 67V37h12v30m70 0V37h12v30" fill="var(--panel)"/>
-              <rect x="42" y="4" width="60" height="84" rx="2" fill="var(--panel)"/>
-              <path d="M48 11h48v52H48z" fill="var(--accent-soft)"/>
-              <path d="M72 21v31m-11-11 11 11 11-11" stroke-width="4"/>
-              <path d="M16 66h112v26H16z" fill="var(--panel)"/>
-              <path d="M24 74h96m-96 9h7m5 0h3"/>
+              <g transform="rotate(-9 59 48)">
+                <rect x="29" y="6" width="60" height="84" rx="3" fill="var(--panel)"/>
+                <path d="M36 13h46v51H36z" fill="var(--accent-soft)"/>
+                <path d="M36 73h35m-35 8h20" stroke-linecap="round"/>
+              </g>
+              <circle cx="94" cy="57" r="26" fill="var(--panel)" stroke-width="3"/>
+              <path d="M82 57l8 8 16-17m7 28 15 15" stroke-linecap="round" stroke-width="5"/>
             </svg>
-            <div><h3>Short edge first</h3>
-              <p>Start with standard cards vertical. Let the guides just touch the stack. Both sides are scanned unless you select Fronts only.</p>
+            <div><h3>Check before loading</h3>
+              <p>Use only inexpensive, flat, undamaged loose cards of plain, uncoated paper. For thick, glossy, valuable or protected cards, use Photos or Folder. Keep all plastic out of the feeder.</p>
             </div>
+          </div>
+          <div class="seg" id="feed-modes" role="group" aria-label="Feeder mode" hidden>
+            <button type="button" id="feed-standard" aria-pressed="true">Standard</button>
+            <button type="button" id="feed-pilot" aria-pressed="false">FF-680W pilot</button>
+          </div>
+          <div id="pilot-options" hidden>
+            <div>
+              <label for="pilot-device">Epson FF-680W</label>
+              <select id="pilot-device" autocomplete="off"><option value="">Choose a scanner</option></select>
+            </div>
+            <div>
+              <label for="pilot-cards">Cards loaded</label>
+              <select id="pilot-cards" autocomplete="off">
+                <option value="1">1 card</option>
+                <option value="3">3 cards</option>
+                <option value="4">4 cards</option>
+                <option value="5">5 cards</option>
+                <option value="10">10 cards</option>
+              </select>
+              <span id="pilot-single" hidden>1 card</span>
+            </div>
+            <p id="pilot-hint">Check the paper stock and count before loading. A clean single-card pass does not make a stack safe. A second look takes one card.</p>
           </div>
           <div class="scanner-status">
             <div id="scanmode" class="modebar"></div>
@@ -188,29 +226,49 @@
           <details class="more" id="scanoptions">
             <summary>Scanner settings</summary>
             <label for="device">Scanner</label>
-            <select id="device"><option value="">Auto (first Epson card scanner)</option></select>
+            <select id="device" autocomplete="off"><option value="">Choose a scanner</option></select>
             <label for="resolution">Resolution</label>
             <select id="resolution"><option value="300">300 dpi (faster, less corner detail)</option><option value="600">600 dpi (finer detail, slower)</option></select>
-            <label class="check"><input type="checkbox" id="fullarea"> Full scan area for sleeved or tall cards</label>
-            <label class="check"><input type="checkbox" id="flip"> Flip upside-down fronts before identification</label>
+            <label class="check"><input type="checkbox" id="fullarea"> Full scan area for tall cards</label>
           </details>
+          <label class="check"><input type="checkbox" id="flip"> Flip upside-down fronts before identification</label>
         </div>
 
         <div id="from-folder" hidden>
           <label for="folder">Folder path on the computer running CardAtlas</label>
           <input type="text" id="folder" placeholder="~/Pictures/FastFoto" aria-describedby="folder-help" autocomplete="off" spellcheck="false">
+          <button type="button" id="clear-folder" class="small" hidden>Clear folder selection</button>
           <p id="folder-help">Use Photos for files on this device. For a folder, pair scans as card.jpg and card_b.jpg or alternate fronts and backs in filename order.</p>
         </div>
-        <div id="scan-flags" hidden>
-          <label class="check"><input type="checkbox" id="single"> Fronts only</label>
-          <label class="check"><input type="checkbox" id="second"> <span>Second look for cards already in the library<small>Rotate the stack 180° on the table and keep the same face up.</small></span></label>
+        <fieldset id="protected-choice" hidden>
+          <legend>What’s in these images?</legend>
+          <label class="check">
+            <input type="radio" name="image-cover" id="loose-input" autocomplete="off">
+            <span>Loose paper only<small>Every card is out of its sleeve or holder.</small></span>
+          </label>
+          <label class="check">
+            <input type="radio" name="image-cover" id="protected-input" autocomplete="off">
+            <span>Protected or unsure<small>Keep the originals for identification and prices. Grading stays paused.</small></span>
+          </label>
+          <small>Import loose and protected cards separately. Keep all covers out of the feeder.</small>
+        </fieldset>
+        <p id="protection-conflict" role="alert" hidden>Protected images can’t be used for a second look. Cancel the rescan or turn off Second look to import these images separately.</p>
+        <div class="photo-actions" id="photo-actions" hidden>
+          <button type="button" id="more-photos">Add more photos</button>
+          <button class="primary big" type="button" id="upload">Add to library</button>
         </div>
-        <button type="button" class="primary big wide" id="scan" hidden>Scan feeder</button>
+        <div id="scan-flags" hidden>
+          <label class="check" id="single-choice"><input type="checkbox" id="single"> Fronts only</label>
+          <label class="check"><input type="checkbox" id="second"> <span>Second look for cards already in the library<small id="second-hint">Include both sides and keep all four edges in view.</small></span></label>
+        </div>
+        <p id="feed-blocked" role="status" hidden></p>
+        <button type="button" class="primary big wide" id="scan" hidden>Review feeder pass</button>
         <button type="button" class="primary big wide" id="import" hidden>Import folder</button>
         <div id="add-error" class="field-error" role="alert" hidden></div>
         <p id="scanhint" role="status" hidden></p>
         <div class="after-add">
-          <label class="check"><input type="checkbox" id="auto"> <span>Automatically identify and grade cards<small id="auto-help"></small></span></label>
+          <label class="check" id="auto-option"><input type="checkbox" id="auto"> <span><span id="auto-label">Automatically identify and grade cards</span><small id="auto-help"></small></span></label>
+          <p id="manual-reader" hidden></p>
           <div class="readerline" id="readerline" hidden>
             <span class="dot" id="readerdot"></span>
             <span class="text" id="readertext"></span>
@@ -223,18 +281,23 @@
 
       <details class="panel" id="calibration">
         <summary><strong>Scanner calibration</strong><span>1 or 10 cards · Duplex</span></summary>
-        <p class="cal-intro">Compare feed directions and check the room around each card. Test scans stay outside the catalogue.</p>
+        <p class="cal-intro">Use only inexpensive, flat, undamaged loose cards of plain, uncoated paper. Keep all plastic, protected cards and valuables out of the feeder. Test scans stay outside the catalogue.</p>
         <div class="cal-setup">
           <div>
             <label for="cal-device">Scanner</label>
             <div class="cal-inline">
-              <select id="cal-device" disabled><option value="">Looking for scanners…</option></select>
+              <select id="cal-device" autocomplete="off" disabled><option value="">Select Refresh to find scanners</option></select>
               <button class="small" id="cal-refresh" type="button">Refresh</button>
             </div>
           </div>
           <div><label for="cal-session">Calibration session</label><select id="cal-session"><option value="new">New test card</option></select></div>
         </div>
         <div id="cal-error" class="notice warn" role="alert" hidden></div>
+        <details id="cal-unfinished" class="notice warn" hidden>
+          <summary id="cal-unfinished-title"></summary>
+          <p>Check the tray and these folders in the original library before another pass. Incomplete transfers stay out of calibration results. Do not feed the same load again.</p>
+          <div id="cal-unfinished-files"></div>
+        </details>
         <div id="cal-controls" hidden>
           <div class="cal-setup">
             <div>
@@ -300,18 +363,25 @@
               <text id="cal-last" x="47" y="62">B</text>
             </svg>
             <div><strong id="cal-choice"></strong><div id="cal-guide"></div></div>
-            <button type="button" class="primary" disabled id="cal-start">Scan one test card</button>
+            <button type="button" class="primary" disabled id="cal-start">Review one-card pass</button>
           </div>
           <p class="hint" id="cal-hint">Run each pass when ready. Full area tests are optional and use more disk space.</p>
+          <a href="/#scan" id="cal-review-draft" hidden>Review your selection in Add cards</a>
           <div id="cal-verdict" role="status"></div>
           <div id="cal-report"></div>
         </div>
       </details>
 
       <section class="panel" id="failedscans" hidden>
-        <div class="head"><h2>Saved scans waiting to retry</h2><span class="grow" id="failedcount"></span></div>
-        <p>These pages were scanned earlier but could not be added at the time. Retry them here without feeding the cards again.</p>
+        <div class="head"><h2>Saved scans</h2><span class="grow" id="failedcount"></span></div>
+        <p>Don’t feed these cards again. <span id="failed-import-help">Retry complete loads from the saved files. If any image shows a sleeve or holder, choose Protected or unsure to pause grading for that load.</span></p>
         <div id="failedlist"></div>
+      </section>
+
+      <section class="panel" id="retainedscans" hidden>
+        <div class="head"><h2>Set aside</h2><span class="grow">Saved in originals</span></div>
+        <p>Restore a load to Saved scans to check it before import. The scanner stays idle.</p>
+        <div id="retainedlist"></div>
       </section>
 
       <section class="panel" id="lastload" hidden>
@@ -330,8 +400,8 @@
 
       <details class="panel scan-list" id="closer" hidden>
         <summary>Closer look <span id="closercount"></span></summary>
-        <p>Rotate each card 180° on the table, keeping the same face up. After a vertical pass, the other short edge goes in first. After a sideways pass, the other long edge goes in first. Your usual settings stay in place for the next stack.</p>
-        <button id="closerscan" class="primary" type="button">Rescan at 600 dpi</button>
+        <p id="closer-guide">Capture both sides with all four edges visible. Use Photos or Folder for protected or valuable cards.</p>
+        <button id="closerscan" class="primary" type="button">Review 600 dpi rescan</button>
         <div id="closerlist"></div>
       </details>
 
@@ -393,6 +463,7 @@
             <option value="unidentified">Not identified</option>
             <option value="missingback">No back scan</option>
             <option value="notmeasured">Not measured</option>
+            <option value="protected">Protected cards</option>
             <option value="rescans">Rescans (hidden elsewhere)</option>
           </optgroup>
         </select>
@@ -401,6 +472,7 @@
           <option value="storage" id="storage-sort" hidden>Storage order</option>
           <option value="newest">Newest stack first</option>
           <option value="value">Value, highest first</option>
+          <option value="raw">Raw price, highest first</option>
           <option value="psa10">Gain from grading, highest first</option>
           <option value="net">Expected net, highest first</option>
           <option value="player">Player</option>
@@ -478,7 +550,7 @@
           </div>
           <button class="primary" id="process">Run all steps</button>
         </div>
-        <label class="check"><input type="checkbox" id="auto2"> Automatically identify and grade new cards in all boxes</label>
+        <label class="check" id="auto-option-tools"><input type="checkbox" id="auto2"> Automatically identify and grade new cards in all boxes</label>
         <div class="older-scans" id="stalenote" hidden>
           <span id="staletext"></span>
           <button id="remeasureall" type="button">Preview changes</button>
@@ -504,6 +576,7 @@
               <div class="pstat" id="pstat-read"></div>
             </div>
             <div class="pact">
+              <button id="review-on-mac" type="button" hidden>Identify cards</button>
               <button id="identify" type="button">Read waiting cards</button>
               <button class="small ghost" id="identifyall" type="button">Read all again</button>
             </div>
@@ -529,7 +602,7 @@
             </div>
             <div class="pact">
               <button id="aigrade" type="button">Grade waiting cards</button>
-              <button class="small ghost" id="aigradeall" type="button">Grade all again</button>
+              <button class="small ghost" id="aigradeall" type="button">Grade eligible cards again</button>
             </div>
           </li>
         </ol>
@@ -585,7 +658,7 @@
           <details class="more">
             <summary>Import a SportsCardsPro / PriceCharting CSV</summary>
             <p id="pricedbinfo"></p>
-            <label for="pricecsv">CSV file path on the server, or download URL</label>
+            <label id="price-source" for="pricecsv">CSV file path on the server, or download URL</label>
             <input type="text" id="pricecsv" placeholder="~/Downloads/price-guide.csv">
             <div class="two-col">
               <div><label for="priceyear">Year (optional)</label><input type="text" id="priceyear" placeholder="1975"></div>
@@ -601,7 +674,7 @@
             </select>
             <button class="wide" id="importcsv">Import the CSV</button>
           </details>
-          <details class="more">
+          <details class="more" id="online-prices">
             <summary>Fetch from the PriceCharting API</summary>
             <label for="pctoken">API token</label>
             <input type="password" id="pctoken" autocomplete="off" placeholder="Uses PRICECHARTING_TOKEN if blank">
@@ -659,6 +732,7 @@
         <div class="stage-bar" id="stage-bar" hidden></div>
         <section id="findings-panel" aria-label="Scan findings" hidden></section>
         <div id="boundary-info" role="status" hidden></div>
+        <div id="scan-backing" class="scan-backing" hidden></div>
         <section id="loupe-panel" aria-label="Magnified corners" hidden>
           <div class="icard-head">
             <h3 id="loupe-title"></h3>
@@ -676,6 +750,7 @@
           <details class="review-fold" id="centering-details">
             <summary>Centering measurements</summary>
             <div class="icard" id="centering-panel"></div>
+            <div id="overlay-hud" class="overlay-hud" role="status"></div>
           </details>
           <section id="condition-overview" aria-label="Condition breakdown"></section>
           <details class="review-fold" id="grade-details">
@@ -691,7 +766,7 @@
               <span class="muted kbd-hints">Keys <kbd>1</kbd>&ndash;<kbd>9</kbd>, <kbd>0</kbd> for 10</span>
             </summary>
             <div class="grades" id="grades"></div>
-            <p class="queue-help">Your grade takes priority in the value comparison. Clear it to use the estimate again.</p>
+            <p class="queue-help" id="own-grade-help">Your grade takes priority in the value comparison. Clear it to use the estimate again.</p>
           </details>
         </div>
         <div id="price-details" hidden>
@@ -758,6 +833,7 @@
 
           <div class="cardactions">
             <div class="group">
+              <button id="change-protection" type="button">Mark as protected</button>
               <button id="remeasure" type="button" title="Re-measure centering, corners and border marks for this card">Re-measure condition</button>
             </div>
             <div class="group" id="deletebox"></div>
@@ -903,13 +979,14 @@
     <button type="button" class="small" id="rescan-close">Cancel</button>
   </div>
   <p id="rescan-copy"></p>
-  <p>Capture just this card, front and back. Leave a little background around every edge. With a scanner, use 600 dpi and feed the opposite edge first. Check the match after identification.</p>
+  <p id="rescan-guide">Capture just this card, front and back. Leave a little background around every edge. Check the match after identification.</p>
   <div class="review-actions">
     <button type="button" id="rescan-photos" class="primary">Choose photos</button>
     <button type="button" id="rescan-feeder">Set up scanner</button>
     <button type="button" id="rescan-folder">Import folder</button>
   </div>
   <p class="review-note" id="rescan-draft" hidden>Finish or clear the current upload in Add cards first. Your selection is still there.</p>
+  <p class="review-note" id="rescan-blocked" role="status" hidden></p>
 </dialog>
 
 <dialog id="guide" aria-labelledby="guide-title">
@@ -1044,10 +1121,11 @@
   </footer>
 </dialog>
 
-<dialog id="lightbox">
+<dialog id="lightbox" aria-labelledby="lightboxcap">
   <div class="lightbox-stage" id="lightboxstage">
     <div id="lightbox-media"><img id="lightboximg" alt="" draggable="false"></div>
   </div>
+  <div id="original-data" aria-live="polite" hidden></div>
   <div class="bar">
     <span id="lightboxcap"></span>
     <div class="lightbox-tools">

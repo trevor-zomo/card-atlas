@@ -3,11 +3,12 @@ import SwiftUI
 
 enum InboxPage: Hashable {
     case history, receipt(String), groups(String = ""), review(load: String = "", group: String = "", preferred: String = "")
+    case evidence(String, ImportGroup)
 
     var scope: String {
         switch self {
         case .history: ""
-        case .groups(let id), .receipt(let id), .review(let id, _, _): id
+        case .groups(let id), .receipt(let id), .review(let id, _, _), .evidence(let id, _): id
         }
     }
 
@@ -15,6 +16,7 @@ enum InboxPage: Hashable {
         switch self {
         case .history: "Import history"
         case .receipt: "Import summary"
+        case .evidence(_, let group): group.rawValue
         case .groups: "Review inbox"
         case .review(let id, let group, _):
             group.isEmpty ? (id.isEmpty ? "Review inbox" : "Review import") : ReviewItem.groupName(group)
@@ -118,6 +120,8 @@ struct InboxView: View {
             LazyVStack(alignment: .leading, spacing: 16) {
                 switch page {
                 case .history: history(home)
+                case .evidence(_, let group):
+                    if let load { evidence(load, group) }
                 case .groups: groups(items)
                 case .review(_, let group, _) where !group.isEmpty && !items.isEmpty:
                     SectionCard {
@@ -127,14 +131,37 @@ struct InboxView: View {
                     }
                 case .receipt, .review: summary(items)
                 }
-                if page != .history { QuickReviewLink(home: home, scope: page.scope, page: $presented) }
+                switch page {
+                case .history, .evidence: EmptyView()
+                default: QuickReviewLink(home: home, scope: page.scope, page: $presented)
+                }
             }.frame(maxWidth: 720).frame(maxWidth: .infinity).padding(16)
         }.id(page)
     }
 
     @ViewBuilder private func history(_ home: LibraryHome) -> some View {
+        let saved = store.state.failedScans
+        let stopped = store.jobs.scan.flatMap { job in
+            ["scan", "import", "upload"].contains(job.kind) && (job.isFailed || job.step == "stopped") ? job : nil
+        }
+        if !saved.isEmpty || stopped != nil {
+            SectionCard(tone: .warn) {
+                Text("Failed or interrupted imports").font(.heading)
+                if let stopped, let row = Activity.scannerRow(job: stopped) {
+                    Text(row.title).font(.item.bold())
+                    if !row.detail.isEmpty { Text(row.detail).font(.note) }
+                }
+                if !saved.isEmpty {
+                    SavedLoadSummary(scans: saved)
+                    if saved.allSatisfy(\.canProcessFiles) {
+                        Text("Check which cards are already in the library. Process the saved files without feeding the cards again.").font(.note)
+                    }
+                    Button("Open saved scans") { store.selectedTab = .scan; dismiss() }.buttonStyle(.tonal)
+                }
+            }
+        }
         let loads = home.loads ?? []
-        if loads.isEmpty {
+        if loads.isEmpty && saved.isEmpty && stopped == nil {
             ContentUnavailableView("No imports yet", systemImage: "tray",
                                    description: Text("New scans and photos will appear here."))
         }
@@ -157,6 +184,29 @@ struct InboxView: View {
                 }
                 .padding(14).panelSurface().contentShape(Rectangle())
             }.buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder private func evidence(_ load: ImportReceipt, _ group: ImportGroup) -> some View {
+        let ids = load.evidenceIDs(group)
+        let cards = Dictionary(uniqueKeysWithValues: store.state.cards.map { ($0.id, $0) })
+        SectionCard {
+            Button("Import summary") { page = .receipt(load.id) }.buttonStyle(.tonal)
+            Text(load.title).font(.heading)
+            if ids.isEmpty { Text("No cards remain in this group.").font(.note) }
+            if group == .protected {
+                Text("Use photos or existing files. Keep sleeves and holders out of the feeder.").font(.note)
+            } else if group == .copies {
+                Text("Resolve any scan or identity check before comparing copies.").font(.note)
+            }
+        }
+        ForEach(ids, id: \.self) { id in
+            if let card = cards[id] {
+                OrganizerLink(symbol: "rectangle.portrait", title: card.rescanTitle,
+                              subtitle: store.evidenceLabel(for: card, in: load, group: group)) {
+                    presented = .card(id, ids)
+                }
+            }
         }
     }
 
@@ -195,7 +245,7 @@ struct InboxView: View {
 
     private func reviewTitle(_ items: [ReviewItem]) -> String {
         let count = items.count
-        if count == 0 { return load == nil ? "You’re caught up" : "Review complete" }
+        if count == 0 { return load == nil ? "You’re caught up" : "No open checks" }
         let action = items.allSatisfy(\.later) ? "saved for later" : "to review"
         return "\(count.formatted()) \(count == 1 ? "card" : "cards") \(action)"
     }
@@ -226,7 +276,7 @@ struct InboxView: View {
                         presented = .card($0.id, load.cardIDs)
                     }
                 }
-                ImportProgress(load: load, items: items)
+                ImportProgress(load: load, items: items) { page = .evidence(load.id, $0) }
                 continueBar(items)
                 FlowLayout(spacing: 10) {
                     Button("All imports") { page = .history }
@@ -243,7 +293,7 @@ struct InboxView: View {
                     }
                 }.buttonStyle(.tonal)
             } else {
-                Text(items.isEmpty ? "There are no scan, identity or copy checks left." :
+                Text(items.isEmpty ? "No open inbox checks. Import summaries show corner coverage and backing separately." :
                         "Your other checks are complete. Revisit saved cards whenever you’re ready.")
                     .font(.reading).foregroundStyle(AppColors.muted)
                 continueBar(items)
@@ -257,6 +307,7 @@ struct ImportProgress: View {
     @EnvironmentObject private var store: AppStore
     let load: ImportReceipt
     let items: [ReviewItem]
+    let show: (ImportGroup) -> Void
 
     private var explanation: String {
         var notes = ["\(load.captured) captured", "\(load.priced) priced"]
@@ -269,14 +320,14 @@ struct ImportProgress: View {
     }
 
     private var waiting: String {
-        [("measure", "measure"), ("read", "read"), ("grade", "grade")].compactMap { key, title in
+        [("measure", "measure"), ("read", "read"), ("price", "price"), ("grade", "grade")].compactMap { key, title in
             let count = load.waiting[key] ?? 0
             return count == 0 ? nil : "\(count) to \(title)"
         }.joined(separator: " · ")
     }
 
     private var status: String {
-        if waiting.isEmpty { return "Processing complete" }
+        if waiting.isEmpty { return "Nothing queued" }
         switch store.queue?.state {
         case .paused: return "Automatic processing paused"
         case .waiting: return "Waiting for a model"
@@ -287,12 +338,31 @@ struct ImportProgress: View {
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], spacing: 12) {
             metric("Cards added", String(load.added))
-            metric("Value added", load.valueLabel)
+            metric("Value added", store.importValueLabel(for: load))
             metric("To set aside", String(load.aside))
             metric("Open checks", String(items.count))
         }
         Text(explanation).font(.note).foregroundStyle(AppColors.muted)
         if load.added > 0 {
+            if let coverage = load.coverage {
+                FlowLayout(spacing: 8) {
+                    ForEach(ImportGroup.allCases, id: \.self) { group in
+                        let count = load.evidenceIDs(group).count
+                        if count > 0 || group == .incomplete || group == .artifacts ||
+                            (group == .backing && !coverage.backing.isEmpty) {
+                            let amount = group == .artifacts && coverage.reviewed == 0 ? "—" : String(count)
+                            Button("\(group.rawValue) · \(amount)") { show(group) }
+                                .buttonStyle(.tonal).disabled(count == 0)
+                        }
+                    }
+                }
+                Text("Captures include every pass. The other groups count added cards once each and can overlap. " +
+                     "Possible duplicates count separately until linked.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+                Text(coverage.reviewed == 0 ? "No findings reviewed." :
+                    "Findings reviewed on \(coverage.reviewed) \(coverage.reviewed == 1 ? "card" : "cards").")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            }
             VStack(alignment: .leading, spacing: 9) {
                 Text(status).font(.item.bold())
                 stage("Measured", load.measured)

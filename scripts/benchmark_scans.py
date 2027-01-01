@@ -17,7 +17,7 @@ from PIL import Image
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from card_grading import app_cards, capture, grader, scans  # noqa: E402
+from card_grading import app_cards, capture, grader, scan_backing, scans  # noqa: E402
 
 
 def _file_hash(path: Path) -> str:
@@ -71,9 +71,22 @@ def _run(pages: list[Path], dpi: int, library: Path) -> tuple[dict, dict]:
     times["assess"] = perf_counter() - start
     if not all(measurements):
         raise ValueError("An imported scan could not be measured")
-    hashes["assess"] = _digest(measurements)
+    # Check each real receipt before comparing repeats. Only the temporary
+    # library's random load identifier changes between otherwise identical runs.
+    comparable = []
+    for row, measured in zip(rows, measurements, strict=True):
+        current = row | measured
+        receipt = measured.get(scan_backing.MEASURE_MEDIA)
+        if not receipt or receipt != grader.measurement_key(library, current):
+            raise ValueError("A measurement receipt does not match the imported pair")
+        stable = grader.measurement_key(library, current | {"load_id": ""})
+        comparable.append(measured | {scan_backing.MEASURE_MEDIA: stable})
+    hashes["assess"] = _digest(comparable)
 
-    pairs = [(library / r["front_file"], library / r["back_file"]) for r in rows if grader.batch_eligible(r)]
+    # The benchmark measures in memory. Apply the same eligibility test to
+    # those results that the queue applies after measurements have been saved.
+    pairs = [(library / r["front_file"], library / r["back_file"])
+             for r, measured in zip(rows, measurements, strict=True) if grader.batch_eligible(r | measured)]
     for renderer in ("standard", "v7"):
         elapsed = 0.0
         fingerprints = []

@@ -1,11 +1,19 @@
 // A card's assigned location and its scan history are different coordinates.
 const storageDialog = $("storage-dialog");
-const storageFlow = {name:"storage", busy:false, displayed:"", page:"", stack:[], refresh:refreshStorage};
+const storageFlow = {name:"storage", busy:false, displayed:"", page:"", stack:[], serial:0, refresh:refreshStorage};
 const pullKinds = {review:"Review", aside:"Set aside", rescan:"Rescan", submit:"PSA queue", personal:"My picks"};
 const pullStates = {waiting:"To pull",pulled:"Pulled",returned:"Returned"};
 const storageOrder = () => new Map((state.home?.storage?.containers || []).flatMap(c => c.card_ids).map((id,i) => [id,i]));
 const containerName = place => (place.kind === "binder" ? "Binder " : "") + place.name;
-const cardLocation = card => card?.location?.title || card?.batch || "";
+function cardLocation(card) {
+  const place = card?.location?.title || card?.batch || "";
+  if (!card || !disputedReturn(card)) return place;
+  // A previous server could prefix a stale result directly to the storage title.
+  const waiting = card.grading_status === "submitted";
+  const title = waiting ? place.replace(/^At PSA(?: · |$)/,"") : place;
+  const actual = title.replace(/^(?:PSA [0-9.]+|Check PSA history)(?: · |$)/, "");
+  return [waiting && "At PSA","Check PSA history",actual].filter(Boolean).join(" · ");
+}
 const pullReasons = item => item.kinds.map(k => pullKinds[k]).join(" · ") || "Return to storage";
 
 function openStorage(page = "boxes", options = {}) {
@@ -35,7 +43,15 @@ function refreshStorage() {
   if (!storageDialog.open || flow.busy) return;
   if (!data) return storageDialog.close();
   recoveredReceipt(flow);
-  const key = [state.jobs?.revision,disconnected()].join("|");
+  const hand = (flow.page === "hand" || flow.page === "card") ? flow.options?.cid : "";
+  const handItem = hand && state.home?.inbox?.items?.find(i => i.card_id === hand);
+  const handIdentity = hand && identityQueue().items.find(i => i.card_id === hand);
+  const key = JSON.stringify([state.jobs?.revision, disconnected(),
+    hand && [sharedScanEntries(hand), handItem?.kind, handItem?.version,
+      handIdentity?.status, handIdentity?.version,
+      handItem?.target_id && [centerCards().get(handItem.target_id)?.edit_version,
+        sharedScanEntries(handItem.target_id),
+        identityQueue().items.some(i => i.card_id === handItem.target_id)]]]);
   if (flow.displayed && (flow.displayed === key || flow.page === "move")) {
     if (flow.page === "move") gateStorage();
     return;
@@ -45,6 +61,7 @@ function refreshStorage() {
   const search = document.activeElement?.id === "storage-search";
   const fresh = !flow.displayed;
   flow.displayed = key;
+  ++flow.serial;
   body.replaceChildren();
   actions.replaceChildren();
   $("storage-title").textContent = {boxes:"Boxes & binders",find:"Find a card",card:"Find this card",
@@ -148,13 +165,14 @@ function storageCard(body,actions,data,{cid}) {
   const index = box.card_ids.indexOf(cid);
   const copies = data.copies.find(g => g.card_ids.includes(cid));
   const pull = data.pulls.find(p => p.card_id === cid);
-  const item = state.home.inbox.items.find(i => i.card_id === cid);
+  const item = state.home?.inbox?.items?.find(i => i.card_id === cid);
+  const shared = (item && sharedScan(item)) || hasSharedScan(card);
   body.append(physicalHeading(card),
     h("div", {className:"shelf-label"},cardLocation(card),
       !card.location?.custom && h("small", {}, "Based on the original scan order.")),
     scanPair(card),
     h("div", {className:"continue-links"}, centerButton("Open card", () => showPhysicalCard(card)),
-      state.home.grading_center && centerButton("Inspect & compare grades", () => openGradingCenter(cid)),
+      state.home.grading_center && !shared && !isRescan(card) && centerButton("Inspect & compare grades", () => openGradingCenter(cid)),
       item && centerButton(reviewName(item.kind), () => {
         storageDialog.close();
         if (item.kind === "match") return showPair(card);
@@ -168,25 +186,27 @@ function storageCard(body,actions,data,{cid}) {
     ...neighbors.map(c => physicalRow(c,(c.card_id === box.card_ids[index-1] ? "Previous card" : "Next card") + " · " + c.card_id,
       () => storagePage("card",{cid:c.card_id},true))));
   if (copies) {
-    const lead = copies.leaders.length === 1 ? copies.leaders[0] : "";
+    const leaders = comparableLeaders(copies);
+    const lead = leaders.length === 1 ? leaders[0] : "";
     const n = copies.measured;
     body.append(h("h3", {}, "Compare physical copies"),
-      centerText(!copies.leaders.length ? "More measurements are needed before comparing limits." :
+      centerText(!leaders.length ? "More measurements are needed before comparing limits." :
         (lead ? "Highest measured limit · " + lead : "Tied for highest measured limit") + " · " + copies.limit +
         " across " + n + " measured copies. A scan limit is an upper bound."));
     const blocked = new Set(state.home.inbox.items.map(i => i.card_id));
     for (const c of cardsFor(copies.card_ids)) {
       const limit = c.grade_review?.ceiling;
-      const compare = blocked.has(c.card_id) || c.grade_review?.conflict ? "Needs review before comparing" :
-        limit == null ? "No measured limit" : [copies.leaders.includes(c.card_id) && (lead ? "Highest" : "Tied"),
+      const compare = blocked.has(c.card_id) || aiGradingPaused(c) || c.grade_review?.conflict ? "Needs review before comparing" :
+        limit == null ? "No measured limit" : [leaders.includes(c.card_id) && (lead ? "Highest" : "Tied"),
           c.grade_review.limiter || "Limit " + limit].filter(Boolean).join(" · ");
       const note = [c.card_id === cid && "This copy",c.card_id,compare].filter(Boolean).join(" · ");
       body.append(physicalRow(c,note,() => storagePage("card",{cid:c.card_id},true)));
     }
     body.append(centerButton("Compare side by side", () => showPair(card,cardsFor(copies.card_ids.filter(id => id !== cid)))));
   }
-  body.append(centerText("Original scan · " + card.batch + " · Position " + card.position + " · " +
-    (card.load_place || "–") + " of " + (card.load_size || "–") + " in this import · " + scannedAt(card)));
+  const origin = card.load_size ? "Position " + card.position + " · " + card.load_place + " of " + card.load_size +
+    " in original load · " + scannedAt(card) : unverifiedStack;
+  body.append(centerText("Original scan · " + card.batch + " · " + origin));
   if (pull) {
     const next = {waiting:["Mark pulled","pull"],pulled:["Mark returned","return"],returned:["Pull again","reset"]}[pull.state];
     actions.append(storageCommand(next[0], () => changePull(card,pull,next[1])));
@@ -327,7 +347,7 @@ function storageWalk(body,actions,data,options) {
   const reason = state.home.inbox.items.find(i => i.card_id === pull.card_id);
   body.append(h("div", {className:"shelf-label"},cardLocation(card)),
     physicalHeading(card),scanPair(card),
-    centerText([reason && reviewName(reason.kind),card.set_aside && card.kept_apart !== "yes" && card.set_aside,
+    centerText([reason && reviewName(reason.kind),card.set_aside && card.kept_apart !== "yes" && setAsideReason(card),
       pull.kinds.includes("rescan") && "Rescan",pull.kinds.includes("submit") && "PSA queue",
       pull.kinds.includes("personal") && "My pick"].filter(Boolean).join(" · ") || "Return to storage"),
     centerButton("Nearby cards & location", () => storagePage("card",{cid:card.card_id})));
@@ -344,7 +364,7 @@ function storageWalk(body,actions,data,options) {
 }
 function storageHand(body,actions,data,{cid,returning}) {
   const card = centerCards().get(cid), held = data.pulls.find(p => p.card_id === cid && p.state === "pulled");
-  const item = state.home.inbox.items.find(i => i.card_id === cid);
+  const item = state.home?.inbox?.items?.find(i => i.card_id === cid);
   const next = centerButton(returning ? "Back to returns" : "Next card", storageBack, "primary");
   if (!card || !held) {
     body.append(centerText("This copy is no longer marked as pulled. Continue with the next card."));
@@ -360,11 +380,19 @@ function storageHand(body,actions,data,{cid,returning}) {
     body.append(scanPair(card),centerText(item?.reason || "Compare the scans with the card you’re holding."));
   }
   const controls = h("div",{className:"hand-tools"});
-  if (item?.kind === "match") controls.append(centerButton("Compare scans", () => showPair(card)));
-  controls.append(centerButton("Compare & repair",() => openRepairs(cid,item?.kind)),
-    centerButton("Prepare rescan", () => showRescanSetup(card)));
-  if (identity) controls.append(centerButton("Verify identity",() => openIdentities(identity.status === "later" ? "later" : "active",cid)));
-  if (state.home.grading_center && card.card_code) controls.append(centerButton("Inspect for grading",() => openGradingCenter(cid)));
+  const shared = (item && sharedScan(item)) || (identity && sharedScan(identity)) || hasSharedScan(card);
+  if (item?.kind === "match" || isRescan(card)) {
+    controls.append(centerButton("Compare scans", () => showPair(card)));
+  } else {
+    controls.append(centerButton("Compare & repair",() => openRepairs(cid,shared ? "pair" : item?.kind)));
+    if (!shared) {
+      controls.append(centerButton("Prepare rescan", () => showRescanSetup(card)));
+      if (identity) controls.append(centerButton("Verify identity",() =>
+        openIdentities(identity.status === "later" ? "later" : "active",cid)));
+      if (state.home.grading_center && card.card_code)
+        controls.append(centerButton("Inspect for grading",() => openGradingCenter(cid)));
+    }
+  }
   if (item && !item.later) controls.append(storageCommand("Review later",async () => {
     let saved = false;
     await saveFlow(storageFlow,() => api("/api/inbox",{library_key:state.home.source.key,card_id:cid,
@@ -421,4 +449,4 @@ $("storage-close").onclick = () => {
   else storageDialog.close();
 };
 storageDialog.oncancel = event => { if (storageFlow.busy) event.preventDefault(); };
-storageDialog.onclose = () => { if (!storageDialog.open) storageFlow.stack = []; };
+storageDialog.onclose = () => { if (!storageDialog.open) { storageFlow.stack = []; ++storageFlow.serial; } };

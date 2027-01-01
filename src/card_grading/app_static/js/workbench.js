@@ -11,6 +11,7 @@ async function openWorkbench(card, key, snapshot, inspect = false) {
   let data;
   try {
     data = await api(path + "?side=" + side + "&defects=1");
+    if (data.scale_warning) throw new Error(data.scale_warning);
     source.src = imageUrl(card, side) + "&sha256=" + data.image_sha256;
     await source.decode();
     if (source.naturalWidth !== data.width || source.naturalHeight !== data.height) throw new Error("Image size changed.");
@@ -77,7 +78,7 @@ async function openWorkbench(card, key, snapshot, inspect = false) {
     if (focus) zoom = true;
     original = false;
     update();
-  }, photos);
+  }, photos, card);
   function mode(showDefects) {
     inspector?.closeComparison();
     inspecting = showDefects && !!inspector;
@@ -189,7 +190,7 @@ async function openWorkbench(card, key, snapshot, inspect = false) {
     const count = Object.keys(labels).length;
     $("wb-count").textContent = count + " of 4 reviewed";
     const tip = data.corners[active], xy = labels[active];
-    const reason = BOUNDARY_REASONS[tip.reason]?.[1];
+    const reason = tipExplanation(data, tip);
     const evidence = data.corner_support_pct[active], mark = data.corner_marks_pct[active];
     const detail = [tip.point ? tip.wear_mm.toFixed(2) + " mm wear" : reason,
       data.recovered.includes(active) && "Color transition check",

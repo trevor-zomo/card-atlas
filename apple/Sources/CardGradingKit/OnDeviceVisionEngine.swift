@@ -634,6 +634,20 @@ public actor OnDeviceVisionEngine {
 
     private static let nameSuffixes: Set<String> = ["jr", "sr", "ii", "iii", "iv"]
 
+    /// Only compare logos that explicitly name a known publisher. For example,
+    /// SP Authentic may correctly carry an Upper Deck copyright.
+    static func conflictingPublisher(series: String, lines: [String]) -> Bool {
+        guard let publisher = knownBrands.first(where: { series.hasPrefix($0.canonical + " ") })?.canonical else {
+            return false
+        }
+        return lines.contains { line in
+            guard !GuideMatcher.years(in: line).isEmpty else { return false }
+            let brand = parseCardText(lines: [line]).brand
+            return !brand.isEmpty && GuideMatcher.publisherLine(line, maker: brand)
+                && !GuideMatcher.hasImprint(publisher, in: GuideMatcher.words(brand))
+        }
+    }
+
     /// Parses Vision OCR text lines from a trading card into structured player, year, card number, and brand fields.
     public static func parseCardText(
         lines: [String]
@@ -690,7 +704,9 @@ public actor OnDeviceVisionEngine {
                 && upper.range(of: #"\.\d{3}"#, options: .regularExpression) != nil
 
             let priority: Int
-            if isImprint {
+            if GuideMatcher.publisherLine(upper, maker: detectedBrand) {
+                priority = 5
+            } else if isImprint {
                 priority = 4
             } else if namesMaker {
                 priority = 3

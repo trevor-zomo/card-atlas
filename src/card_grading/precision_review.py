@@ -15,8 +15,8 @@ import cv2
 from PIL import Image
 
 from card_grading import (
+    assess,
     capture,
-    centering,
     condition,
     consistency,
     corner_precision,
@@ -41,8 +41,7 @@ def _measure_pair(images, dpi, cut, *, recovery=None):
     if looks["front"]:
         center = looks["front"].centring
     else:
-        start = centering.scan_start(front) if cut and min(front.size) >= 100 else ""
-        center = centering.measure_centering(front, start)
+        center = assess.front_measurement(front, tuple(views["front"]["cut_edge_candidates"]))
     detail = corner_precision.inspect(views, outlines, looks, center, dpi, cut)
     return detail, views, looks, center
 
@@ -70,11 +69,14 @@ def _trial(images, original, dpi, cut, case):
     reference, base_views, base, center = original
     # A change in which edge or corner was visible is itself important. Do
     # not mistake a different set of observations for a change in wear.
-    coverage = any({k for k, v in views[s]["corners"].items() if v["point"] is not None}
-                   != {k for k, v in base_views[s]["corners"].items() if v["point"] is not None} for s in SIDES)
-    feed = any(views[s]["cut_edge"] != base_views[s]["cut_edge"] for s in SIDES)
+    def confirmed(view):
+        return {k for k, v in view["corners"].items() if v["point"] is not None and not v.get("provisional")}
+
+    coverage = any(confirmed(views[s]) != confirmed(base_views[s]) for s in SIDES)
+    feed = any(set(views[s]["cut_edge_candidates"]) != set(base_views[s]["cut_edge_candidates"]) for s in SIDES)
     isolated = None
-    if not coverage and not feed:
+    if (not coverage and not feed and all(bool(base[s]) == bool(looks[s]) for s in SIDES)
+            and not any(v.get("provisional_corners") for vs in (views, base_views) for v in vs.values())):
         # Keep the original resolution gate and print measurements. Substitute only the new setbacks.
         repl = {s: replace(t, wear=looks[s].wear) if t else None for s, t in base.items()}
         isolated = severity.scan_ceiling(repl, center, dpi, cut)

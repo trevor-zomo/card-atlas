@@ -86,9 +86,10 @@ def _narrow_scan(scale=1, *, right=8, left=50, backing=14):
 @pytest.mark.parametrize("scale", [1, 2])
 def test_one_narrow_white_border_has_a_fitted_paper_edge_in_both_passes(scale):
     scan = _narrow_scan(scale)
-    assert measure_centering(scan, "top") == Centering(50 * scale, 8 * scale, 38 * scale, 25 * scale)
+    assert measure_centering(scan, "top") == Centering(50 * scale, 8 * scale, 38 * scale, 25 * scale, cropped="top")
     turned = scan.transpose(Image.Transpose.ROTATE_180)
-    assert measure_centering(turned, "bottom") == Centering(8 * scale, 50 * scale, 25 * scale, 38 * scale)
+    assert measure_centering(turned, "bottom") == Centering(8 * scale, 50 * scale, 25 * scale, 38 * scale,
+                                                          cropped="bottom")
 
 
 def test_a_narrow_strip_cannot_establish_its_own_paper_edge():
