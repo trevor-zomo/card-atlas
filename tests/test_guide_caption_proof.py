@@ -60,6 +60,7 @@ def test_title_decision_survives_current_detail_and_summary_without_persisting_t
         assert prices.read_catalogue(tmp_path / prices.CATALOGUE_FILE)[1] == before
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_no_proof_from_saved_or_mutated_fields_or_from_a_plain_warning_map(tmp_path):
     row = quoted(tmp_path, line("(ALL TIME ALL STAR)"))
     issues = prices.price_issues(tmp_path, [row])

@@ -109,6 +109,7 @@ def test_unambiguous_card_still_requires_the_matching_product(tmp_path, changes)
     assert catalogue(tmp_path)[0]["price_psa8"] == "150.00"
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_second_series_in_the_guide_alone_also_stops_queries(tmp_path):
     prepare(tmp_path, card())
     (tmp_path / pricedb.GUIDE_FILE).write_text(

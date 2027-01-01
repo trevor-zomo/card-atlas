@@ -246,6 +246,7 @@ def test_a_failed_job_says_why(server, tmp_path):
     assert call(server + "/api/import", {"batch": "box02", "folder": str(tmp_path / "missing")})[0] == 400
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_job_that_finds_the_catalogue_unusable_repeats_what_it_says(library):
     api = app.CardApp(library, url=NO_READER)
 
@@ -368,6 +369,7 @@ def damage(path):
     path.write_bytes(b"\xff" * 4096 + data[4096:])
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_library_whose_database_is_damaged_opens_with_its_cards(library, serve_library):
     before = app.read_catalogue(library)
     damage(library / "cards.db")
@@ -387,6 +389,7 @@ def test_a_library_whose_database_is_damaged_opens_with_its_cards(library, serve
     assert [row["own_grade"] for row in app.read_catalogue(library)[1]] == ["", "8", "7"]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_library_that_cannot_be_read_ends_the_app_with_a_sentence(library):
     damage(library / "cards.db")
     (library / "cards.csv").write_text("no,cards\n1,2\n")
@@ -396,6 +399,7 @@ def test_a_library_that_cannot_be_read_ends_the_app_with_a_sentence(library):
     assert said.startswith(str(library / "cards.db")) and said.endswith("Restore the library from a backup")
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_damaged_database_without_a_usable_file_beside_it_is_left_as_it_is(library, monkeypatch):
     damage(library / "cards.db")
     (library / "cards.csv").write_text("Name,Price\nNolan Ryan,12\n")
@@ -406,6 +410,7 @@ def test_a_damaged_database_without_a_usable_file_beside_it_is_left_as_it_is(lib
     assert before.items() <= {path.name: path.read_bytes() for path in library.iterdir() if path.is_file()}.items()
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_an_edit_that_meets_a_spreadsheet_is_refused_with_a_plain_sentence(server, library, monkeypatch):
     from card_grading import catalogue
 
@@ -918,7 +923,7 @@ def test_scanners_endpoint(server, monkeypatch):
 def test_scanner_inspection_is_explicit_read_only_and_exclusive(server, library, monkeypatch):
     url = server + "/api/calibration/inspect"
     device = "epsonds:libusb:001:004"
-    before = (library / "cards.csv").read_bytes(), app.load_settings(library)
+    before = app.read_catalogue(library), app.load_settings(library)
     started, proceed = threading.Event(), threading.Event()
 
     def check(selected):
@@ -951,14 +956,14 @@ def test_scanner_inspection_is_explicit_read_only_and_exclusive(server, library,
     data = call(server + "/api/calibration")[1]
     assert data["inspections"][device]["latest"]["overscan"]
     assert not data["runs"] and not data["sessions"] and call(server + "/api/jobs")[1]["work"] is None
-    assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
+    assert before == (app.read_catalogue(library), app.load_settings(library))
 
 
 def test_calibration_uses_the_scanner_lane_without_importing(server, library, monkeypatch):
     url = server + "/api/calibration"
     device = "epsonds:libusb:001:004"
     options = {"profile": "300-card", "edge": "A", "device": device}
-    before = (library / "cards.csv").read_bytes(), app.load_settings(library)
+    before = app.read_catalogue(library), app.load_settings(library)
     started, proceed = threading.Event(), threading.Event()
     originals = []
 
@@ -990,7 +995,7 @@ def test_calibration_uses_the_scanner_lane_without_importing(server, library, mo
     proceed.set()
     job = wait_for_job(server, "scan")
     assert (job["kind"], job["state"]) == ("calibration", "done")
-    assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
+    assert before == (app.read_catalogue(library), app.load_settings(library))
     assert call(server + "/api/jobs")[1]["work"] is None
     report, = call(url)[1]["runs"]
     base = url + f"/{report['session']}/{report['id']}/"
@@ -2349,6 +2354,7 @@ def test_triage_bulk_endpoint(server, library, monkeypatch):
 
 
 @pytest.mark.parametrize("library", ["legacy"], indirect=True)
+@pytest.mark.usefixtures("csv_mirror")
 def test_card_evidence_follows_the_pixels_and_preserves_machine_grades(server, library):
     url = server + "/api/card/box01-0001/evidence"
     columns, rows = app.read_catalogue(library)
@@ -2384,6 +2390,7 @@ def test_card_evidence_follows_the_pixels_and_preserves_machine_grades(server, l
 
 
 @pytest.mark.parametrize("library", ["legacy"], indirect=True)
+@pytest.mark.usefixtures("csv_mirror")
 def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     url = server + "/api/card/box01-0001/boundary"
     columns, rows = app.read_catalogue(library)
@@ -2555,6 +2562,7 @@ def test_tilted_centering_guides_match_the_print_frame_on_the_scan(server, libra
 
 
 @pytest.mark.parametrize("library", ["legacy"], indirect=True)
+@pytest.mark.usefixtures("csv_mirror")
 def test_boundary_reviews_follow_the_image_and_preserve_the_library(server, library):
     url = server + "/api/card/box01-0001/boundary"
     columns, rows = app.read_catalogue(library)
@@ -3901,7 +3909,7 @@ def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_ou
                "profile": "300-card", "edge": "A"}
     url = server + "/api/calibration"
     calls = []
-    before = (library / "cards.csv").read_bytes(), app.load_settings(library)
+    before = app.read_catalogue(library), app.load_settings(library)
 
     def scanner(folder, **kwargs):
         calls.append(kwargs)
@@ -3942,5 +3950,5 @@ def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_ou
     with urllib.request.urlopen(base + "page_0020.tif") as response:
         assert response.read() == b"20"
     assert call(base + "page_0021.tif")[0] == 404
-    assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
+    assert before == (app.read_catalogue(library), app.load_settings(library))
     assert call(server + "/api/jobs")[1]["work"] is None

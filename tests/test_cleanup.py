@@ -63,7 +63,7 @@ def test_a_card_that_was_sent_to_psa_is_no_step(library, monkeypatch):
 def test_order_skip_resume_and_finish_only_save_progress(library):
     api = library
     state = view(api)
-    before = (api.library / "cards.csv").read_bytes()
+    before = app.read_catalogue(api.library)
     revision = api.library_revision()
     assert state["remaining"] == state["total"] == 3 and not state["active"]
     assert state["counts"] == dict(pair=1, identity=1, rescan=1)
@@ -85,7 +85,7 @@ def test_order_skip_resume_and_finish_only_save_progress(library):
     assert again["current"] == state["current"] and again["version"] != state["version"]
     assert act(api, again, "finish")["active"] is False
     assert view(api)["total"] == 3
-    assert (api.library / "cards.csv").read_bytes() == before
+    assert app.read_catalogue(api.library) == before
     assert identity_review.detail(api, "both")["check_pair"]
 
 

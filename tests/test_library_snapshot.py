@@ -8,10 +8,27 @@ from pathlib import Path
 
 import pytest
 
-from card_grading import app, capture, pricedb
+from card_grading import app, capture, catalogue, pricedb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import library_snapshot as snapshot  # noqa: E402
+
+
+def test_snapshot_checks_blank_extension_fields_without_rewriting_older_cards(tmp_path):
+    source, out = tmp_path / "box", tmp_path / "staging"
+    out.mkdir()
+    capture.write_catalogue(source / "cards.csv", ["card_id"], [{"card_id": "a"}, {"card_id": "b"}])
+    catalogue.upsert_card(source, {"card_id": "b", "note": "new column"})
+    snapshot.prepare(source, out)
+    stage = out / source.name
+    assert not (source / "cards.csv").exists()
+    snapshot.verify(stage)
+    # A changed cell still fails even if the file inventory itself checks out.
+    sheet = stage / "cards.csv"
+    sheet.write_text(sheet.read_text().replace("a,\n", "a,unexpected\n"))
+    (stage / snapshot.MANIFEST).write_text(json.dumps(snapshot.revision(stage)))
+    with pytest.raises(ValueError, match="Catalogue backup and CSV disagree"):
+        snapshot.verify(stage)
 
 
 def test_snapshot_detects_modified_destination_and_broken_transfer(tmp_path):
@@ -115,4 +132,4 @@ def test_a_library_can_be_synced_again_when_the_app_has_only_opened_it(tmp_path,
     nas.update_card("a", {"player": "Player B"})
     with pytest.raises(ValueError, match="independent edits"):
         sync("third")
-    assert "PLAYER B" in (live / "cards.csv").read_text()   # and the edit is still there
+    assert app.read_catalogue(live)[1][0]["player"] == "PLAYER B"   # and the edit is still there

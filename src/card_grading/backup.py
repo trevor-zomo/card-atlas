@@ -272,7 +272,8 @@ def _backup_packages(library: Path, target: Path) -> _RecoveryPackages:
 
 def _verify(db: Path) -> None:
     with contextlib.closing(sqlite3.connect(db)) as conn:
-        if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+        if (conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+                or conn.execute("PRAGMA foreign_key_check").fetchone()):
             raise BackupError(f"Snapshot verification failed for {db.name}")
 
 
@@ -439,17 +440,48 @@ def _same_acquisition(first: dict, second: dict) -> bool:
     return not first.get("load_id") or not second.get("load_id") or first["load_id"] == second["load_id"]
 
 
+def _reference_stamp(library: Path, copy: Path, *, standalone: bool) -> str:
+    """Pin the closed snapshot, including older guides without a revision token."""
+    digest = scanner_evidence.digest(copy / pricedb.DB_FILE)
+    if not standalone:
+        return digest  # The cards and Activity already identify the source library.
+    source = library / pricedb.DB_FILE
+    if not source.is_file() or not pricedb.revision(copy):
+        return ""
+    st = source.stat()
+    return json.dumps([st.st_dev, st.st_ino, digest])
+
+
 def _require_same_library(library: Path, target: Path, rows: list[dict]) -> None:
     """Refuse to overwrite another library, a changed backup or a recoverable saved load."""
     try:
         _require_saved_evidence(library, target)
         if not catalogue_store.catalogue_exists(target):
+            if (target / pricedb.DB_FILE).is_file():
+                raise BackupError("The destination already contains a reference database. Choose another folder.")
             return
         # Never rewrite a destination's pending journal or rebuild a damaged
         # destination from its CSV before checking its permanent receipts.
         recovery_reservations.records(target, settled=True)
         catalogue_store.refresh_mirror(target)
-        cards = catalogue_store.read_catalogue(target / CATALOGUE_FILE)[1]
+        sheet = target / CATALOGUE_FILE
+        cards = catalogue_store.read_catalogue(sheet)[1]
+        if (target / pricedb.DB_FILE).is_file():
+            mark = catalogue_store.review_data(target, "SELECT value FROM meta WHERE key='reference_backup'")
+            if mark:
+                matches = mark[0][0] == _reference_stamp(library, target, standalone=not cards)
+            else:
+                matches = bool(cards)  # Older backups with cards predate stamps. The first update adds one.
+            if not matches:
+                raise BackupError("The destination has independent reference data. Keep both copies and choose "
+                                  "another folder.")
+        if not catalogue_store.csv_mirror() and sheet.is_file():
+            # The backup has its own export, even when the live library has no
+            # mirror. Never silently replace edits made to the destination copy.
+            meta = dict(catalogue_store.review_data(target, "SELECT key, value FROM meta"))
+            if (catalogue_store._mirror_hash(sheet) != catalogue_store._seen_sha256(meta)
+                    and catalogue_store._read_csv_raw(sheet)[1] != cards):
+                raise BackupError(f"{sheet} has independent edits. Keep both copies and choose another folder.")
     except (OSError, sqlite3.Error, scanner_evidence.CaptureError) as error:
         raise BackupError(f"Cannot verify the previous backup. Keep both copies. {error}") from error
     there, current = _scans(cards), _scans(rows)
@@ -506,7 +538,8 @@ def _require_closed(target: Path) -> None:
 def back_up(library: Path, destination: Path) -> tuple[int, int]:
     """Bring the backup of a library in ``destination`` up to date. Returns the files copied and the files in all."""
     library, destination = library.resolve(), destination.expanduser().resolve()
-    if not catalogue_store.catalogue_exists(library) and not (library / FAILED_SCANS_DIR).is_dir():
+    has_guide = (library / pricedb.DB_FILE).is_file()
+    if not catalogue_store.catalogue_exists(library) and not has_guide and not (library / FAILED_SCANS_DIR).is_dir():
         raise BackupError(f"{library} has no catalogue: there is nothing to back up")
     if not destination.is_dir():
         raise BackupError(f"Not a folder: {destination}")
@@ -525,14 +558,14 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
             raise BackupError(str(error)) from error
         expected = catalogue_store.read_catalogue(csv)
         has_catalogue = catalogue_store.catalogue_exists(library)
-        if not has_catalogue:
+        if not has_catalogue and not has_guide:
             # A jam on the first pass can leave the only copy of the pages in the
             # recovery queue. Never manufacture a catalogue in the source library.
             if not any(load.parent == SET_ASIDE or
                        (library / load).is_dir() and any(scanner_evidence.page_inventory(library / load))
                        for load in _saved_loads(library)):
                 raise BackupError(f"{library} has no catalogue or saved pages: there is nothing to back up")
-        elif not csv.exists():
+        elif has_catalogue and catalogue_store.csv_mirror() and not csv.exists():
             catalogue_store.export_csv(library)
         _require_closed(target)
         _require_same_library(library, target, expected[1])
@@ -598,6 +631,11 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         if (library / price.name).is_file():
             pricedb.backup_database(library / price.name, price)
             _verify(price)
+            mark = _reference_stamp(library, stage, standalone=not expected[1])
+            if not mark:
+                raise BackupError("Cannot verify the reference database before the first scan.")
+            with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("INSERT OR REPLACE INTO meta VALUES ('reference_backup', ?)", (mark,))
         _require_closed(target)
         archive = target / "catalogues"
         if archive.is_symlink():

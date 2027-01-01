@@ -34,7 +34,7 @@ def client(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def duplex(tmp_path, monkeypatch):
+def duplex(tmp_path, monkeypatch, csv_mirror):
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
     monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
     # Start with a valid quote before importing the checklist. A new read

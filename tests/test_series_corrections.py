@@ -82,6 +82,7 @@ def test_later_rival_reopens_review_for_an_inherited_series_only(tmp_path):
         assert api.update_card("148", {"player": CARD["player"]})["price_ungraded"] == "4.25"
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_spreadsheet_cannot_drop_series_review(tmp_path):
     with library(tmp_path) as api:
         api.update_card("148", {"year": "1995"})

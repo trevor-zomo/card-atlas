@@ -293,6 +293,7 @@ def pilot_folder(api, tmp_path, *cards):
     return folder
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_pull_list_blind_sorted_and_read_only_on_legacy_library(api, tmp_path):
     columns, rows = app.read_catalogue(api.library)
     rows[0]["position"], rows[2]["position"] = "10", "2"

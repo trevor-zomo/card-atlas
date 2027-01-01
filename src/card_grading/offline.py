@@ -4,7 +4,7 @@ USAGE:
     python -m card_grading.offline --library ./my_cards --output guide.json
 
 The app hands this out at ``/api/guide``, and the phone keeps it to name and price a card at a
-card show. It holds every card of every set that the library has a list of (``checklist.csv``),
+card show. It holds every card of every set that the library has a list of in ``prices.db``,
 by set and in the order of the card numbers:
 
     {"format": 1, "version": "5f0c...", "made_at": "2026-11-21T10:15:00", "cards": 11235,
@@ -54,11 +54,8 @@ SPORTLOTS_ASK = re.compile(r"^Raw Sportlots (EX/NM|NM|EX|VG|Good)(?=\s|$)")
 
 
 def signature(library: Path) -> tuple:
-    """Track CSV edits and committed imports. A SQLite checkpoint moves the same
-    rows from the write-ahead log into the database without changing the guide.
-    """
-    return (pricedb._file_sig(library / pricedb.CHECKLIST_FILE),
-            pricedb._file_sig(library / pricedb.GUIDE_FILE), pricedb.revision(library))
+    """Track changes to the offline guide independently of WAL checkpoints."""
+    return pricedb.signature(library)
 
 
 def _card(set_key: tuple[str, str], number: str, player: str, guide: prices.PriceGuide) -> dict:

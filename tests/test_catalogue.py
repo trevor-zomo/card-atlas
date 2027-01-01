@@ -28,6 +28,7 @@ def _sample_rows() -> tuple[list[str], list[dict[str, str]]]:
     return cols, rows
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_write_and_read_use_sqlite_and_mirror_csv(tmp_path: Path) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -45,6 +46,260 @@ def test_write_and_read_use_sqlite_and_mirror_csv(tmp_path: Path) -> None:
     assert catalogue.get_card(tmp_path, "missing") is None
 
 
+def test_review_writes_only_changed_cards_and_rolls_back_everything_on_failure(tmp_path):
+    path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    rows.extend(dict(rows[0], card_id=f"extra-{i}") for i in range(40))
+    catalogue.write_catalogue(path, cols, rows, sync_csv=False)
+    with contextlib.closing(sqlite3.connect(tmp_path / "cards.db")) as db:
+        db.execute("CREATE TABLE touched (op TEXT, card TEXT)")
+        for op, side in (("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")):
+            db.execute(f"CREATE TRIGGER log_{op} AFTER {op} ON cards BEGIN "
+                       f"INSERT INTO touched VALUES ('{op}', {side}.card_id); END")
+
+        def review(conn):
+            conn.execute("INSERT INTO identity_reviews VALUES ('test', '{}')")
+
+        rows[1]["player"] = "Corrected name"
+        before = catalogue.revision(tmp_path)
+        with pytest.raises(RuntimeError, match="late edit"):
+            def check():
+                raise RuntimeError("late edit")
+
+            catalogue.commit_review(tmp_path, review, (cols, rows), before_commit=check)
+        assert catalogue.revision(tmp_path) == before
+        assert not db.execute("SELECT * FROM identity_reviews").fetchall()
+        assert not db.execute("SELECT * FROM touched").fetchall()
+        assert not db.execute("SELECT 1 FROM card_identifications WHERE player='Corrected name'").fetchall()
+        assert catalogue.get_card(tmp_path, rows[1]["card_id"])["player"] == "Reggie Jackson"
+
+        catalogue.commit_review(tmp_path, review, (cols, rows))
+        assert db.execute("SELECT * FROM touched").fetchall() == [("UPDATE", rows[1]["card_id"])]
+        assert catalogue.revision(tmp_path) != before
+        assert db.execute("SELECT player FROM cards WHERE seq=1").fetchone() == ("Corrected name",)
+        assert db.execute("SELECT player FROM card_identifications JOIN card_scans USING (scan_id) "
+                          "WHERE card_seq=1 ORDER BY id").fetchall() == [("Reggie Jackson",), ("Corrected name",)]
+        version = catalogue.revision(tmp_path)
+        catalogue.commit_review(tmp_path, lambda db: None, (cols, rows))
+        assert catalogue.revision(tmp_path) == version
+        assert db.execute("SELECT COUNT(*) FROM touched").fetchone() == (1,)
+        removed = rows.pop(4)
+        rows.append(dict(removed, card_id="new-card"))
+        catalogue.write_catalogue(path, cols, rows, sync_csv=False)
+        assert db.execute("SELECT * FROM touched").fetchall()[1:] == [
+            ("DELETE", removed["card_id"]), ("INSERT", "new-card")]
+    assert catalogue.read_catalogue(path) == (cols, rows)
+
+
+def test_legacy_csv_is_imported_once_and_explicit_edits_preserve_omitted_data(tmp_path):
+    from card_grading import interchange
+
+    library = tmp_path / "cards"
+    library.mkdir()
+    path = library / "cards.csv"
+    columns, rows = _sample_rows()
+    _save_outside(path, columns, rows)
+    assert capture.read_catalogue(path) == (columns, rows)
+    revision = catalogue.revision(library)
+    edits = [{"card_id": rows[0]["card_id"], "player": "Updated"}]
+    _save_outside(path, ["card_id", "player"], edits)
+    assert capture.read_catalogue(path) == (columns, rows)
+    assert catalogue.snapshot_rows(library) == rows and catalogue.revision(library) == revision
+    catalogue.upsert_card(library, {"card_id": rows[1]["card_id"], "triage": "keep"})
+    rows[1]["triage"] = "keep"
+    assert catalogue._read_csv_raw(path)[1] == edits
+    args = ["--library", str(library)]
+    interchange.main([*args, "import-cards", str(path)])
+    changed = [rows[0] | edits[0], rows[1]]
+    assert capture.read_catalogue(path) == (columns, changed)
+    event, = activity.history(library)["items"]
+    assert event["can_undo"] and event["count"] == 1
+    export = tmp_path / "export"
+    interchange.main([*args, "export", str(export)])
+    assert catalogue._read_csv_raw(export / "cards.csv") == (columns, changed)
+    with pytest.raises(SystemExit, match="already exists"):
+        interchange.main([*args, "export", str(export)])
+    _save_outside(path, ["card_id", "player"], 2 * edits)
+    with pytest.raises(catalogue.CatalogueError, match="repeated"):
+        catalogue.import_csv(library, path)
+    activity.undo(app.CardApp(library), {"id": event["id"]})
+    # Reverting an identity clears any quotes fetched since the edit.
+    from card_grading import prices
+    restored, saved = capture.read_catalogue(path)
+    assert restored == [*columns, *prices.PRICE_COLUMNS]
+    assert saved == [row | dict.fromkeys(prices.PRICE_COLUMNS, "") for row in rows]
+    assert catalogue._read_csv_raw(path)[1] == 2 * edits
+
+
+@pytest.mark.parametrize("invalid", [
+    "card_id,player,player\nbox01-0001,a,b\n",
+    "card_id,player\nbox01-0001\n",
+    "card_id,player\nbox01-0001,a,b\n",
+    'card_id,player\nbox01-0001,"unfinished',
+])
+def test_rejected_spreadsheet_leaves_cards_and_activity_unchanged(tmp_path, invalid):
+    path = tmp_path / "cards.csv"
+    columns, rows = _sample_rows()
+    capture.write_catalogue(path, columns, rows)
+    version = catalogue.revision(tmp_path)
+    sheet = tmp_path / "import.csv"
+    sheet.write_text(invalid)
+    with pytest.raises(catalogue.CatalogueError):
+        catalogue.import_csv(tmp_path, sheet)
+    assert catalogue.revision(tmp_path) == version
+    assert capture.read_catalogue(path) == (columns, rows)
+    assert not activity.history(tmp_path)["items"]
+
+
+def test_late_change_to_imported_spreadsheet_rolls_back_activity_and_history(tmp_path, monkeypatch):
+    path = tmp_path / "cards.csv"
+    columns, rows = _sample_rows()
+    capture.write_catalogue(path, columns, rows)
+    sheet = tmp_path / "edit.csv"
+    sheet.write_text("card_id,player\nbox01-0001,Changed\n")
+    version = catalogue.revision(tmp_path)
+    old = catalogue.scan_history(tmp_path, rows[0]["card_id"])
+    record = activity._event
+
+    def change_source(*args, **kwargs):
+        record(*args, **kwargs)
+        sheet.write_text("card_id,player\nbox01-0001,Another\n")
+
+    monkeypatch.setattr(activity, "_event", change_source)
+    with pytest.raises(catalogue.CatalogueChanged, match="changed during import"):
+        catalogue.import_csv(tmp_path, sheet)
+    assert catalogue.revision(tmp_path) == version and not activity.history(tmp_path)["items"]
+    assert capture.read_catalogue(path) == (columns, rows)
+    assert catalogue.scan_history(tmp_path, rows[0]["card_id"]) == old
+
+
+def test_switching_mirroring_on_cannot_revert_native_edits(tmp_path, monkeypatch):
+    path = tmp_path / "cards.csv"
+    columns, rows = _sample_rows()
+    _save_outside(path, columns, rows)
+    capture.read_catalogue(path)
+    catalogue.upsert_card(tmp_path, {"card_id": rows[1]["card_id"], "player": "Corrected"})
+    _save_outside(path, columns, rows[:1])
+    monkeypatch.setenv("CARD_GRADING_CSV_MIRROR", "1")
+    with pytest.raises(catalogue.CatalogueChanged, match="newer changes"):
+        capture.read_catalogue(path)
+    with pytest.raises(catalogue.CatalogueChanged, match="newer changes"):
+        capture.write_catalogue(path, columns, rows)
+    assert catalogue._read_csv_raw(path) == (columns, rows[:1])
+    path.rename(tmp_path / "preserved.csv")
+    columns, saved = capture.read_catalogue(path)
+    assert [row["player"] for row in saved] == ["Nolan Ryan", "Corrected"]
+    capture.write_catalogue(path, columns, saved)
+    assert catalogue._read_csv_raw(path) == (columns, saved)
+    saved[0]["player"] = "Recent"
+    _save_outside(path, columns, saved)
+    assert capture.read_catalogue(path) == (columns, saved)
+
+
+def test_native_saves_and_backups_never_publish_a_source_mirror(tmp_path):
+    library, dest = tmp_path / "library", tmp_path / "dest"
+    dest.mkdir()
+    path = library / "cards.csv"
+    columns, rows = _sample_rows()
+    capture.write_catalogue(path, columns, rows)
+    assert not path.exists()
+    backup.back_up(library, dest)
+    assert not path.exists()
+    assert catalogue._read_csv_raw(dest / "library" / "cards.csv") == (columns, rows)
+    _save_outside(path, columns, rows[:1])
+    _corrupt(library / "cards.db")
+    with pytest.raises(catalogue.CatalogueError):
+        capture.read_catalogue(path)
+    assert not list(library.glob("cards.db.damaged-*"))
+
+
+def test_native_histories_follow_the_physical_scan_and_only_changed_stages(tmp_path, capsys):
+    import json
+
+    from card_grading import app_cards, interchange
+
+    path = tmp_path / "cards.csv"
+    columns, rows = _sample_rows()
+    rows[0].update(dpi="600", card_size="mini", scanned_at="then", front_file="a.jpg", back_file="b.jpg",
+                   centering_worst="56", read_by="hand", ai_model="first", read_media_sha256="read",
+                   front_backing_sha256="backing", measurement_revision="v1", feed_edge_ceilings="clear")
+    capture.write_catalogue(path, columns, rows)
+    with contextlib.closing(sqlite3.connect(tmp_path / "cards.db")) as db:
+        first, = db.execute("SELECT scan_id FROM card_scans WHERE card_seq=0").fetchone()
+
+        def counts():
+            return [db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in
+                    ("card_scans", "card_measurements", "card_identifications", "card_grades")]
+
+        assert counts() == [2, 1, 2, 2]
+        assert db.execute("SELECT dpi,card_size FROM card_scans WHERE scan_id=?", (first,)).fetchone() == (600, "mini")
+        db.execute("CREATE TABLE edits (card TEXT)")
+        db.execute("CREATE TRIGGER edited AFTER UPDATE ON cards BEGIN INSERT INTO edits VALUES (NEW.card_id); END")
+        catalogue.upsert_card(tmp_path, {"card_id": rows[0]["card_id"], "own_grade": "7.5"})
+        assert counts() == [2, 1, 2, 3]
+        assert db.execute("SELECT * FROM edits").fetchall() == [(rows[0]["card_id"],)]
+        assert catalogue.get_card(tmp_path, rows[1]["card_id"])["own_grade"] == ""
+        columns, rows = capture.read_catalogue(path)
+        assert rows[1]["own_grade"] == ""
+        rows.reverse()
+        capture.write_catalogue(path, columns, rows)
+        assert counts() == [2, 1, 2, 3]
+        assert db.execute("SELECT card_seq FROM card_scans WHERE scan_id=?", (first,)).fetchone() == (1,)
+        rows[1]["centering_worst"] = ""
+        rows[1]["triage"] = "pass"
+        activity.commit(tmp_path, "Clear measurement", (columns, rows))
+        assert counts() == [2, 2, 2, 3]
+        assert db.execute("SELECT centering_worst FROM card_measurements ORDER BY id").fetchall() == [(56,), (None,)]
+        catalogue.upsert_card(tmp_path, {"card_id": rows[1]["card_id"], "image_revision": "new", "ai_grade": "6"})
+        assert counts() == [3, 3, 3, 4]
+        assert db.execute("SELECT card_seq FROM card_scans WHERE scan_id=?", (first,)).fetchone() == (None,)
+        assert db.execute("SELECT ai_grade,own_grade FROM card_grades WHERE scan_id=? ORDER BY id", (first,)
+                          ).fetchall() == [(8, None), (8, 7.5)]
+        interchange.main(["--library", str(tmp_path), "history", rows[1]["card_id"]])
+        before, after = json.loads(capsys.readouterr().out)
+        assert not before["current"] and after["current"]
+        assert before["front_backing_sha256"] == "backing"
+        assert before["identifications"][0]["read_media_sha256"] == "read"
+        measurement = before["measurements"][0]
+        assert set(app_cards.MEASURE_COLUMNS) - {"scan_grade"} <= measurement.keys()
+        assert measurement["measurement_revision"] == "v1" and measurement["feed_edge_ceilings"] == "clear"
+        assert before["measurements"][-1]["centering_worst"] is None
+        assert after["grades"][-1]["ai_grade"] == 6 and after["identifications"][-1]["player"] == "Nolan Ryan"
+        catalogue.delete_card(tmp_path, rows[1]["card_id"])
+        assert db.execute("SELECT COUNT(*) FROM card_scans WHERE card_seq IS NOT NULL").fetchone() == (1,)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_existing_version_one_catalogue_gets_a_single_baseline_without_rewriting_rows(tmp_path):
+    import json
+
+    columns, rows = _sample_rows()
+    path = tmp_path / "cards.db"
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        db.executescript(catalogue._SCHEMA_SQL)
+        db.executemany("INSERT INTO meta VALUES (?, ?)", [("schema_version", "1"), ("revision", "old"),
+                                                          ("columns_json", json.dumps(columns))])
+        db.executemany("INSERT INTO cards (seq, card_id, data_json) VALUES (?, ?, ?)",
+                       [(i, row["card_id"], json.dumps(row)) for i, row in enumerate(rows)])
+        db.execute("CREATE TRIGGER guard BEFORE UPDATE ON cards BEGIN SELECT RAISE(ABORT, 'rewritten'); END")
+    for _ in range(2):
+        assert catalogue.read_catalogue(tmp_path / "cards.csv") == (columns, rows)
+        assert catalogue.revision(tmp_path) == "old"
+        assert catalogue.review_data(tmp_path, "SELECT COUNT(*) FROM card_scans") == [(2,)]
+        assert catalogue.review_data(tmp_path, "SELECT COUNT(*) FROM card_identifications") == [(2,)]
+        assert catalogue.review_data(tmp_path, "SELECT ai_grade FROM card_grades ORDER BY id") == [(8,), (9,)]
+        assert catalogue.review_data(tmp_path, "SELECT COUNT(*) FROM card_measurements") == [(0,)]
+
+
+def test_snapshot_reorders_and_repeated_ids_do_not_merge_physical_rows(tmp_path):
+    path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    for target in (rows, rows[::-1], [rows[1], rows[0], rows[1]], rows[:1], [], rows):
+        catalogue.write_catalogue(path, cols, target, sync_csv=False)
+        assert catalogue.read_catalogue(path) == (cols, target)
+
+
+@pytest.mark.usefixtures("csv_mirror")
 def test_external_csv_edit_is_detected_and_reimported(tmp_path: Path) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -112,6 +367,7 @@ def _corrupt(path: Path) -> None:
     path.write_bytes(b"this is not a database " * 200)
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_without_csv_sync_a_change_is_kept_beside_an_older_csv(tmp_path: Path, monkeypatch) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -145,6 +401,7 @@ def test_without_csv_sync_a_change_is_kept_beside_an_older_csv(tmp_path: Path, m
     assert capture.read_catalogue(csv_path)[1][0]["player"] == "Edited By Hand"
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_library_of_the_database_alone_has_a_catalogue(tmp_path: Path, monkeypatch) -> None:
     assert not capture.catalogue_exists(tmp_path)
     cols, rows = _sample_rows()
@@ -175,6 +432,7 @@ def test_a_library_of_the_database_alone_has_a_catalogue(tmp_path: Path, monkeyp
 
 
 @pytest.mark.parametrize("cards_alone", [False, True])
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_damaged_database_is_set_aside_and_made_anew(tmp_path: Path, cards_alone) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -201,6 +459,7 @@ def test_a_damaged_database_is_set_aside_and_made_anew(tmp_path: Path, cards_alo
 
 
 @pytest.mark.parametrize("length_first", [False, True])
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_backup_that_is_being_copied_back_is_not_taken_for_a_damaged_database(tmp_path: Path, length_first) -> None:
     csv_path, db_path = tmp_path / "cards.csv", tmp_path / "cards.db"
     cols, rows = _sample_rows()
@@ -247,6 +506,7 @@ def test_a_damaged_database_may_name_any_length(tmp_path: Path, monkeypatch, sta
     assert catalogue._being_copied(path) is copying
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_database_that_cannot_be_written(tmp_path: Path, monkeypatch) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -291,6 +551,7 @@ def test_an_only_copy_that_cannot_be_read_is_not_an_empty_library(tmp_path: Path
             raise AssertionError("a database that cannot be read passed for an empty library")
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_upsert_keeps_what_it_is_not_given_and_every_row_gets_a_new_column(tmp_path: Path) -> None:
     cols, rows = _sample_rows()
     capture.write_catalogue(tmp_path / "cards.csv", cols, rows)
@@ -356,6 +617,7 @@ def _save_outside(csv_path: Path, cols: list[str], rows: list[dict], encoding: s
     os.utime(csv_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_an_edit_from_outside_is_listed_in_activity_and_can_be_undone(tmp_path: Path) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -380,6 +642,7 @@ def test_an_edit_from_outside_is_listed_in_activity_and_can_be_undone(tmp_path: 
     assert activity.history(tmp_path)["items"] == events
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_card_that_comes_back_with_an_earlier_file_stands_in_its_place(tmp_path: Path) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -406,6 +669,7 @@ def test_a_card_that_comes_back_with_an_earlier_file_stands_in_its_place(tmp_pat
     lambda data: data.replace(b"card_id", b"Card", 1),             # another table
     lambda data: data.replace(b"Nolan", "Nol\u00e1n".encode("cp1252"), 1),
 ], ids=["empty", "no cards", "half", "no card_id", "not UTF-8"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_file_that_is_no_finished_list_of_the_cards_does_not_replace_them(tmp_path: Path, spoil) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -423,6 +687,7 @@ def test_a_file_that_is_no_finished_list_of_the_cards_does_not_replace_them(tmp_
 
 @pytest.mark.parametrize("how", [dict(encoding="utf-8-sig"), dict(encoding="utf-8-sig", delimiter=";"),
                                  dict(delimiter="\t")], ids=["mark", "semicolons", "tabs"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_file_as_a_spreadsheet_saves_it_reads_the_same(tmp_path: Path, how) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -432,6 +697,7 @@ def test_a_file_as_a_spreadsheet_saves_it_reads_the_same(tmp_path: Path, how) ->
     assert capture.read_catalogue(csv_path) == (cols, rows)
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_rows_from_before_an_edit_outside_are_not_written_over_it(tmp_path: Path) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -456,6 +722,7 @@ def test_rows_from_before_an_edit_outside_are_not_written_over_it(tmp_path: Path
     assert catalogue.count_cards(tmp_path) == 3
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_library_that_was_moved_was_not_edited(tmp_path: Path, monkeypatch) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -471,6 +738,7 @@ def test_a_library_that_was_moved_was_not_edited(tmp_path: Path, monkeypatch) ->
     assert not activity.history(tmp_path)["items"]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_library_of_an_earlier_version_that_was_moved_was_not_edited(tmp_path: Path, monkeypatch) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -485,6 +753,7 @@ def test_a_library_of_an_earlier_version_that_was_moved_was_not_edited(tmp_path:
     assert capture.read_catalogue(csv_path)[1] == rows
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_file_from_before_an_earlier_version_worked_on_is_an_edit(tmp_path: Path) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -502,6 +771,7 @@ def test_a_file_from_before_an_earlier_version_worked_on_is_an_edit(tmp_path: Pa
     assert activity.history(tmp_path)["items"][0]["title"] == "Edited cards.csv outside the app"
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_an_edit_that_another_program_took_over_first_is_not_taken_over_again(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("CARD_GRADING_NO_CSV_SYNC", "1")
     csv_path = tmp_path / "cards.csv"
@@ -524,6 +794,7 @@ def test_an_edit_that_another_program_took_over_first_is_not_taken_over_again(tm
     assert (got[0]["player"], got[1]["triage"]) == ("Nolan Ryan Jr", "pass")
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_saves_go_on_in_the_file_while_the_database_is_busy(tmp_path: Path, monkeypatch) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()

@@ -3,18 +3,12 @@
 USAGE:
     card-grading-prices --library ./my_cards
 
-The prices come from the library's own price guide, which costs nothing: ``price_guide.csv``, a
-list of the cards of a set that are worth something, which you fill from what is published about
-the set (a "most valuable cards" list, sold listings):
+The local price guide and checklists live in prices.db. Use card-grading-sets to add a set or
+fill missing prices from a partial list. An existing price_guide.csv imports once on first use.
+Use card-grading-storage to export or explicitly replace the local lists.
 
-    year,brand,card_number,player,price_ungraded,price_psa8,price_psa9,price_psa10,source,as_of
-    1981,FLEER,650,REGGIE JACKSON,2,,19,147,oldsportscards.com top 20,2026-11-12
-
-A price that is not known stays empty: lists of older sets give the price of a PSA 8 or 9, as
-hardly any of their cards are a 10. A card of a set that the guide covers but does not list gets
-no prices (the lists are seldom complete, so that does not make it a common card); a card of a
-set that the guide does not cover is reported, so that you know which sets still need a look. The
-command starts a guide with only its header when the library has none.
+Unknown prices stay empty. A price missing from a list does not establish a card's rarity.
+The command reports sets for which the guide has no entries.
 
 A card is looked up by its year, maker and card number. When the card was read with certainty
 (it has a code), the player that the guide names for that number has to be the card's: a card
@@ -47,7 +41,7 @@ from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
-from card_grading import duplicates, identify, identity_drafts, miscut, pricedb, protection, scan_backing
+from card_grading import catalogue, duplicates, identify, identity_drafts, miscut, pricedb, protection, scan_backing
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, pair_flagged, read_catalogue
 from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words, paired_name
 from card_grading.pricedb import printing_label
@@ -98,7 +92,16 @@ def _key(row: dict) -> tuple[str, str, str]:
 
 
 def load_guide(library: Path) -> list[dict]:
-    """The rows of the library's price guide. A library without one gets a guide with only its header."""
+    """Return the local guide, including blank prices, variations and provenance."""
+    if not catalogue.csv_mirror():
+        try:
+            return next((list(rows) for name, _, rows in pricedb.local_lists(library) if name == GUIDE_FILE), [])
+        except pricedb.PriceDbError as error:
+            raise PriceError(str(error)) from error
+    try:
+        pricedb.check_list_mirrors(library)
+    except pricedb.PriceDbError as error:
+        raise PriceError(str(error)) from error
     path = library / GUIDE_FILE
     if not path.is_file():
         with catalogue_lock(library):
@@ -1283,9 +1286,9 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
         return {}
     # Only an explicit selection settles the edition. An automatically sourced amount
     # still depends on having the correct physical front and back.
-    catalogue = rows if catalogue_rows is None else catalogue_rows
-    disputed = (_disputed_pairs(library, catalogue) if holds is None else
-                duplicates.linked_owners(catalogue, {cid for cid, reason in holds.items() if reason == "pair"}))
+    inventory = rows if catalogue_rows is None else catalogue_rows
+    disputed = (_disputed_pairs(library, inventory) if holds is None else
+                duplicates.linked_owners(inventory, {cid for cid, reason in holds.items() if reason == "pair"}))
     withheld = {r["card_id"]: PAIR_QUOTE for r in quoted if r["card_id"] in disputed or _disputed_pair(r)}
     candidates = [r for r in quoted if r.get("card_code") and r["card_id"] not in withheld
                   and (not sets.chosen_set(r) or _from_guide(r))]
@@ -1298,7 +1301,9 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
                 return withheld  # legacy catalogue without local reference files
             raise pricedb.PriceDbError("The local lists changed while checking prices.")
         signature = offline.signature(library)
-        if signature[:2] != before[:2] or not signature[2]:
+        # The first import retires its input files from the signature. Only
+        # active spreadsheet inputs can invalidate the saved snapshot.
+        if not signature[2] or (signature[:2] != before[:2] and (catalogue.csv_mirror() or any(signature[:2]))):
             raise pricedb.PriceDbError("The local lists changed while checking prices.")
         medians = _set_multiples(library, signature)
         with pricedb.SqliteChecklist(library) as checklist, pricedb.SqliteGuide(library) as guide:
@@ -1497,7 +1502,8 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
             elif result["price_note"] == NOTE_NO_GUIDE:
                 uncovered.add(f"{row.get('year')} {(row.get('brand') or '').title()}")
         if uncovered:
-            say(f"The price guide ({GUIDE_FILE}) does not cover: {', '.join(sorted(uncovered))}")
+            guide_name = GUIDE_FILE if catalogue.csv_mirror() else pricedb.DB_FILE
+            say(f"The price guide ({guide_name}) has no entries for {', '.join(sorted(uncovered))}")
         if rows != before:
             from card_grading import activity
 

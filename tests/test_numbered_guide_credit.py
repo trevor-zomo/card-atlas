@@ -57,6 +57,7 @@ def test_legacy_raw_receipt_in_state_detail_and_csv_never_imports_the_graded_pri
         assert app.read_catalogue(tmp_path)[1] == before
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_raw_projection_needs_the_whole_current_decision(tmp_path):
     row = receipt(tmp_path)
     issues = prices.price_issues(tmp_path, [row])

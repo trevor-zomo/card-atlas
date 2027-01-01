@@ -57,10 +57,9 @@ def _guide(library: Path) -> bytes:
             db.row_factory = sqlite3.Row
             if not pricedb._get_meta(db, "revision"):
                 raise ApiError(UNREADY)
-            for name, key in ((pricedb.GUIDE_FILE, "guide_csv_sig"), (pricedb.CHECKLIST_FILE, "checklist_csv_sig")):
-                path = library / name
-                if (path.is_symlink()
-                        or pricedb._csv_digest(path, pricedb._file_sig(path)) != pricedb._get_meta(db, key)):
+            for kind, name in (("guide", pricedb.GUIDE_FILE), ("checklist", pricedb.CHECKLIST_FILE)):
+                if ((catalogue.csv_mirror() and (library / name).is_symlink())
+                        or pricedb.needs_import(db, library, kind)):
                     raise ApiError(UNREADY)
             with closing(sqlite3.connect(local / pricedb.DB_FILE)) as frozen:
                 db.backup(frozen)
@@ -91,9 +90,11 @@ def _snapshot(library: Path) -> _Snapshot:
     path = library / catalogue.CATALOGUE_FILE
     with _database(library, catalogue.CATALOGUE_DB_FILE) as db:
         meta = catalogue._get_meta(db)
-        mirror = catalogue._mirror_hash(path)
-        if (not meta.get("revision") or path.is_symlink() or mirror != catalogue._seen_sha256(meta)
-                or not catalogue._db_matches_csv(meta, catalogue._csv_signature(path))
+        mirror = catalogue.mirror_revision(path)
+        pending_edit = catalogue.csv_mirror() and (
+            path.is_symlink() or mirror != catalogue._seen_sha256(meta)
+            or not catalogue._db_matches_csv(meta, catalogue._csv_signature(path)))
+        if (not meta.get("revision") or pending_edit
                 or db.execute("SELECT 1 FROM import_publications UNION ALL SELECT 1 FROM image_recovery").fetchone()):
             raise ApiError(UNREADY)
         columns, rows = catalogue._read_db_rows(db, meta)
@@ -186,7 +187,7 @@ def run(library: Path, helper: Path, *, batch="", card_ids=(), flag_disputes=Fal
                     if observed[cid].binding and not audit.current(root, rows[cid], observed[cid]):
                         raise ApiError(CHANGED)
                 if (offline.signature(root) != signature
-                        or catalogue._mirror_hash(root / catalogue.CATALOGUE_FILE) != current.mirror):
+                        or catalogue.mirror_revision(root / catalogue.CATALOGUE_FILE) != current.mirror):
                     raise ApiError(CHANGED)
 
             check(observed, current.journal)

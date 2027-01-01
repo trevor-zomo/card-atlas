@@ -4,7 +4,7 @@ from contextlib import closing
 
 import pytest
 
-from card_grading import activity, app, evidence_checks, pricedb, prices, specimens
+from card_grading import activity, app, evidence_checks, pricedb, prices, sets, specimens
 from card_grading.app_settings import ApiError
 from test_api_product_conflicts import TOPPS, card, catalogue, prepare
 from test_guide_quote_recheck import edit_guide
@@ -40,13 +40,19 @@ def test_undo_refuses_a_changed_link_before_rechecking_quotes(tmp_path):
 
 
 @pytest.mark.parametrize("linked", [False, True])
-def test_undo_rechecks_surviving_rows_before_restoring_guide_quote(tmp_path, linked):
+@pytest.mark.parametrize("mirror", [False, True])
+def test_undo_rechecks_surviving_rows_before_restoring_guide_quote(tmp_path, linked, mirror, monkeypatch):
+    if mirror:
+        monkeypatch.setenv("CARD_GRADING_CSV_MIRROR", "1")
     with ready(tmp_path) as api:
         if linked:
             original, = catalogue(tmp_path)
             app.write_catalogue(tmp_path, [], [original, second_pass(original)])
         entry = api.update_card("test", {"price_ungraded": "7.77"})
-        edit_guide(tmp_path, price_ungraded="32")
+        if mirror:
+            edit_guide(tmp_path, price_ungraded="32")
+        else:
+            sets.add_set(tmp_path, "1996", "Topps", ["Alex Smith #250|32|||150"], "base")
         before = collision(tmp_path, linked=linked)
         activity.undo(api, {"id": entry["activity_id"]})
     row, *remaining = catalogue(tmp_path)

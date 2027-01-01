@@ -191,6 +191,7 @@ def test_only_an_independent_local_number_check_can_clear_a_nearby_year_for_twin
     "unread-number", "wrong-number", "different-name", "warning", "note", "weak", "dispute",
     "not-twins", "one-option", "other-title", "other-maker", "other-year", "price-only", "sport",
 ])
+@pytest.mark.usefixtures("csv_mirror")
 def test_mac_size_cannot_settle_other_doubts(enabled, monkeypatch, issue):
     payload = size_pair(enabled, other="Joe Morgan" if issue == "other-title" else "Pete Rose")
     reading = payload["reading"]
@@ -801,6 +802,7 @@ def test_mac_reader_keeps_conflicting_labels_for_review(enabled, monkeypatch, pr
 
 @pytest.mark.parametrize("mode", ["bare-name", "alias", "price-only", "other-year", "wrong-sport", "wrong-team",
                                   "disputed", "missing-back", "unknown-maker", "unrelated", "exact-team"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_mac_reader_checks_other_issuers_both_face_names_and_the_sport(enabled, monkeypatch, mode):
     reading = copy.deepcopy(READ)
     if mode in ("bare-name", "alias"):
@@ -841,6 +843,7 @@ def test_mac_reader_checks_other_issuers_both_face_names_and_the_sport(enabled, 
 
 @pytest.mark.parametrize("method", ["replace", "rewrite"])
 @pytest.mark.parametrize("when", ["read", "commit"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_guide_change_preserving_mtime_and_length_cannot_bind_an_older_reader_reply(enabled, monkeypatch, method, when):
     guide = enabled.library / prices.GUIDE_FILE
     old = guide.stat()
@@ -895,6 +898,7 @@ def test_dispute_hides_an_unknown_source_without_deleting_the_saved_amount(enabl
 
 @pytest.mark.parametrize("competitor", ["year", "publisher", "title", "alias", "price-only", "two-digits",
                                          "shorter", "same-number", "number", "wrong", "confirmed", "review"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_number_with_a_nearby_year_needs_the_independent_read(enabled, competitor):
     other = {"two-digits": "331", "shorter": "32", "same-number": "320"}.get(competitor, "321")
     maker = "Topps Football" if competitor == "publisher" else "Topps"

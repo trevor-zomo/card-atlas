@@ -1,4 +1,3 @@
-import csv
 import json
 import threading
 import urllib.request
@@ -35,8 +34,7 @@ def add_cards(tmp_path, library, name, cards):
 
 
 def catalogue(library):
-    with open(library / "cards.csv", newline="") as f:
-        return {row["card_id"]: row for row in csv.DictReader(f)}
+    return {row["card_id"]: row for row in capture.read_catalogue(library / "cards.csv")[1]}
 
 
 def test_a_fingerprint_does_not_depend_on_how_the_card_lies():

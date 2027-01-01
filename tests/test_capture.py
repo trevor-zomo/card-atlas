@@ -1,5 +1,4 @@
 import base64
-import csv
 import io
 import os
 import struct
@@ -51,8 +50,7 @@ def save(image, path, dpi=300):
 
 
 def read_catalogue(library):
-    with open(library / capture.CATALOGUE_FILE, newline="") as f:
-        return list(csv.DictReader(f))
+    return capture.read_catalogue(library / capture.CATALOGUE_FILE)[1]
 
 
 def names(card_scans):

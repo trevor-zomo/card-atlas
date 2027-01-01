@@ -25,6 +25,7 @@ from typing import NamedTuple
 
 from card_grading import (
     capture_quality,
+    card_store,
     catalogue,
     grader,
     grading_plan,
@@ -586,7 +587,8 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
 
     def save(db):
         nonlocal result
-        old = {cid: json.loads(raw) for cid, raw in db.execute("SELECT card_id,data_json FROM cards ORDER BY seq")}
+        snapshot = card_store.Snapshot.read(db)
+        old = snapshot.cards
         new = {r["card_id"]: r for r in rows} if update is not None else old
         ids = set(subjects)
         deltas = {}
@@ -595,6 +597,8 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
                 raise catalogue.CatalogueChanged("Check cards.csv for missing or repeated card IDs. "
                                                  "The saved catalogue is unchanged.")
             for cid in old.keys() | new.keys():
+                if old.get(cid) == new.get(cid):
+                    continue
                 a, b = _sparse(old.get(cid, {})), _sparse(new.get(cid, {}))
                 if a != b:
                     deltas[cid] = {k: [a.get(k, ""), b.get(k, "")] for k in sorted(a.keys() | b.keys())
@@ -625,7 +629,7 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
                 readonly = sorted(_pending_readonly(modes[0], images))
             db.execute("DELETE FROM image_recovery")
         if not deltas and before == after and (images or {}) == photos and not run_id:
-            return
+            return snapshot
         links = _links(new.values())
         cards = {}
         indices = {cid: i for i, cid in enumerate(old)} if old.keys() - new.keys() else {}
@@ -637,6 +641,11 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
                 item["review"] = before.get(cid, {})
                 item["new_review"] = after.get(cid, {})
             if cid not in new and cid in old:
+                # Undo should reconnect the actual scan, even if its old slot has since been reused.
+                scan = db.execute("SELECT scan_id FROM card_scans WHERE card_id=? AND card_seq IS NOT NULL",
+                                  (cid,)).fetchone()
+                if scan:
+                    item["scan_id"] = scan[0]
                 item["index"] = i = indices[cid]
                 item["previous"] = order[i - 1] if i else ""
                 item["next"] = order[i + 1] if i + 1 < len(order) else ""
@@ -652,6 +661,7 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
         result = event_id
         if after_record:
             after_record(db, event_id)
+        return snapshot
 
     writer = store or catalogue.commit_review
     if before_commit is None:
@@ -994,6 +1004,13 @@ def undo(app, options: dict) -> dict:
             title = f"Restored {count} cards" if count > 1 else "Restored card"
             _event(db, undo_id, "undo", title if restored else "Undid · " + event["title"],
                    cards, event["card_id"], event["player"], undo_record)
+            if count:
+                snapshot = card_store.Snapshot.read(db)
+                snapshot.restored = {
+                    cid: (item["scan_id"], {key: values[0] for key, values in item["values"].items()})
+                    for cid, item in cards.items() if "index" in item and "scan_id" in item
+                }
+                return snapshot
 
         with media(library, saved["images"]):
             readonly = _readonly_originals(saved.get("readonly_originals", []), saved["originals"])

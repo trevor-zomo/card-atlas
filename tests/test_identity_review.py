@@ -84,7 +84,7 @@ def test_cleanup_clue_requires_independent_evidence_without_dismissing_a_pair_ch
         workspace, monkeypatch, front, back, number, size, clue):
     api = workspace
     monkeypatch.setattr(review.match_evidence, "scan_size", lambda *_: size)
-    before = (api.library / "cards.csv").read_bytes()
+    before = app.read_catalogue(api.library)
     evidence = dict(front=front, back=back, number=number)
     action(api, review.detail(api, "A"), "stage", reading=CARD | dict(evidence=evidence), suggestions=[CARD])
     step = api.state()["home"]["cleanup"]["current"]
@@ -92,7 +92,7 @@ def test_cleanup_clue_requires_independent_evidence_without_dismissing_a_pair_ch
     assert step.get("clue") == (CARD if clue else None)
     with pytest.raises(app.ApiError, match="Check that"):
         action(api, review.detail(api, "A"), "confirm", fields=CARD)
-    assert (api.library / "cards.csv").read_bytes() == before
+    assert app.read_catalogue(api.library) == before
 
 
 @pytest.mark.parametrize(("number", "shown"), [("121", True), ("", False), ("320", False)])
@@ -109,9 +109,10 @@ def test_cleanup_repeated_rookie_title_needs_the_printed_number(workspace, monke
     assert step.get("clue") == (candidate if shown else None)
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_scoped_job_stages_and_confirmation_prices_without_overwriting(workspace, monkeypatch):
     api = workspace
-    original = (api.library / "cards.csv").read_bytes()
+    original = app.read_catalogue(api.library)
     calls = []
 
     def reader(row, library, url, model, back_rotation, turn_images, found, *, decoded):
@@ -129,7 +130,7 @@ def test_scoped_job_stages_and_confirmation_prices_without_overwriting(workspace
     review.read_missing(api, {"batch": "box"})
     wait(api)
     assert calls == ["A"]
-    assert (api.library / "cards.csv").read_bytes() == original
+    assert app.read_catalogue(api.library) == original
     detail = review.detail(app.CardApp(api.library), "A")
     assert detail["status"] == "suggested"
     assert detail["front_rotation"] == 270 and detail["back_rotation"] == 180
@@ -176,7 +177,7 @@ def test_connected_reader_only_suggests_a_verified_checklist_match(workspace, mo
     elif change == "different-size":
         Image.new("RGB", (750, 1050)).save(api.library / "back.jpg", dpi=(300, 300))
     monkeypatch.setattr(identify, "_identify_row", lambda *a, **kw: (reading, False, ""))
-    before = (api.library / "cards.csv").read_bytes()
+    before = app.read_catalogue(api.library)
     review.read_missing(api, {"card_id": "A"})
     wait(api)
     shown = review.detail(api, "A")
@@ -186,7 +187,7 @@ def test_connected_reader_only_suggests_a_verified_checklist_match(workspace, mo
     if status == "suggested":
         assert shown["candidates"][0]["brand"] == "TOPPS MINI"
         assert "Measured size matches" in shown["candidates"][0]["reasons"]
-    assert before == (api.library / "cards.csv").read_bytes()
+    assert before == app.read_catalogue(api.library)
 
 
 def test_manual_confirmation_checks_face_sizes_even_before_reading(workspace):
@@ -242,7 +243,7 @@ def test_a_checklist_does_not_offer_the_first_name_printed_on_it(workspace):
 
 def test_mismatched_faces_cannot_be_confirmed_by_a_shortcut_or_an_old_client(workspace):
     api = workspace
-    before = (api.library / "cards.csv").read_bytes()
+    before = app.read_catalogue(api.library)
     action(api, review.detail(api, "A"), "stage",
            reading=CARD | {"evidence": dict(front="HANK AARON", back="PETE ROSE", number="320")},
            suggestions=[CARD])
@@ -253,7 +254,7 @@ def test_mismatched_faces_cannot_be_confirmed_by_a_shortcut_or_an_old_client(wor
     for extra in ({}, {"checked_pair": "false"}, {"checked_pair": False}):
         with pytest.raises(app.ApiError, match="physical card"):
             action(api, shown, "confirm", fields=CARD, **extra)
-    assert before == (api.library / "cards.csv").read_bytes()
+    assert before == app.read_catalogue(api.library)
     action(api, shown, "later")
     with pytest.raises(app.ApiError, match="changed"):
         action(api, shown, "confirm", fields=CARD, checked_pair=True)
@@ -369,10 +370,10 @@ def test_stale_suggestions_cannot_overwrite_edits_or_new_scans(workspace, change
         columns, rows = app.read_catalogue(api.library)
         next(r for r in rows if r["card_id"] == "A")["scanned_at"] = "new"
         app.write_catalogue(api.library, columns, rows)
-    before = (api.library / "cards.csv").read_bytes()
+    before = app.read_catalogue(api.library)
     with pytest.raises(app.ApiError, match="changed"):
         action(api, item, "confirm", fields=CARD)
-    assert (api.library / "cards.csv").read_bytes() == before
+    assert app.read_catalogue(api.library) == before
     if change != "hand":
         assert not review.detail(api, "A")["read"]
 

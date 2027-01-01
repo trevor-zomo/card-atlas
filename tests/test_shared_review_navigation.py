@@ -289,7 +289,7 @@ def test_identity_decide_blocks_shared_card_without_corrupting_reviews_or_images
     _share_a_and_b(api, "dot")
     detail = identity_review.detail(api, "A")
     before_records = identity_drafts.records(api.library)
-    before_csv = (api.library / "cards.csv").read_bytes()
+    before_csv = app.read_catalogue(api.library)
     before_front = (api.library / "images/box/A_front.jpg").read_bytes()
 
     for payload in (
@@ -308,7 +308,7 @@ def test_identity_decide_blocks_shared_card_without_corrupting_reviews_or_images
     assert bad.value.status == 400
 
     assert identity_drafts.records(api.library) == before_records
-    assert (api.library / "cards.csv").read_bytes() == before_csv
+    assert app.read_catalogue(api.library) == before_csv
     assert (api.library / "images/box/A_front.jpg").read_bytes() == before_front
     # Cleanup and Inbox remain fully functional afterwards.
     started = _cleanup_act(api, api.state(), "start")
