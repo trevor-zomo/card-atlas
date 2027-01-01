@@ -1,6 +1,7 @@
 // Each pass is an explicit user action in the existing scanner lane. Never change stack preferences.
 let calibrationData = null, calSlot = "", calShown = "", calLoading = false, calSubmitting = false;
 let calLastJob = null, calRequest = 0, calPosition = 1;
+let calDriverChosen = false;
 const calKey = (profile, edge) => profile + "/" + edge;
 const calFeed = () => $("cal-feed").value === "short" ? "short" : "long";
 const calFlipped = () => $("cal-face").value === "flipped";
@@ -47,7 +48,23 @@ const calSlots = () => calProfiles().flatMap(p => ["A", "B"].map(e => calKey(p.i
 
 const usableCalibration = run => !!run?.usable && !run.sourceFailed && !calibrationData?.comparison?.paused;
 
+function newCalibrationProfile(speed) {
+  const device = listedScanner($("cal-device").value);
+  if (calibrationData.session !== "new" || calibrationData.runs.length || !calibrationData.card_driver ||
+      !pilotAvailable || !device || !fastFoto680(device)) return;
+  for (const mode of ["overscan-end", "overscan"]) {
+    if (!calSupports(mode)) continue;
+    const profile = calibrationData.profiles.find(p => p.dpi === 600 && p.card_mode === mode && p.speed === speed);
+    if (profile) return profile;
+  }
+}
+
 function nextCalibrationSlot() {
+  const preferred = calCardDriver() && newCalibrationProfile($("cal-speed").value);
+  if (preferred) {
+    calSlot = calKey(preferred.id, "A");
+    return;
+  }
   const completed = new Map(calibrationData.runs.filter(calCurrent).map(r => [calKey(r.profile, r.edge), usableCalibration(r)]));
   calSlot = calSlots().find(key => !completed.get(key) &&
     calSupports(calProfile(key.split("/")[0]).card_mode)) || "";
@@ -107,6 +124,7 @@ function renderScannerCheck() {
 }
 
 function updateCalibrationSettings(speed = $("cal-speed").value, options = calOptions()) {
+  if (!calDriverChosen && newCalibrationProfile("default")) $("cal-driver").value = "card";
   const offered = calCheck()?.speeds || [];
   const saved = calibrationData.runs.map(r => calProfile(r.profile).speed);
   const choices = Object.keys(calSpeeds).filter(s => s === "default" || offered.includes(s) || saved.includes(s));
@@ -227,6 +245,7 @@ async function loadCalibration(session = "", keepSelection = false) {
     calShown = latest?.id || "";
     calPosition = 1;
     if (!keepSelection) {
+      calDriverChosen = false;
       $("cal-feed").value = latest ? latest.feed || "long" : "short";
       $("cal-face").value = latest?.flipped ? "flipped" : "original";
     }
@@ -710,7 +729,10 @@ $("calibration").addEventListener("toggle", () => {
 });
 $("cal-refresh").onclick = () => loadScanners(true);
 $("cal-device").onchange = () => updateCalibrationSettings("default", {});
-$("cal-driver").onchange = () => updateCalibrationSettings();
+$("cal-driver").onchange = () => {
+  calDriverChosen = true;
+  updateCalibrationSettings();
+};
 $("cal-quality").onchange = $("cal-double-feed").onchange =
 $("cal-speed").onchange = $("cal-feed").onchange = $("cal-face").onchange = () => {
   nextCalibrationSlot();

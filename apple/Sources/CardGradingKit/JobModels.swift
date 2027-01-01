@@ -592,6 +592,11 @@ public struct ScannerInfo: Codable, Sendable, Equatable, Identifiable {
     public var label: String
     public var preferred: Bool
 
+    var isFastFoto680: Bool {
+        preferred && FeederProfile.acceptsPilotDevice(device)
+            && label.range(of: #"\bFF[- ]?680W\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     public init(device: String, label: String, preferred: Bool) {
         self.device = device
         self.label = label

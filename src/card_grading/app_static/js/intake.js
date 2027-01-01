@@ -1018,19 +1018,16 @@ async function addCards(source) {
 }
 
 for (const source of sources) $("source-" + source).onclick = () => chooseSource(source);
-$("feed-standard").onclick = () => {
-  if (feedPosting || feedReview) return;
-  pilotMode = false;
-  store("feedMode", "standard");
+function chooseFeedMode(mode) {
+  if (feedPosting || feedReview || (mode === "pilot" && !pilotAvailable)) return;
+  pilotMode = mode === "pilot";
+  feedPreference = mode;
+  store("feedMode", feedPreference);
   updateScanMode();
-};
-$("feed-pilot").onclick = () => {
-  if (!pilotAvailable || feedPosting || feedReview) return;
-  pilotMode = true;
-  store("feedMode", "pilot");
-  updateScanMode();
-  if (!$("pilot-device").value) $("pilot-device").focus();
-};
+  if (pilotMode && !$("pilot-device").value) $("pilot-device").focus();
+}
+$("feed-standard").onclick = () => chooseFeedMode("standard");
+$("feed-pilot").onclick = () => chooseFeedMode("pilot");
 $("pilot-cards").onchange = $("pilot-device").onchange = updateScanMode;
 $("batch").addEventListener("input", validateBox);
 $("folder").addEventListener("input", () => {

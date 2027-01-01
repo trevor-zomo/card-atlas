@@ -661,6 +661,72 @@ async function verifyFeeder(html) {
     await expectNoPass(open);
   }
   discovery = {};
+  // Discovery can choose a profile. The operator still chooses the exact
+  // pilot address and confirms the load, even with just one Epson attached.
+  const fastFoto = {...devices[0], label:"Epson FF-680W (Wi-Fi)"};
+  available = [fastFoto];
+  capability = false;
+  await discover();
+  assert.ok(!run("pilotMode"));
+  capability = true;
+  const otherEpson = {...devices[1], label:"Epson DS-530 (USB)"};
+  available = [fastFoto, otherEpson];
+  run("resetScanners()");
+  await discover();
+  assert.ok(!run("pilotMode"), "Mixed models still need a profile choice");
+  available = [otherEpson];
+  await discover();
+  assert.ok(!run("pilotMode"));
+  run("resetScanners()");
+  available = [fastFoto, {...devices[1], label:"EPSON FF680W (USB)"}];
+  await discover();
+  assert.ok(run("pilotMode") && !$("pilot-device").value && $("scan").disabled);
+  available = [fastFoto];
+  await expectNoPass(async () => {
+    await discover();
+    assert.ok(run("pilotMode") && !$("pilot-device").value && $("scan").disabled);
+    assert.match(words($("scanmode")), /600 dpi.*Overscan \+ paper end/);
+    assert.ok(!kept["cards.feedMode"], "An automatic default must not become a saved choice");
+    await open();
+    $("pilot-device").value = net;
+    $("pilot-device").onchange();
+    await open();
+    assert.ok(dialog.open);
+    assert.match(words($("feed-settings")), /600 dpi.*Overscan \+ paper end/);
+    $("feed-cancel").onclick();
+  });
+  // A new calibration can be opened before discovery, or after it.
+  const originalCalibration = {...calibration};
+  const latest = {device:net, checked_at:"2026-12-20", speeds:[], overscan:true,
+    positions:{front:{},back:{},origin:{}}, card_modes:["native", "overscan", "overscan-end"]};
+  calibration.card_driver = true;
+  calibration.inspections = {[net]:{latest}};
+  calibration.profiles = [...calibration.profiles,
+    ...["native", "overscan", "overscan-end"].flatMap(card_mode => [300,600].map(dpi =>
+      ({id:dpi + "-" + card_mode, dpi, card_mode, speed:"default"})))];
+  await expectNoPass(async () => {
+    await run('loadCalibration("new")');
+    assert.equal(run("calSlot"), "600-overscan-end/A");
+    assert.equal($("cal-double-feed").value, "default");
+    $("cal-driver").value = "standard";
+    $("cal-driver").onchange();
+    assert.equal(run("calSlot"), "300-card/A");
+    run("resetScanners()");
+    latest.card_modes = ["native", "overscan"];
+    await run('loadCalibration("new")');
+    await discover("cal-refresh");
+    assert.equal(run("calSlot"), "600-overscan/A");
+    latest.card_modes = ["native"];
+    await run('loadCalibration("new")');
+    assert.equal(run("calSlot"), "300-card/A");
+  });
+  Object.assign(calibration, originalCalibration);
+  await run('loadCalibration("new")');
+  $("feed-standard").onclick();
+  await discover();
+  assert.ok(!run("pilotMode") && $("resolution").value === "300" && kept["cards.feedMode"] === "standard");
+  run("resetScanners()");
+  available = devices;
   await discover();
   assert.ok(!$("device").value && $("scan").disabled && $("scanoptions").open);
   assert.match($("noscanner").textContent, /Choose one scanner/);
