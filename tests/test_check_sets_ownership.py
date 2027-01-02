@@ -464,6 +464,7 @@ def test_legitimate_duplicates_and_unconfirmed_lookalikes_are_preserved(env):
 
 
 @pytest.mark.parametrize("indirect", [False, True])
+@pytest.mark.usefixtures("csv_mirror")
 def test_filesystem_alias_appearing_during_long_check_blocks_rewrite_in_check_rows_and_app(env, monkeypatch, indirect):
     orig = _card(env, "Box1-0001", 1, player="TOM SEAVR")
     r1 = _card(env, "Box1-0002", 2, player="TOM SEAVR", duplicate="rescan", same_as="Box1-0001")
@@ -504,6 +505,7 @@ def test_filesystem_alias_appearing_during_long_check_blocks_rewrite_in_check_ro
 
 
 @pytest.mark.parametrize("mutation", ["concurrent_alias_edit", "concurrent_hand_edit", "concurrent_draft", "csv_edit"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_concurrent_changes_during_long_check_are_preserved_and_rechecked(env, monkeypatch, mutation):
     target = _card(env, "Box1-0001", 1, player="TOM SEAVR")
     peer = _card(env, "Box1-0002", 2, number="650", player="REGGIE JACKSN")
@@ -597,6 +599,7 @@ def test_concurrent_changes_during_long_check_are_preserved_and_rechecked(env, m
         assert after["Box1-0003"]["note"] == "spreadsheet-edit"
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_ownership_is_rechecked_at_write_time_and_rolls_back_on_late_alias(env, monkeypatch):
     target = _card(env, "Box1-0001", 1, player="TOM SEAVR")
     peer = _card(env, "Box1-0002", 2, number="650", player="REGGIE JACKSN")
@@ -632,6 +635,7 @@ def test_ownership_is_rechecked_at_write_time_and_rolls_back_on_late_alias(env, 
     assert _csv_by_id(env)["Box1-0001"]["player"] == "TOM SEAVR"
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_write_time_gate_refuses_stale_rewrite_even_if_check_rows_is_bypassed(env, monkeypatch):
     target = _card(env, "Box1-0001", 1, player="TOM SEAVR")
     peer = _card(env, "Box1-0002", 2, number="650", player="REGGIE JACKSN")
@@ -735,6 +739,7 @@ def test_duplicate_card_ids_and_draft_on_rescan_partner_are_held(env):
 
 
 @pytest.mark.parametrize("continuous", [False, True])
+@pytest.mark.usefixtures("csv_mirror")
 def test_spreadsheet_edit_at_commit_cannot_be_overwritten(env, monkeypatch, continuous):
     row = _card(env, "Box1-0001", 1, player="TOM SEAVR", note="owner-edit-0")
     app.write_catalogue(env, [], [row])

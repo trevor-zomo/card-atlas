@@ -184,7 +184,7 @@ def _file_tree(root: Path) -> dict[Path, bytes]:
 def _snapshot(root: Path):
     return (
         capture.read_catalogue(root / capture.CATALOGUE_FILE),
-        (root / capture.CATALOGUE_FILE).read_bytes(),
+        catalogue._mirror_hash(root / capture.CATALOGUE_FILE),
         identity_drafts.records(root),
         _file_tree(root),
     )
@@ -794,6 +794,7 @@ def test_mid_run_save_error_does_not_retry_stale_pending_in_finally(tmp_path, mo
 
 
 @pytest.mark.parametrize("continuous", [False, True])
+@pytest.mark.usefixtures("csv_mirror")
 def test_catalogue_changed_retry_uses_unmutated_results_and_preserves_same_size_csv_edit(
     tmp_path, monkeypatch, continuous
 ):
@@ -952,6 +953,7 @@ def test_preexisting_original_file_is_preserved_on_late_rollback(tmp_path, monke
     assert not _by_id(root)[first["card_id"]].get("card_code")
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_catalogue_changed_retry_respects_concurrent_hand_edit_without_stale_mutation(tmp_path, monkeypatch):
     _forbid_hardware(monkeypatch)
     root, rows = _make_legacy_library(tmp_path, count=2, turns={1: (180, 0), 2: (180, 0)})

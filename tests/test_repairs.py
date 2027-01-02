@@ -103,6 +103,7 @@ def checked(api, data):
     return data | {"preview": result["preview"], "verified": True}
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_load_neighbors_and_read_only_preview(library):
     api = library
     before = api.library / "cards.csv"

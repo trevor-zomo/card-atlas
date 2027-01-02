@@ -560,6 +560,12 @@ extension AppStore {
             } : []
             scannersLoaded = true
             ff680wPilotAvailable = info.ff680wPilot && !pilotScanners.isEmpty
+            // Other Epson models use epsonds too. Never pick a pilot address or
+            // silently fall back to Standard when a refresh loses pilot support.
+            let candidates = scanners.filter { selectedDevice.isEmpty ? $0.preferred : $0.device == selectedDevice }
+            if ff680wPilotAvailable, !candidates.isEmpty, candidates.allSatisfy(\.isFastFoto680) {
+                defaultFeederProfile = .ff680w
+            }
             if !pilotScanners.contains(where: { $0.device == pilotDevice }) { pilotDevice = "" }
             if notify {
                 showToast(scanners.isEmpty

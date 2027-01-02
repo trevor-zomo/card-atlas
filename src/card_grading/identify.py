@@ -5,7 +5,7 @@ USAGE:
 
 The front and back of every card that has not been identified yet are shown to a vision-language
 model, which reads the player, team, position, card number, year and maker off the card. They are
-added to the catalogue (``cards.csv``) together with a code such as ``1981-FLEER-371-NICOSIA``.
+added to the catalogue (``cards.db``) together with a code such as ``1981-FLEER-371-NICOSIA``.
 
 The model is reached through an OpenAI-compatible server (``--url``), such as vLLM serving
 Qwen2.5-VL on a machine of your own:
@@ -883,7 +883,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 activity.recover(library)
                 catalogue.refresh_mirror(library)
                 columns, current = read_catalogue(catalogue_path)
-                mirror = catalogue._mirror_hash(catalogue_path)
+                mirror = catalogue.mirror_revision(catalogue_path)
                 shared_now, held_now = identify_media.holds(library, current)
                 immutable = held_now
                 of_loads = sets._load_sets([row for row in current if row["card_id"] not in held_now], checklist)
@@ -1112,7 +1112,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
             )
 
             def verify_commit() -> None:
-                if catalogue._mirror_hash(catalogue_path) != mirror:
+                if catalogue.mirror_revision(catalogue_path) != mirror:
                     raise catalogue.CatalogueChanged(
                         f"{CATALOGUE_FILE} was changed by another program in the meantime. "
                         "This change was not saved: try again"
@@ -1305,7 +1305,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"{len(rows) - len(to_review)} of {len(rows)} card(s) identified, "
               f"for example {next((row['card_code'] for row in rows if row['card_code']), 'none')}")
         if to_review:
-            print(f"{len(to_review)} need a look (see the identify_note column of {args.library / CATALOGUE_FILE}), "
+            print(f"{len(to_review)} need a look in the catalogue, "
                   f"for example {to_review[0]['card_id']}: {to_review[0]['identify_note']}")
 
     new = {row["card_id"] for row in rows}

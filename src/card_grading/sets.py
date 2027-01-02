@@ -10,7 +10,7 @@ The first lists every set that the library has cards of: how many of its cards a
 many are missing and how many are there more than once. ``--missing`` lists the cards of one set
 that are still missing (with ``--output``, as a CSV file to take along).
 
-What a set holds is in the library's ``checklist.csv``, one line per card number:
+The checklist in ``prices.db`` has one row per card number. Its CSV export looks like this:
 
     year,brand,card_number,player,source,as_of
     1981,FLEER,650,REGGIE JACKSON,sportscardspro.com 1981 Fleer price list,2026-11-18
@@ -55,7 +55,17 @@ from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
 
-from card_grading import capture, duplicates, identify, identify_media, identity_drafts, pricedb, prices, scans
+from card_grading import (
+    capture,
+    catalogue,
+    duplicates,
+    identify,
+    identify_media,
+    identity_drafts,
+    pricedb,
+    prices,
+    scans,
+)
 from card_grading.capture import CATALOGUE_FILE, catalogue_lock, read_catalogue
 from card_grading.loads import load_key
 
@@ -225,9 +235,16 @@ def _set_rows(year: str, brand: str, lines: list[str], source: str, as_of: str) 
     return checklist, pricedb.guide_printings(listed)
 
 
+def _check_list_mirrors(library: Path) -> None:
+    try:
+        pricedb.check_list_mirrors(library)
+    except pricedb.PriceDbError as error:
+        raise SetError(str(error)) from error
+
+
 def add_sets(library: Path, listings: Iterable[tuple[str, str, list[str], str]],
              as_of: str | None = None) -> list[tuple[int, int]]:
-    """Validate a batch of (year, maker, lines, source), then merge each CSV once under the library lock."""
+    """Validate the full batch before updating the checklist and prices together."""
     as_of = as_of or datetime.date.today().isoformat()
     replacing = set()
     checklist, priced, counts = [], [], []
@@ -243,8 +260,17 @@ def add_sets(library: Path, listings: Iterable[tuple[str, str, list[str], str]],
     if not counts:
         return []
 
+    if not catalogue.csv_mirror():
+        try:
+            priced.sort(key=lambda row: _number_order(row["card_number"]))
+            pricedb.replace_sets(library, replacing, checklist, priced)
+        except pricedb.PriceDbError as error:
+            raise SetError(str(error)) from error
+        return counts
+
     library.mkdir(parents=True, exist_ok=True)
     with catalogue_lock(library), tempfile.TemporaryDirectory(dir=library) as folder:
+        _check_list_mirrors(library)
         staging = Path(folder)
         for file, columns, new in ((CHECKLIST_FILE, CHECKLIST_COLUMNS, checklist),
                                    (prices.GUIDE_FILE, prices.GUIDE_COLUMNS, priced)):
@@ -280,7 +306,7 @@ def fill_prices(library: Path, listings: Iterable[tuple[str, str, list[str], str
     """Apply a partial price list without replacing a checklist, a quote or a different printing."""
     today = datetime.date.today().isoformat()
     path = library / prices.GUIDE_FILE
-    if not path.is_file():
+    if not path.is_file() and (catalogue.csv_mirror() or not (library / pricedb.DB_FILE).is_file()):
         raise SetError("Import the complete set before filling prices from a partial list.")
 
     def printing(row):
@@ -298,7 +324,14 @@ def fill_prices(library: Path, listings: Iterable[tuple[str, str, list[str], str
                 raise SetError("Give each printing once with its price source.")
             additions[key] = entry
 
+    if not catalogue.csv_mirror():
+        try:
+            return pricedb.fill_quotes(library, additions, today)
+        except pricedb.PriceDbError as error:
+            raise SetError(str(error)) from error
+
     with catalogue_lock(library), tempfile.TemporaryDirectory(dir=library) as folder:
+        _check_list_mirrors(library)
         staged = Path(folder) / path.name
         seen = set()
         count = 0
@@ -1285,7 +1318,7 @@ def check_library(library: Path, *, lock=None, batch: str | None = None,
             catalogue.refresh_mirror(library)
             columns, snapshot = read_catalogue(path)
             revision = catalogue.revision(library)
-            mirror = catalogue._mirror_hash(path)
+            mirror = catalogue.mirror_revision(path)
             probed_snapshot = _probe_rows(snapshot)
             held = _held_for_check(root, snapshot, batch)
             rules = identify.load_watchlist(library)
@@ -1338,7 +1371,7 @@ def check_library(library: Path, *, lock=None, batch: str | None = None,
             measurement_review.update_requests(library, db, snapshot, working)
 
         def verify_files():
-            if (catalogue._mirror_hash(path) != mirror or offline.signature(library) != guide
+            if (catalogue.mirror_revision(path) != mirror or offline.signature(library) != guide
                     or catalogue._mirror_hash(library / identify.WATCHLIST_FILE) != watch):
                 raise _CheckRetry
             if stamped_paths and not _stamps_match(root, stamped_paths, initial_stamps):
@@ -1500,7 +1533,7 @@ def main(argv: list[str] | None = None) -> None:
             of_set = {"cards": len(missing), "missing": missing}
         if of_set is None or of_set["cards"] == "":
             raise SystemExit(f"The library has no cards of {' '.join(args.missing)}, or no list of that set "
-                             f"({args.library / CHECKLIST_FILE})")
+                             f"({args.library / pricedb.DB_FILE})")
         if args.output:
             with open(args.output, "w", newline="") as f:
                 writer = csv.DictWriter(f, fieldnames=["card_number", "player"])

@@ -340,6 +340,11 @@ def test_protected_legacy_owner_is_preserved_across_folder_spellings(library, fi
     other["protection"] = protection.MANUAL
     other["back_" + field] = str(relative)
     app.write_catalogue(root, [], rows)
+    if field == "file":
+        # A distinct album owns its JPEG, but only an alias of images/ reserves the same backup.
+        kept = str(kept_path.relative_to(root))
+        owners = activity.media_references(root, [kept], [other])
+        assert owners.get(kept, set()) == ({(other["card_id"], "back", "kept")} if exists else set())
     if exists and operation != "delete":
         with pytest.raises(app.ApiError, match="share a file") as caught:
             if operation == "rotate":

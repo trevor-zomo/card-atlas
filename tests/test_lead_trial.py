@@ -20,7 +20,7 @@ import pytest
 from PIL import Image
 
 from card_grading import card_driver
-from test_card_driver import CAPTURE_FLAGS, IDLE, POSITION_LIMITS, POSITION_VALUES, _simulate
+from test_card_driver import CAPTURE_FLAGS, IDLE, POSITION_LIMITS, POSITION_VALUES, _shade, _simulate
 
 pytest.importorskip("cv2")
 SCRIPT = Path(__file__).resolve().parents[1] / "drivers/ff680w/lead_trial.py"
@@ -332,7 +332,7 @@ def _frames(images, end):
             yield b"#typIM0" + face + marker, piece
 
 
-def _card(seed, gap, angle=0, *, turned=False, streak=False):
+def _card(seed, gap, angle=0, *, turned=False, streak=False, shadow=0):
     source = np.random.default_rng(seed)
     image = Image.new("RGB", (2592, 2362), (198, 207, 215))
     for start, rows in ((0, 64), (2102, 260)):
@@ -351,6 +351,8 @@ def _card(seed, gap, angle=0, *, turned=False, streak=False):
         image.paste(card, (546, gap))
     if streak:
         image.paste((155, 164, 172), (1170, 2176, 1172, 2188))
+    if shadow:
+        _shade(image, 546, gap + card.height, 546 + card.width, shadow)
     data = io.BytesIO()
     image.save(data, format="JPEG", quality=100, subsampling=1)
     return data.getvalue()
@@ -381,7 +383,7 @@ def test_crossing_needs_a_single_card_and_real_backing(defect):
         assert trial.epson_trial.crosses_paper_end(image, 2146) is (defect == "none")
 
 
-def _saved_pair(library, codes=trial.SHIFT, *, turned=(), streak=False):
+def _saved_pair(library, codes=trial.SHIFT, *, turned=(), streak=False, gap=52, shadow=0):
     original = library / "earlier"
     original.mkdir()
     for n in (1, 2):
@@ -399,7 +401,7 @@ def _saved_pair(library, codes=trial.SHIFT, *, turned=(), streak=False):
                 "original": [0, 0], "trial": list(codes)}
     driver = baseline["driver"]
     for n, page in enumerate(driver["pages"], 1):
-        data = _card(n, 52 if n == 1 else 24, streak=streak and n == 1)
+        data = _card(n, gap, streak=streak, shadow=shadow) if n == 1 else _card(n, 24)
         path = folder / f"page_{n:04d}.jpg"
         path.write_bytes(data)
         height = 2146 if n == 1 else 2362
@@ -538,6 +540,9 @@ def test_offline_analysis_recovers_original_pixels_once_without_a_feed(tmp_path,
     after = _snapshot(folder)
     for name in ("request.json", "restored.json", "page_0001.jpg", "page_0002.jpg", "page_0002.tif"):
         assert before[name] == after[name]
+    # The first analysis had no report to replace.
+    assert {n for n in after if n.endswith(".original")} == {"page_0001.tif.original", "sane.json.original"}
+    assert all(after[n + ".original"] == before[n] for n in ("page_0001.tif", "sane.json"))
     assert trial.execute(tmp_path, "analyse", run=folder.name) == summary
     assert _snapshot(folder) == after
     # A full TIFF in a different trial cannot bypass the paper-end test.
@@ -547,6 +552,23 @@ def test_offline_analysis_recovers_original_pixels_once_without_a_feed(tmp_path,
     with pytest.raises(ValueError, match="Unverified trial rows"):
         trial.execute(tmp_path, "analyse", run=folder.name)
     assert _snapshot(folder)["comparison.json"] == after["comparison.json"]
+
+
+def test_offline_analysis_recovers_rows_behind_a_shadow(tmp_path, monkeypatch):
+    monkeypatch.setattr(trial, "_connection", lambda *_: pytest.fail("Offline analysis cannot reserve the scanner"))
+    folder = _saved_pair(tmp_path, gap=30, shadow=60)  # The card itself ends 16 rows before the marker.
+    review = trial.execute(tmp_path, "review", run=folder.name)
+    assert not review["manual_channels"] and review["original_tiff_rows"] == [2146, 2362]
+    summary = trial.execute(tmp_path, "analyse", run=folder.name)
+    assert summary["all_edges_clear"], summary
+    first, second = json.loads((folder / "report.json").read_text())["driver"]["pages"]
+    assert (first["initial_lines"], first["received_lines"], first["backing_checked_from"]) == (2146, 2362, 2190)
+    assert "card_crosses_paper_end" not in first and "initial_lines" not in second
+    with Image.open(folder / "page_0001.jpg") as source, Image.open(folder / "page_0001.tif") as saved:
+        assert source.size == saved.size and source.tobytes() == saved.tobytes()
+    # A new pass saves the whole page at once. Its replay must accept the same rows.
+    after = _snapshot(folder)
+    assert trial.execute(tmp_path, "analyse", run=folder.name) == summary and _snapshot(folder) == after
 
 
 def test_offline_analysis_never_expands_a_legacy_trial(tmp_path):
@@ -635,6 +657,8 @@ def test_lost_second_face_keeps_first_and_restores_without_another_feed(tmp_path
     assert scanner.values == [0, 0] and not scanner.pending.exists()
     original, = scanner.root.glob("*/page_*.jpg")
     assert original.read_bytes() == image and not (original.parent / "comparison.json").exists()
+    log = [json.loads(line) for line in (original.parent / "replies.jsonl").read_text().splitlines()]
+    assert "transfer failed" in log[-1]["error"] and "#errADF PE" in "".join(entry.get("header", "") for entry in log)
 
 
 @pytest.mark.parametrize("tilt,clear", [(0, True), (0.87, True), (1.0, False)])

@@ -29,7 +29,7 @@ This guide covers CardAtlas's codebase architecture, fast local verification, br
 
 CardAtlas is a **single-server, multi-client** local-first architecture:
 
-- **One source of truth per library:** The Python HTTP server (`card-grading-app`) owns all condition calculations, pricing math, duplicate/rescan linking, background jobs, and SQLite + CSV persistence.
+- **One source of truth per library:** The Python HTTP server (`card-grading-app`) owns all condition calculations, pricing math, duplicate/rescan linking, background jobs, and SQLite persistence.
 - **Thin web UI & rich native clients:** The TypeScript and JavaScript browser app and the SwiftUI Mac/iOS apps render server state (`GET /api/state`), while the Apple apps add Bonjour discovery, guided camera capture, offline capture queues, and on-device Apple Vision Card Show Mode (`GET /api/guide`).
 - **Decoupled AI services:** Vision identification (`reader_url`) and AI ordinal grading (`grader_url`) are optional external HTTP services; CardAtlas remains fully functional offline without them.
 
@@ -38,7 +38,7 @@ CardAtlas is a **single-server, multi-client** local-first architecture:
 | Area | Key Modules |
 | --- | --- |
 | **HTTP server & pipeline** | `app.py`, `app_http.py`, `app_settings.py`, `app_cards.py`, `app_card_ops.py`, `app_pipeline.py`, `offline.py` |
-| **Scanning & extraction** | `capture.py`, `sane_client.py`, `card_driver.py`, `scans.py`, `capture_quality.py`, `pairing.py`, `loads.py`, `load_history.py`, `calibration.py` |
+| **Scanning & extraction** | `capture.py`, `sane_client.py`, `card_driver.py`, `card_tone.py`, `card_replies.py`, `card_report.py`, `scans.py`, `capture_quality.py`, `pairing.py`, `loads.py`, `load_history.py`, `calibration.py` |
 | **Collector workflows** | `dashboard.py`, `inbox.py`, `quick_review.py`, `identity_review.py`, `identity_drafts.py`, `guided.py`, `cleanup.py`, `repairs.py`, `rescan_center.py`, `grading_center.py`, `grading_plan.py`, `storage.py`, `activity.py`, `specimens.py`, `catalogue.py`, `backup.py` |
 | **Condition & inspection** | `centering.py`, `condition.py`, `confidence.py`, `grade_explanation.py`, `card_review.py`, `measurement_review.py`, `boundary.py`, `boundary_reviews.py`, `defects.py`, `defect_evidence.py`, `finding_reviews.py`, `corner_analysis.py`, `corner_precision.py`, `edge_recovery.py`, `print_frame.py`, `black_border.py`, `ink_analysis.py`, `line_evidence.py`, `line_tracks.py`, `texture.py`, `scanner_bands.py`, `scanner_profile.py`, `duplex.py`, `duplex_index.py`, `severity.py`, `assess.py` |
 | **Offline audit & calibration CLIs** | `consistency.py`, `consistency_report.py`, `grade_calibration.py`, `precision_review.py`, `recovery_review.py`, `frame_review.py`, `severity_review.py`, `black_border_review.py`, `line_review.py`, `texture_review.py`, `scanner_reference.py` |
@@ -77,9 +77,9 @@ Built with Swift 6 (`Package.swift`) + Xcode project (`CardGrading.xcodeproj`) t
 
 Inside each library directory (e.g., `./my_cards/`):
 
-- **`cards.db`** — Primary SQLite database storing the catalogue, permanent copy/capture UUIDs, activity & undo history, review/cleanup/rescan session state, storage moves, pull marks, and PSA submission history.
-- **`cards.csv`** — Synchronized CSV mirror protected by `cards.csv.lock` and atomic file replacement. An edit made outside the app (e.g. in a spreadsheet) is read in and listed in **Activity** with **Undo**; a file without cards, without a `card_id` column, or cut off in a card is refused and changes nothing. (Deleting `cards.csv` alone does not erase a library—it regenerates from `cards.db`.)
-- **`prices.db`**, **`price_guide.csv`**, **`checklist.csv`**, **`watchlist.csv`** — Local offline pricing, set checklists, and player alerts.
+- **`cards.db`** holds the ordered card catalogue, scan evidence, copy IDs, Activity, undo records, review sessions, storage moves, pull marks and PSA submissions.
+- **`prices.db`** holds indexed checklists, price guides, printing variations and sources. Updating a set changes its checklist and quotes in one transaction. The offline guide cache follows the committed database revision.
+- **`watchlist.csv`** is the separate list of player alerts. `cards.csv`, `checklist.csv` and `price_guide.csv` are optional [interchange files](grading-and-pricing.md#sqlite-storage-and-spreadsheets). The lock retains its original name of `cards.csv.lock`, even in a library without CSV files.
 - **`settings.json`** — Library-specific fees, thresholds, `auto` flag, and model URLs.
 - **`originals/`**, **`failed_scans/`**, **`calibration/`**, **`boundary-reviews/`**, **`finding-reviews/`** — Preserved pre-rotation scans, jam recovery queues, calibration artifacts, and per-image diagnostic reviews.
 
@@ -179,7 +179,7 @@ Large price databases can reuse a private guide and normalized checklist across 
 
 During Home assembly the server can reuse one SQLite connection for consecutive review queries on the same request thread. Each query completes independently. A changed database or an active write-ahead log releases the connection, and the scope ends with the response.
 
-The server reuses a display snapshot only while its catalogue, settings, guide and media stamps agree. Progress polls can reuse the list of eligible card IDs after the same checks, including the database, its write-ahead log and the CSV mirror. Job status, service availability, retries and step progress stay live. Workers select their own candidates and mutations still check original records.
+The server reuses a display snapshot only while its catalogue, settings, guide and media stamps agree. Progress polls can reuse the list of eligible card IDs after the same checks, including the database, its write-ahead log and any `cards.csv`. Job status, service availability, retries and step progress stay live. Workers select their own candidates and mutations still check original records.
 
 A browser can opt into incremental card lists by sending `X-CardAtlas-Cards: v1` on `GET /api/state`, then echoing the last `cards_token`. A delta contains the base token, complete ordered IDs and changed cards. A missing or outdated baseline gets a full list. Clients without this header keep the full response format.
 
@@ -289,7 +289,13 @@ docker compose up -d --build
 | `PRICECHARTING_TOKEN` | *(empty)* | Optional PriceCharting API token for `card-grading-prices --api` |
 | `TZ` | `America/Los_Angeles` | Timezone used to stamp scan timestamps |
 
-Outside Docker, `CARD_GRADING_NO_CSV_SYNC=1` speeds up saving in a very large library: `cards.db` stays current, and the library's `cards.csv` falls behind it. A backup holds a current copy of both.
+### SQLite writes and upgrades
+
+`catalogue.py` owns the catalogue transaction. `card_store.py` compares a submitted snapshot with the saved rows and writes the changed rows only. Most edits reuse the snapshot Activity already reads. An indexed single-card update can bypass the full snapshot. `seq` is a sort key that can have gaps. An absent field in an older JSON row reads as blank after a column is added. The JSON preserves text formatting and extension fields.
+
+`card_history.py` upgrades the catalogue once inside an immediate transaction. It records each existing row as a baseline. The nullable `card_scans.card_seq` points to the current catalogue row. A replacement scan releases that link and keeps the old evidence. Undoing a deletion restores the earlier scan link if the recorded capture still matches. `card_measurements`, `card_identifications` and `card_grades` reference a stable `scan_id`. Only stages whose values change gain new versions, including an empty version when a result is cleared. History, review state, Activity and the catalogue revision commit or roll back together. Use `card-grading-storage --library ./my_cards history CARD_ID` to inspect this history.
+
+`pricedb.py` keeps local lists under their original `csv` origin for compatibility with quote selection. That label describes the local source even for sets written directly to SQLite. A previous import signature or a native edit makes the database authoritative for that list. `CARD_GRADING_CSV_MIRROR=1` opts into legacy spreadsheet synchronization. Only in that mode does `CARD_GRADING_NO_CSV_SYNC=1` suppress automatic card exports. The latter setting still allows spreadsheet imports.
 
 ### Authentication & Session Cookies
 
@@ -325,12 +331,20 @@ The multisource builder records that its faces are cropped (`"already_cropped": 
 
 ### GitHub Actions CI (`.github/workflows/ci.yml`)
 
-Pushes to `main`, pull requests, and manual **Actions → CI → Run workflow** runs execute five parallel jobs:
+Pushes to `main`, pull requests, and manual **Actions → CI → Run workflow** runs start these jobs in parallel. `checks` waits for the Python groups and the layouts:
 
 | Job | Runner | What it verifies |
 | --- | --- | --- |
 | **`quick`** | `ubuntu-latest` | `scripts/check.py` (Ruff + Node browser harness + core workflows) and `bash -n` syntax check on all `.sh` scripts |
-| **`checks`** | `ubuntu-latest` | Full `pytest` suite (`[scan,dev]`) and Chromium phone/desktop UI checks (`pretend_server.py --demo --check-ui`) |
+| **`python-tests`** | 8 × `ubuntu-latest` | Full `pytest` suite (`[scan,dev]`), split by test file into eight groups |
+| **`layouts`** | `ubuntu-latest` | Chromium phone/desktop UI checks (`pretend_server.py --demo --check-ui`) |
+| **`checks`** | `ubuntu-latest` | Passes only when all eight Python groups and `layouts` passed. Pull requests into `main` require this job |
 | **`vision`** | `ubuntu-latest` | CPU PyTorch + Transformers tests for v7 dataset/loaders, multiview & ConvNeXt DDP resume, CV features/fusion, and VLM distillation |
 | **`apple`** | `macos-latest` | `swift build --build-tests`, strict Swift–Python contract check (`CardGradingSelfTest --strict`), and full `swift test` suite |
 | **`ios`** | `macos-latest` | Unsigned `xcodebuild` compile check of the `CardGrading-iOS` scheme (iPhone views and camera integration) |
+
+[`scripts/ci_shard.py`](../scripts/ci_shard.py) assigns every test file to one group, new files included. [`scripts/ci_timings.json`](../scripts/ci_timings.json) only balances the groups, so refresh it when one takes much longer than the others. To repeat group 1 locally:
+
+```bash
+CI_SHARD_INDEX=0 CI_SHARD_TOTAL=8 python -m pytest -p scripts.ci_shard
+```

@@ -56,14 +56,14 @@ You do **not** need GPUs, AI servers, or a dedicated scanner to use CardAtlas. S
 
 - The **Scanner lane** imports images. The **Label & score lane** runs measurements, identification, local price lookup and eligible AI estimates in the background. A model retry never starts the feeder. Check each physical load before moving to the next one.
 - The **Boundaries & Defect** inspector shows the evidence behind centring, corner wear and border marks. Check which faces and corners were measured before relying on any `scan_grade` ceiling. A clipped or hidden tip remains unknown.
-- **Offline pricing & Grading Center:** Local SQLite pricing (`prices.db`) synced with CSV checklists and guides, outlier protection, expected-value profit ladders, in-hand inspection checklists, postage-splitting submission drafts, and frozen PSA submission/return tracking.
+- **Offline pricing and Grading Center** use a local SQLite price guide, outlier checks, grading estimates, in-hand inspection checklists, shared postage, and PSA submission and return tracking.
 - **Physical organization & safe recovery:** Track every physical copy across boxes, rows, dividers, and binders; walk pull and return lists; batch-confirm clean matches in **Quick Review**; repair swapped backs; and undo edits, repairs, or bulk deletions from **Activity** history backed by `cards.db`.
 
 ---
 
 ## Architecture
 
-CardAtlas runs one local Python HTTP server per library (`cards.db` + synchronized `cards.csv` mirror + `prices.db`). It serves the prebuilt web app and the API used by the SwiftUI apps. External AI services and scanner hardware are optional.
+CardAtlas runs one local Python HTTP server per library. SQLite stores the catalogue and its history in `cards.db` and the reference lists in `prices.db`. The server serves the web app and the API used by the SwiftUI apps. External AI services and scanner hardware are optional.
 
 ```mermaid
 flowchart LR
@@ -76,7 +76,7 @@ flowchart LR
     subgraph Server["CardAtlas Server (card-grading-app · :8765)"]
         API["HTTP API & Two-Lane Pipeline"]
         CV["Extraction, Centring & Condition CV"]
-        DB["Library Disk: cards.db · cards.csv · prices.db · scans"]
+        DB["Library disk · cards.db · prices.db · scans"]
     end
 
     subgraph Optional["Optional Hardware & Local AI"]
@@ -196,9 +196,10 @@ Run any command with `--help` for all flags.
 | `card-grading-app` | Launch the local HTTP server & web UI (`--library`, `--lan`, `--token`, `--url`, `--grader-url`) |
 | `card-grading-scan` | Import `--from_folder` images, adding `--protected` for plastic. [Standard feeder use](docs/scanning-and-hardware.md#duplex-feeder-scanning--card-extraction) requires a fresh `--confirm-loose` for one supervised pass. |
 | `card-grading-identify` | Identify cards and orient scans using an OpenAI-compatible VLM server |
-| `card-grading-sets` | Inspect set completion, missing cards, and add sets to `checklist.csv` / `price_guide.csv` |
-| `card-grading-prices` | Apply local `prices.db` / `price_guide.csv`, import SportsCardsPro CSVs, or sync via optional PriceCharting token |
-| `card-grading-backup` | Incrementally back up images, `cards.db`, and timestamped `cards.csv` snapshots |
+| `card-grading-sets` | Check set completion, find missing cards, and update checklists and quotes in `prices.db` |
+| `card-grading-prices` | Apply the local price guide or import prices from a file |
+| `card-grading-storage` | Inspect a card’s history or [exchange spreadsheets](docs/grading-and-pricing.md#sqlite-storage-and-spreadsheets) |
+| `card-grading-backup` | Back up images and both databases with a dated catalogue export |
 | `card-grading-split-scan` | Split multi-card flatbed scans or overhead photos into individual upright cards |
 | `card-grading-assess` | Measure front centring across a folder of cropped card images into a CSV |
 
@@ -216,7 +217,7 @@ Browse the full [Documentation Index](docs/README.md) or jump directly to a guid
 | **[Mac, iPhone & iPad Apps](docs/apple-apps.md)** | Building `CardAtlas.app` & Xcode iOS app, guided camera capture, offline Card Show Mode, upload queue, and 1,047-card Apple Vision benchmark |
 | **[Scanning & Hardware](docs/scanning-and-hardware.md)** | Suitable media, protected imports, original files, saved-load recovery, separate A/B calibration and the [private driver](drivers/ff680w/README.md) |
 | **[Controlled intake](docs/controlled-intake.md)** | Supervised FF-680W pilot, per-pass confirmation, physical counts and selective rescans |
-| **[Identification, Grading & Pricing](docs/grading-and-pricing.md)** | Day-1 checklists & prices, VLM reader (`vLLM` / `Qwen2.5-VL`), AI grader notes, `scan_grade` & centring rules, confidence, Rescan Center, Grading Center & PSA returns, `settings.json`, and `cards.csv` schema |
+| **[Identification, Grading & Pricing](docs/grading-and-pricing.md)** | Day-1 checklists & prices, VLM reader (`vLLM` / `Qwen2.5-VL`), AI grader notes, `scan_grade` & centring rules, confidence, Rescan Center, Grading Center & PSA returns, `settings.json`, and SQLite storage and spreadsheet interchange |
 | **[Inspection & Diagnostics Workbench](docs/inspection-and-diagnostics.md)** | Outline view, Corner workbench & straightening, Defect overlays, and offline audit CLIs (sensitivity, edge recovery, print frame, severity, black borders, lines, texture, shading, consistency, calibration) |
 | **[Development, Testing & Deployment](docs/development.md)** | Backend/web/Swift architecture, `scripts/check.py`, browser harness & Chromium screenshot tests, Swift contract checks, Docker deployment, and CI jobs |
 
@@ -254,7 +255,7 @@ python scripts/check.py tests/test_prices.py
 swift test --package-path apple --filter PhotoCaptureTests   # on macOS
 ```
 
-[GitHub Actions CI](.github/workflows/ci.yml) runs `quick`, full Python + Chromium layout checks (`checks`), PyTorch `vision` tests, macOS build + Swift contract/unit tests (`apple`), and unsigned `ios` compilation in parallel. See [Development, Testing & Deployment](docs/development.md) and [AGENTS.md](AGENTS.md#verification--quality-bar) for full verification details.
+[GitHub Actions CI](.github/workflows/ci.yml) runs `quick`, the full Python suite in eight groups (`python-tests`), Chromium layout checks (`layouts`), PyTorch `vision` tests, macOS build + Swift contract/unit tests (`apple`), and unsigned `ios` compilation in parallel. See [Development, Testing & Deployment](docs/development.md) and [AGENTS.md](AGENTS.md#verification--quality-bar) for full verification details.
 
 ---
 
@@ -263,8 +264,8 @@ swift test --package-path apple --filter PhotoCaptureTests   # on macOS
 - **`pip install -e .` fails with `externally-managed-environment` (PEP 668):** Create and activate a virtual environment first (`python3 -m venv .venv && source .venv/bin/activate`).
 - **`pip install -e .` says that `setup.py` was not found:** This Python is too old (macOS comes with 3.9). Install Python 3.10 or newer and make the virtual environment with that one (`python3 --version` shows which it is).
 - **Why does the app mention a model server being offline or `192.168.4.213`?** The default CLI and `docker-compose.yml` point to the author's local VLM/grader endpoints. CardAtlas works completely offline without them—enter card details by hand, or disable **Automatically identify and grade cards** in **Add cards** / **Tools**.
-- **I deleted `cards.csv` to start over, but my cards came back:** `cards.db` (SQLite) is the primary catalogue and automatically mirrors to `cards.csv`. To reset a library completely, delete the whole library folder (or remove both `cards.db` and `cards.csv`).
-- **Can I edit `cards.csv` in a spreadsheet?** Yes. Save it as CSV in UTF-8 (commas, semicolons or tabs). The app reads the edit in and lists it in **Activity**, where it can be undone. Sorting the file changes nothing. Changes made in the app after the spreadsheet opened the file are replaced by the edit, so close the app first or undo from **Activity**.
+- **Where are my cards?** The catalogue lives in `cards.db`. A library with only `cards.csv` imports that file on first use. Existing spreadsheets stay in place and can become stale. To start a separate collection, choose a new library folder.
+- **Can I edit cards in a spreadsheet?** Yes. Run `card-grading-storage --library ./my_cards export ./sheets`, edit the exported UTF-8 `cards.csv`, then run `card-grading-storage --library ./my_cards import-cards ./sheets/cards.csv`. The import matches `card_id` and keeps cards and columns you left out. You can undo the change in **Activity**. [See the guide for set lists, history and legacy mirroring](docs/grading-and-pricing.md#sqlite-storage-and-spreadsheets).
 - **My Wi-Fi scanner isn't discovered automatically:** Set `CARD_GRADING_SCANNER_IP=<scanner-ip>` (comma-separated for multiple devices). In Docker, keep `network_mode: host` so mDNS/broadcast discovery reaches your LAN.
 - **macOS warns when opening `CardAtlas.app`:** `build_macos_app.sh` ad-hoc signs the bundle locally (`codesign --sign -`). Right-click `CardAtlas.app` → **Open** on first launch if macOS prompts.
 - **Where do checklists and prices come from?** New libraries start empty; add any set from a plain-text list with `card-grading-sets --add` or import a free CSV guide with `card-grading-prices --import_csv`. See [Populating Checklists & Prices on Day 1](docs/grading-and-pricing.md#populating-checklists--prices-on-day-1).

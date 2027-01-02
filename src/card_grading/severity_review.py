@@ -8,7 +8,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from card_grading import grade_calibration, line_review, scanner_profile, severity, texture
+from card_grading import catalogue, grade_calibration, line_review, scanner_profile, severity, texture
 
 
 def _measure(item):
@@ -190,7 +190,7 @@ def run(library, sample, out, workers=4, exclude=()):
     if out.exists() and any(out.iterdir()):
         raise ValueError("Choose an empty output directory")
     items = scanner_profile._sample(library, sample)
-    rows = grade_calibration._rows(library / "cards.csv")
+    rows = catalogue.snapshot_rows(library)
     excluded = {r["card_id"] for path in exclude for r in grade_calibration._rows(path)}
     return _write(out, rows, measure(library, items, workers), excluded)
 

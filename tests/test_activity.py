@@ -240,6 +240,7 @@ def test_looking_the_prices_up_again_does_not_stop_undo(library):
         undo(api, looked_up[0])
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_the_prices_of_a_correction_that_is_undone_go_with_it(library):
     api = library
     before = priced_before(api, price_ungraded="2.40")
@@ -279,6 +280,7 @@ def test_a_price_that_was_undone_under_a_refresh_does_not_return(library):
     assert read(api) == before
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_refresh_keeps_the_cards_whose_prices_were_not_undone(library):
     api = library
     sets.add_set(api.library, "1977", "Topps", ["Johnny Bench #70|4.00|9|20"], "test")
@@ -605,6 +607,7 @@ def test_bulk_deletion_and_restore_are_one_decision_with_original_order_and_imag
     columns, rows = app.read_catalogue(api.library)
     app.write_catalogue(api.library, columns, [rows[1], rows[2], rows[0]])
     original, drafts = read(api), identity_drafts.records(api.library)
+    histories = {cid: catalogue.scan_history(api.library, cid) for cid in original}
     capture.keep_original(api.library, original[C]["front_file"])
 
     def photos():
@@ -620,6 +623,7 @@ def test_bulk_deletion_and_restore_are_one_decision_with_original_order_and_imag
     assert activity.history(api.library, deleted=True)["items"][0]["id"] == result["activity_id"]
     assert undo(api, latest(api))["restored"]
     assert list(read(api)) == list(original) and read(api) == original
+    assert {cid: catalogue.scan_history(api.library, cid) for cid in original} == histories
     assert photos() == before and identity_drafts.records(api.library) == drafts
 
 

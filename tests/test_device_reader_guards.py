@@ -77,7 +77,7 @@ def _stub_external(monkeypatch):
 def _snapshot(lib: Path):
     return (
         app.read_catalogue(lib),
-        (lib / "cards.csv").read_bytes(),
+        catalogue._mirror_hash(lib / "cards.csv"),
         identity_drafts.records(lib),
         activity.history(lib),
     )

@@ -52,6 +52,7 @@ def act(api, run, ids, action="apply"):
     return review.decide(api, {"run_id": run["id"], "action": action, "card_ids": ids})
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_stale_preview_apply_partial_undo_and_restart(collection):
     api = collection
     csv = api.library / "cards.csv"
@@ -203,7 +204,7 @@ def test_weaker_evidence_is_never_saved(collection, monkeypatch):
 def test_review_transaction_rolls_back_and_rejects_bad_requests(collection, monkeypatch):
     api = collection
     data = run_review(api, scope="card", card_id="0")
-    original = (api.library / "cards.csv").read_bytes()
+    original = app.read_catalogue(api.library)
     for ids in ([], ["0", "0"], ["4"], ["1"]):
         with pytest.raises(app.ApiError):
             act(api, data, ids)
@@ -219,7 +220,7 @@ def test_review_transaction_rolls_back_and_rejects_bad_requests(collection, monk
         patch.setattr(review, "_store", fail)
         with pytest.raises(RuntimeError):
             act(api, data, ["0"])
-    assert (api.library / "cards.csv").read_bytes() == original
+    assert app.read_catalogue(api.library) == original
     assert review.history(api.library, data["id"])["pending"] == 1
     assert json.dumps(data)
 

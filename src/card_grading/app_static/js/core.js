@@ -70,9 +70,12 @@ let overlayOn = false;
 let inspectCache = {};
 let turns = {};
 let scannersLoaded = false, detectedScanners = [], scannerError = "";
-let scannerDiscovery = 0, pilotAvailable = false, pilotMode = remember("feedMode", "") === "pilot";
+let feedPreference = remember("feedMode", "");
+let scannerDiscovery = 0, pilotAvailable = false, pilotMode = feedPreference === "pilot";
 const pilotDevice = item => item.preferred === true && typeof item.device === "string" &&
   /^epsonds:(?:net|libusb):\S+$/.test(item.device);
+// The epsonds backend also lists other Epson models. Only default a known FF-680W.
+const fastFoto680 = item => pilotDevice(item) && typeof item.label === "string" && /\bFF[- ]?680W\b/i.test(item.label);
 const pilotCounts = [1, 3, 4, 5, 10];
 let pollTimer = null, pollErrors = 0, toastTimer = null;
 // the server did not answer when the page was opened: the page settles once it does (see tick in jobs.js)

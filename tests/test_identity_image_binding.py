@@ -103,7 +103,7 @@ def _snapshot(root: Path):
     }
     return (
         app.read_catalogue(root),
-        (root / "cards.csv").read_bytes(),
+        catalogue._mirror_hash(root / "cards.csv"),
         identity_drafts.records(root),
         activity.history(root),
         files,

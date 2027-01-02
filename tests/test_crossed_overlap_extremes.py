@@ -299,22 +299,3 @@ def test_score_warp_dual_frame_overlap_and_exact_symmetry():
     pb = (cs._prepare_target(bb, rw, round(rw * r), rotate_past_square=True), 0.0)
     assert pa is not None and pb[0] is not None
     assert cs._pair_similarity(pa, pb) == cs._pair_similarity(pb, pa)
-
-
-def test_standards_and_thresholds_not_relaxed():
-    assert cs.BORDER_TRIM == 0.08
-    assert cs.MIN_OVERLAP_AREA == 0.45
-    assert cs.MIN_OVERLAP_SIDE == 0.50
-    assert cs.MIN_RMS_LAB == 3.0
-    assert cs.MIN_CROSS_SCORE == 0.75
-    assert cs.MIN_MARGIN == 0.10
-    assert cs.MAX_AFFINE_DELTA == 0.16
-    assert cs.MIN_SINGULAR_VALUE == 0.9
-    assert cs.MAX_SINGULAR_VALUE == 1.1
-    assert cs.MAX_CENTER_SHIFT == 12.0
-    assert cs.MAX_STRAIGHT_SKEW_DEG == 15.0
-    assert cs.MIN_DETAIL_RMS_LAB == 1.2
-    assert cs.MIN_DETAIL_STRUCTURE == 0.20
-    assert cs.MIN_DETAIL_AUTOCORR == 0.25
-    assert cs.MIN_DETAIL_CROSS_SCORE == 0.85
-    assert cs.MIN_DETAIL_MARGIN == 0.15

@@ -25,6 +25,7 @@ from typing import NamedTuple
 
 from card_grading import (
     capture_quality,
+    card_store,
     catalogue,
     grader,
     grading_plan,
@@ -106,13 +107,22 @@ def _names(library: Path, image: str, original: str):
                 if not name.is_relative_to(library):
                     continue
                 name = name.relative_to(library)
-            # Older imports also stored the working JPEG directly in the
-            # library or a named album. Only images/ has an implicit backup.
+            # Older imports can also store the working JPEG in a named album.
             if name.parts and ".." not in name.parts:
-                names.append((name, role))
+                names.append((name, role, None))
                 if role == "image" and name.parts[0].casefold() == "images":
-                    names.append((Path("originals", *name.parts[1:]), "kept"))
+                    # Only the implicit backup depends on which directory the spelling denotes.
+                    names.append((Path("originals", *name.parts[1:]), "kept", name.parts[0]))
     return tuple(names)
+
+
+def _images_alias(library: Path, folder: str) -> bool:
+    """A legacy Images/ album can be distinct from the managed images/ directory."""
+    try:
+        return (library / folder).samefile(library / "images")
+    except (OSError, ValueError):
+        # Reserve the backup until we can establish that the folders are distinct.
+        return True
 
 
 def _file_identity(library: Path, name: Path):
@@ -140,10 +150,16 @@ def _references(library: Path, rows: list[dict]):
     # Reuse only within one check. Look up each distinct spelling once,
     # including an absent pre-edit copy that could be created on the next edit.
     identities = {}
+    image_folders = {"images": True}
     for row in rows:
         for side in ("front", "back"):
             image, original = row.get(side + "_file"), row.get(side + "_original")
-            for name, role in _names(library, image or "", original or ""):
+            for name, role, folder in _names(library, image or "", original or ""):
+                if folder is not None:
+                    if folder not in image_folders:
+                        image_folders[folder] = _images_alias(library, folder)
+                    if not image_folders[folder]:
+                        continue
                 if name not in identities:
                     identities[name] = _file_identity(library, name)
                 yield identities[name], (row["card_id"], side, role), name
@@ -571,8 +587,8 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
 
     def save(db):
         nonlocal result
-        old = {cid: catalogue.decode_card(raw)
-               for cid, raw in db.execute("SELECT card_id,data_json FROM cards ORDER BY seq")}
+        snapshot = card_store.Snapshot.read(db)
+        old = snapshot.cards
         new = {r["card_id"]: r for r in rows} if update is not None else old
         ids = set(subjects)
         deltas = {}
@@ -613,7 +629,7 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
                 readonly = sorted(_pending_readonly(modes[0], images))
             db.execute("DELETE FROM image_recovery")
         if not deltas and before == after and (images or {}) == photos and not run_id:
-            return
+            return snapshot
         links = _links(new.values())
         cards = {}
         indices = {cid: i for i, cid in enumerate(old)} if old.keys() - new.keys() else {}
@@ -625,6 +641,11 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
                 item["review"] = before.get(cid, {})
                 item["new_review"] = after.get(cid, {})
             if cid not in new and cid in old:
+                # Undo should reconnect the actual scan, even if its old slot has since been reused.
+                scan = db.execute("SELECT scan_id FROM card_scans WHERE card_id=? AND card_seq IS NOT NULL",
+                                  (cid,)).fetchone()
+                if scan:
+                    item["scan_id"] = scan[0]
                 item["index"] = i = indices[cid]
                 item["previous"] = order[i - 1] if i else ""
                 item["next"] = order[i + 1] if i + 1 < len(order) else ""
@@ -640,6 +661,7 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
         result = event_id
         if after_record:
             after_record(db, event_id)
+        return snapshot
 
     writer = store or catalogue.commit_review
     if before_commit is None:
@@ -982,6 +1004,13 @@ def undo(app, options: dict) -> dict:
             title = f"Restored {count} cards" if count > 1 else "Restored card"
             _event(db, undo_id, "undo", title if restored else "Undid · " + event["title"],
                    cards, event["card_id"], event["player"], undo_record)
+            if count:
+                snapshot = card_store.Snapshot.read(db)
+                snapshot.restored = {
+                    cid: (item["scan_id"], {key: values[0] for key, values in item["values"].items()})
+                    for cid, item in cards.items() if "index" in item and "scan_id" in item
+                }
+                return snapshot
 
         with media(library, saved["images"]):
             readonly = _readonly_originals(saved.get("readonly_originals", []), saved["originals"])

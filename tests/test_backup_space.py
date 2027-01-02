@@ -24,7 +24,7 @@ def _save(library, data):
         path.write_bytes(data + side.encode())
         row[side + "_file"] = relative
         row[side + "_crop_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-    catalogue.write_catalogue(library / "cards.csv", [], [row])
+    catalogue.write_catalogue(library / "cards.csv", [], [row], sync_csv=True)
     return row
 
 

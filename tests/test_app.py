@@ -247,6 +247,7 @@ def test_a_failed_job_says_why(server, tmp_path):
     assert call(server + "/api/import", {"batch": "box02", "folder": str(tmp_path / "missing")})[0] == 400
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_job_that_finds_the_catalogue_unusable_repeats_what_it_says(library):
     api = app.CardApp(library, url=NO_READER)
 
@@ -369,6 +370,7 @@ def damage(path):
     path.write_bytes(b"\xff" * 4096 + data[4096:])
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_library_whose_database_is_damaged_opens_with_its_cards(library, serve_library):
     before = app.read_catalogue(library)
     damage(library / "cards.db")
@@ -388,6 +390,7 @@ def test_a_library_whose_database_is_damaged_opens_with_its_cards(library, serve
     assert [row["own_grade"] for row in app.read_catalogue(library)[1]] == ["", "8", "7"]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_library_that_cannot_be_read_ends_the_app_with_a_sentence(library):
     damage(library / "cards.db")
     (library / "cards.csv").write_text("no,cards\n1,2\n")
@@ -397,6 +400,7 @@ def test_a_library_that_cannot_be_read_ends_the_app_with_a_sentence(library):
     assert said.startswith(str(library / "cards.db")) and said.endswith("Restore the library from a backup")
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_damaged_database_without_a_usable_file_beside_it_is_left_as_it_is(library, monkeypatch):
     damage(library / "cards.db")
     (library / "cards.csv").write_text("Name,Price\nNolan Ryan,12\n")
@@ -407,6 +411,7 @@ def test_a_damaged_database_without_a_usable_file_beside_it_is_left_as_it_is(lib
     assert before.items() <= {path.name: path.read_bytes() for path in library.iterdir() if path.is_file()}.items()
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_an_edit_that_meets_a_spreadsheet_is_refused_with_a_plain_sentence(server, library, monkeypatch):
     from card_grading import catalogue
 
@@ -919,7 +924,7 @@ def test_scanners_endpoint(server, monkeypatch):
 def test_scanner_inspection_is_explicit_read_only_and_exclusive(server, library, monkeypatch):
     url = server + "/api/calibration/inspect"
     device = "epsonds:libusb:001:004"
-    before = (library / "cards.csv").read_bytes(), app.load_settings(library)
+    before = app.read_catalogue(library), app.load_settings(library)
     started, proceed = threading.Event(), threading.Event()
 
     def check(selected):
@@ -952,14 +957,14 @@ def test_scanner_inspection_is_explicit_read_only_and_exclusive(server, library,
     data = call(server + "/api/calibration")[1]
     assert data["inspections"][device]["latest"]["overscan"]
     assert not data["runs"] and not data["sessions"] and call(server + "/api/jobs")[1]["work"] is None
-    assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
+    assert before == (app.read_catalogue(library), app.load_settings(library))
 
 
 def test_calibration_uses_the_scanner_lane_without_importing(server, library, monkeypatch):
     url = server + "/api/calibration"
     device = "epsonds:libusb:001:004"
     options = {"profile": "300-card", "edge": "A", "device": device}
-    before = (library / "cards.csv").read_bytes(), app.load_settings(library)
+    before = app.read_catalogue(library), app.load_settings(library)
     started, proceed = threading.Event(), threading.Event()
     originals = []
 
@@ -991,7 +996,7 @@ def test_calibration_uses_the_scanner_lane_without_importing(server, library, mo
     proceed.set()
     job = wait_for_job(server, "scan")
     assert (job["kind"], job["state"]) == ("calibration", "done")
-    assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
+    assert before == (app.read_catalogue(library), app.load_settings(library))
     assert call(server + "/api/jobs")[1]["work"] is None
     report, = call(url)[1]["runs"]
     base = url + f"/{report['session']}/{report['id']}/"
@@ -2001,6 +2006,44 @@ def test_check_button_only_posts_inspection_and_blocks_feeding(js_runtime, serve
     assert inspection["progress"] == "One pass at a time"
 
 
+def test_scanner_check_shows_its_warnings_and_what_changed(js_runtime, server, library, tmp_path, monkeypatch):
+    from card_grading import calibration
+
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
+    card_driver.PLUGIN.touch()
+    device = "epsonds:net:127.0.0.1"
+    older = {"model": "FF-680W", "scanner_id": "unit1", "speeds": [], "overscan": True, "crop_overscan": False,
+             "positions": {key: card_driver._position(b"d-20d030", b"d000") for key in ("front", "back", "origin")},
+             "warning": ""}
+    facts = {"firmware": "AB1.23", "glass": "No dirt reported", "cleaning": "", "paper_protection": None,
+             "life_limits": {"Roller kit": 900}, "replies": {"normal": {}, "maintenance": {}},
+             "counters": {"Duplex scans": 100, "One-sided scans": 0, "Paper jams": 2, "Double feeds": 0,
+                          "Roller kit": 890}}
+    later = {"glass": "Dirt reported", "cleaning": "The scanner sees dirt on its glass.",
+             "counters": facts["counters"] | {"Duplex scans": 110, "Paper jams": 3, "Roller kit": 10,
+                                              "Cleaning warnings": 1}}
+
+    def shown(report):
+        monkeypatch.setattr(capture, "inspect_scanner", lambda _: dict(report))
+        calibration.inspect_hardware(library, device)
+        history = tmp_path / "history.json"
+        history.write_text(json.dumps(call(server + "/api/calibration")[1]))
+        page = _load_page(js_runtime, server, tmp_path, "--inspection", str(history))
+        assert not page["errors"]
+        return " ".join(page["inspection"]["readings"].split())
+
+    text = shown(older)
+    assert "Rebuild the card driver and check the scanner again" in text and "Counter" not in text
+    text = shown(older | facts)
+    assert "Firmware · AB1.23 Glass · No dirt reported Paper protection · Not reported" in text
+    assert "Counter Total Duplex scans 100 Paper jams 2 Double feeds 0 Roller kit 890 of 900" in text
+    assert "Change" not in text and "Rebuild" not in text and "Front start 0 -20 to 30" in text
+    text = shown(older | facts | later)
+    assert "Glass · Dirt reported" in text and "The scanner sees dirt on its glass." in text
+    assert ("Counter Total Change Duplex scans 110 +10 Paper jams 3 +1 Double feeds 0 0 Roller kit 10 of 900 Reset "
+            "Cleaning warnings 1 — Change since the check on") in text
+
+
 def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(
         js_runtime, server, library, tmp_path, monkeypatch):
     from card_grading import calibration
@@ -2039,6 +2082,52 @@ def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(
     assert result["reset"] and "JPEG 100" in result["optionsLabel"] and "Low sensitivity" in result["optionsLabel"]
     request = setup | {"capture_options": {"detail": True, "double_feed": "low"}}
     assert result["posts"] == [["/api/calibration/v1", request]]
+
+
+def test_tone_is_a_separate_test_setting_with_a_readable_result(js_runtime, server, library, tmp_path, monkeypatch):
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
+    card_driver.PLUGIN.touch()
+    data = call(server + "/api/calibration")[1]
+    device, session = "epsonds:net:127.0.0.1", "c" * 32
+    setup = dict(session=session, profile="300-native", edge="A", device=device, card_count=1, feed="short",
+                 flipped=False)
+    runs = []
+    for run_id, tone, status in (("a" * 32, "standard", "contact"), ("b" * 32, "linear", "clear")):
+        options = card_driver.Options(True, "default", tone).fields()
+        white = {"white": 0.0004 if tone == "linear" else 0.127, "black": 0.0 if tone == "linear" else 0.0681}
+        page = dict(status=status, pixels=[1296, 1080], corners=4, clipped=white)
+        transfer = dict(transfer="JPEG", first_bytes_ms=1, received_ms=2)
+        driver = dict(backend="epsonds-card-v1", mode="native", overscan_requested=False, verified_dpi=300,
+                      verified_color_bits=24, pages=[transfer, transfer], **options)
+        run = dict(**setup, **options, id=run_id, captured="2026-12-29T09:00:00-08:00", driver=driver, issues=[],
+                   usable=True, pages=[dict(page, number=n) for n in (1, 2)], tone={"clipped": white})
+        if tone == "linear":
+            driver.update(applied_tone=["red"])
+            run["tone"].update(reference="a" * 32, before=runs[0]["tone"]["clipped"], difference=1.2, limit=6.0)
+        runs.append(run)
+    data.update(session=session, sessions=[dict(id=session, started=runs[0]["captured"], device=device)], runs=runs)
+    history = tmp_path / "tone.json"
+    history.write_text(json.dumps(data))
+    ui = _load_page(js_runtime, server, tmp_path, "--tone", str(history))
+    assert not ui["errors"]
+    result = ui["tone"]
+    linear, standard = result["linear"], result["standard"]
+    # The latest pass was linear, so its setting is selected again and only its own passes count.
+    assert linear["tone"] == "linear" and "JPEG 100 · Linear tone" in linear["choice"]
+    assert "Standard tone first" in linear["hint"] and linear["slot"].endswith("Clear")
+    assert "Pure white 12.7% → 0.0% · Pure black 6.8% → 0.0%" in linear["report"]
+    assert "keeps the look" in linear["report"] and "1.2 levels" in linear["report"]
+    assert "reported back red." in linear["report"] and "Linear JPEG" in linear["report"]
+    assert "does not look like" in result["mismatch"] and "14.2 levels" in result["mismatch"]
+    assert "keeps the look" not in result["mismatch"]
+    assert "Linear" not in standard["choice"] and "Linear" not in standard["hint"]
+    assert standard["slot"].endswith("No gap") and "Scanner JPEG" in standard["report"]
+    assert "Pure white 12.7% · Pure black 6.8%" in standard["report"] and "look" not in standard["report"]
+    options = {"detail": True, "double_feed": "default", "tone": "linear"}
+    assert "Linear tone" in result["reviewed"]
+    assert result["posts"] == [["/api/calibration/v1", setup | {"edge": "B", "capture_options": options}]]
+    curved = confirmed_load(server, setup | {"capture_options": {"tone": "curved"}})
+    assert call(server + "/api/calibration", curved)[0] == 400
 
 
 @pytest.mark.parametrize("library", ["legacy"], indirect=True)
@@ -2361,6 +2450,7 @@ def test_triage_bulk_endpoint(server, library, monkeypatch):
 
 
 @pytest.mark.parametrize("library", ["legacy"], indirect=True)
+@pytest.mark.usefixtures("csv_mirror")
 def test_card_evidence_follows_the_pixels_and_preserves_machine_grades(server, library):
     url = server + "/api/card/box01-0001/evidence"
     columns, rows = app.read_catalogue(library)
@@ -2396,6 +2486,7 @@ def test_card_evidence_follows_the_pixels_and_preserves_machine_grades(server, l
 
 
 @pytest.mark.parametrize("library", ["legacy"], indirect=True)
+@pytest.mark.usefixtures("csv_mirror")
 def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     url = server + "/api/card/box01-0001/boundary"
     columns, rows = app.read_catalogue(library)
@@ -2567,6 +2658,7 @@ def test_tilted_centering_guides_match_the_print_frame_on_the_scan(server, libra
 
 
 @pytest.mark.parametrize("library", ["legacy"], indirect=True)
+@pytest.mark.usefixtures("csv_mirror")
 def test_boundary_reviews_follow_the_image_and_preserve_the_library(server, library):
     url = server + "/api/card/box01-0001/boundary"
     columns, rows = app.read_catalogue(library)
@@ -3913,7 +4005,7 @@ def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_ou
                "profile": "300-card", "edge": "A"}
     url = server + "/api/calibration"
     calls = []
-    before = (library / "cards.csv").read_bytes(), app.load_settings(library)
+    before = app.read_catalogue(library), app.load_settings(library)
 
     def scanner(folder, **kwargs):
         calls.append(kwargs)
@@ -3954,7 +4046,7 @@ def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_ou
     with urllib.request.urlopen(base + "page_0020.tif") as response:
         assert response.read() == b"20"
     assert call(base + "page_0021.tif")[0] == 404
-    assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
+    assert before == (app.read_catalogue(library), app.load_settings(library))
     assert call(server + "/api/jobs")[1]["work"] is None
 
 

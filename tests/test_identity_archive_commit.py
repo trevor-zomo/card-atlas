@@ -81,7 +81,7 @@ def test_original_survives_identity_detachment_until_commit(tmp_path, monkeypatc
     with closing(_open_app(tmp_path)) as api:
         decide = _decision(api, route)
         initial = app.read_catalogue(tmp_path)
-        csv = (tmp_path / "cards.csv").read_bytes()
+        csv = catalogue._mirror_hash(tmp_path / "cards.csv")
         owner = _by_id(tmp_path)[OWNER]
         affected = manifest if change == "manifest" else tmp_path / owner["back_file"]
         saved = affected.read_bytes()
@@ -107,7 +107,7 @@ def test_original_survives_identity_detachment_until_commit(tmp_path, monkeypatc
                 assert err.value.status == 409
                 assert called
                 assert app.read_catalogue(tmp_path) == initial
-                assert (tmp_path / "cards.csv").read_bytes() == csv
+                assert catalogue._mirror_hash(tmp_path / "cards.csv") == csv
                 affected.write_bytes(saved)
             else:
                 decide()

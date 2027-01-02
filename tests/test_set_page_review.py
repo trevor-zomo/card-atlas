@@ -500,6 +500,7 @@ def test_midrun_face_size_change_on_synced_library_never_persists_stale_standard
 
 
 @pytest.mark.parametrize("same_size_and_mtime", [False, True])
+@pytest.mark.usefixtures("csv_mirror")
 def test_continuous_midrun_photo_replacement_raises_and_persists_nothing(tmp_path, monkeypatch, same_size_and_mtime):
     root = tmp_path / "lib"
     root.mkdir()
@@ -798,6 +799,7 @@ def test_legacy_hold_migration_rolls_back_atomically_on_commit_abort(tmp_path, m
     assert "binding" not in after_rec
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_concurrent_spreadsheet_edit_with_legacy_hold_preserves_both_edit_and_hold(tmp_path, monkeypatch):
     root = tmp_path / "lib"
     root.mkdir()

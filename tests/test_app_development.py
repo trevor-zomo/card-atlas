@@ -115,8 +115,12 @@ def test_fresh_does_not_remove_unowned_folders_or_source(tmp_path):
     assert original.read_text() == "keep me"
 
 
-def test_browser_harness_default_command(tmp_path, js_runtime):
-    result = subprocess.run([js_runtime, ROOT / "tests/page_harness.js"], env={**os.environ, "PYTHON": sys.executable},
+# The default command, and the scenarios it leaves out that no other test starts.
+@pytest.mark.parametrize("flag", ["", "--identity-faces", "--poll-scan", "--pricing-evidence", "--pricing-handling",
+                                  "--shared-review"])
+def test_browser_harness_default_command(tmp_path, js_runtime, flag):
+    result = subprocess.run([js_runtime, ROOT / "tests/page_harness.js", *flag.split()],
+                            env={**os.environ, "PYTHON": sys.executable},
                             cwd=tmp_path, capture_output=True, text=True, timeout=40)
     assert result.returncode == 0, result.stderr or result.stdout
     report = json.loads(result.stdout)

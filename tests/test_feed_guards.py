@@ -510,6 +510,17 @@ def test_explicit_calibration_count_can_never_be_ignored(tmp_path, extra):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("change", ["--card-tone=linear", "--double-feed=low", "--card-speed=slow", "--resolution=300"])
+def test_pilot_helper_takes_no_test_settings(tmp_path, capsys, change):
+    profile = {"--card-tone": "standard", "--double-feed": "default", "--card-speed": "default", "--resolution": "600"}
+    profile.update([change.split("=")])
+    assert sane_client.main([
+        "scan", "--confirm-loose", "--device", ENDPOINT, "--output-dir", str(tmp_path), "--calibration",
+        "--pilot-cards=1", "--width-mm=110", "--height-mm=100", "--card-driver=overscan-end", "--card-detail",
+        *map("=".join, profile.items())]) == 1
+    assert "fixed duplex FF-680W 600 dpi profile" in capsys.readouterr().err and not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("extra", [
     ["--device=second"], ["--output-dir", "other"], ["--resolution=300", "--resolution", "600"],
     ["--calibration", "--calibration-cards=1", "--calibration-cards", "10"],

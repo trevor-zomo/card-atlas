@@ -106,6 +106,10 @@ sane_epsonds_card_inspect_v1(SANE_Handle handle, struct card_inspection *out)
 	out->size_y = s->hw->adf_has_overscan_size ? s->hw->adf_overscan_y : -1;
 	memcpy(out->serial, s->hw->card_serial, sizeof(out->serial));
 
+	/* A full check also asks for the live status, as Epson's own software does
+	 * after it connects. The reply can report dirty glass and is only logged. */
+	if (card_replies.listen)
+		esci2_cmd(s, "STATx0000000", 12, NULL, 0, NULL, NULL);
 	status = esci2_fin(s);
 	if (status != SANE_STATUS_GOOD)
 		return status;

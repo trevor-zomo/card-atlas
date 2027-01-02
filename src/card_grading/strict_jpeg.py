@@ -125,13 +125,56 @@ def decoder() -> Decoder:
                       "libjpeg-turbo-progs on Debian/Ubuntu, then try again.")
 
 
-def verify(data: bytes | bytearray, size: tuple[int, int], *, required: bool) -> None:
-    """The caller checks framing and bounds. Never retry a damaged image with another decoder."""
+def _stuffed(data: bytes) -> bytes | None:
+    """The FF-680W does not put the required 00 behind a last data byte of FF.
+
+    A decoder then reads that byte as fill before the end marker and misses up
+    to eight bits. Put the 00 back. All other bytes stay as they were sent.
+    """
+    body = data.rstrip(b"\0")
+    return body[:-2] + b"\0" + body[-2:] if body.endswith(b"\xff\xff\xd9") else None
+
+
+def _shortened(data: bytes, rows: int) -> tuple[bytes, int] | None:
+    """The same image with a header that announces only the block rows that hold these rows.
+
+    The FF-680W can announce its whole scan window and still end the data with the card.
+    """
+    pos = 2
+    while pos + 10 <= len(data) and data[pos] == 0xFF:
+        if data[pos + 1] == 0xFF:
+            pos += 1
+            continue
+        if data[pos + 1] in (0xC0, 0xC1):
+            sampling = data[pos + 11:pos + 10 + 3 * data[pos + 9]:3]
+            block = 8 * max((factor & 15 for factor in sampling), default=0)
+            if not block or rows < 1:
+                return None
+            height = -(-rows // block) * block
+            return data[:pos + 5] + height.to_bytes(2, "big") + data[pos + 7:], height
+        pos += 2 + int.from_bytes(data[pos + 2:pos + 4], "big")
+    return None
+
+
+def verify(data: bytes | bytearray, size: tuple[int, int], *, required: bool, rows: int | None = None) -> bool:
+    """Whether the scanner sent the whole frame (True) or exactly the ``rows`` that are kept (False).
+
+    Anything less and any damage raises. Both of the scanner's own endings have one exact form, so a
+    lost transfer block still leaves too little or too much data. No decoder finds every loss of a
+    few bytes. The caller checks framing and bounds. Never retry a damaged image with another decoder.
+    """
     try:
         check = decoder()
     except Unavailable:
         if required:
             raise
-        return
-    if not check(bytes(data), size):
-        raise RuntimeError("Incomplete or corrupt FF-680W JPEG data. Keep the original transfer for review.")
+        return True
+    sent = bytes(data)
+    frames = [sent] if (stuffed := _stuffed(sent)) is None else [sent, stuffed]
+    if any(check(frame, size) for frame in frames):
+        return True
+    for frame in frames if rows is not None else ():
+        short = _shortened(frame, rows)
+        if short and short[1] < size[1] and check(short[0], (size[0], short[1])):
+            return False
+    raise RuntimeError("Incomplete or corrupt FF-680W JPEG data. Keep the original transfer for review.")

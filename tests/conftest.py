@@ -34,6 +34,12 @@ def _local_only(request, *args, **kwargs):
 
 
 @pytest.fixture
+def csv_mirror(monkeypatch):
+    """Exercise opt-in spreadsheet editing and recovery against the live mirror."""
+    monkeypatch.setenv("CARD_GRADING_CSV_MIRROR", "1")
+
+
+@pytest.fixture
 def scanner_home(tmp_path_factory):
     """The test process and its loopback SANE worker must use the same disposable lock."""
     return tmp_path_factory.mktemp("scanner-home")

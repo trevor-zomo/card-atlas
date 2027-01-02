@@ -42,9 +42,11 @@ For a folder of fronts only, add `--single_sided`. Keep paired files, original n
 
 ### Choose the right mode
 
+After you find scanners, the web and Apple apps default to **FF-680W pilot** when the driver is available and the selected scanner or all preferred scanners report that model. Choose the exact connection and review each load. A saved profile choice takes precedence. Choose **Standard** to return to the adjustable settings.
+
 | Mode | Behavior |
 | --- | --- |
-| **Standard** | The default scan requests 300 dpi duplex in a centered 110 × 100 mm window. Review the actual settings, including any saved resolution, **Fronts only**, **Full scan area** and **Flip**. An ordinary load can run until the feeder is empty. A prepared, targeted rescan requests one duplex pair. |
+| **Standard** | Standard starts at 300 dpi duplex in a centered 110 × 100 mm window. Review the actual settings, including any saved resolution, **Fronts only**, **Full scan area** and **Flip**. An ordinary load can run until the feeder is empty. A prepared, targeted rescan requests one duplex pair. |
 | **[FF-680W pilot](controlled-intake.md)** | Choose the exact Epson device and the count of eligible cards in this pass (1, 3, 4, 5 or 10). Every pilot second look takes one card. The fixed profile requests 600 dpi duplex, JPEG 100 and **Overscan + paper end**. It keeps device defaults for speed and double-feed detection. A page limit cannot prevent two cards moving together. |
 | **[Scanner calibration](#scanner-calibration)** | The web app compares test passes of 1 or 10 eligible cards outside the catalogue. Calibration never substitutes for a pilot import. |
 
@@ -90,7 +92,9 @@ card-grading-scan --library ./example_library --batch protected01 --from_folder 
 Use calibration to compare existing leading and trailing margins, both duplex channels and saved crops. Test reports are separate from catalogue imports. A good calibration result on one card cannot establish production reliability or authorize a new feed.
 
 - On macOS, [Calibrate Scanner.command](../scripts/Calibrate%20Scanner.command) opens a separate local web session after [Setup](../README.md#setup). Leave Terminal open for that session. Its calibration files are under `~/Pictures/Card Grading Tests/calibration/`.
+- For [offline identification on a Mac](grading-and-pricing.md#offline-identification-on-a-mac), build the reader and put a local checklist and price guide in the test library. Run `touch "$HOME/Pictures/Card Grading Tests/.mac-reader-only"` once to keep the Finder launcher in **Mac reader only** mode. It stops at startup if the reader is missing. Remove the empty file to restore the usual launch options. This choice leaves other libraries unchanged.
 - In an existing web library, open **Add cards → Scanner calibration**. The reports are under `<library>/calibration/`. Review a saved session without selecting any live discovery, inspection or scan action.
+- For a new FF-680W test, the app prefers **600 dpi · Overscan + paper end** when the saved hardware check supports it. Otherwise it uses **600 dpi · Card overscan** when available. Saved comparisons keep their existing settings and pass order.
 
 Completed passes can include incoming TIFFs, scanner JPEGs, crops, edge strips and a JSON report. Calibration itself adds no cards and runs no identification, pricing or AI grading. Check interrupted folders separately. Missing data cannot qualify a pass for comparison.
 
@@ -124,9 +128,11 @@ The pilot needs a current server, a selected compatible Epson, the rebuilt norma
 
 ### Inspecting Hardware Settings Without Feeding
 
-Review saved hardware readings under `<library>/calibration/hardware/` first. **Download readings** includes the latest check and, where available, the earliest complete baseline for the same scanner. Signed device codes include genuine zeros. A dash means unavailable. Nominal overscan is independent of the actual visible gap.
+Review saved hardware readings under `<library>/calibration/hardware/` first. Each check is a JSON file with [every option the scanner lists](../drivers/ff680w/README.md#what-a-scanner-check-saves). **Download readings** includes the latest check, the counters of the check before it and, where available, the earliest complete baseline for the same scanner. Signed device codes include genuine zeros. A dash means unavailable. Nominal overscan is independent of the actual visible gap.
 
-**Refresh** contacts devices. **Check scanner** is a live, read-only hardware query that can include maintenance readings of front and back start positions, origin and ranges. It requires separate permission and an empty feeder. The device may decline a query. A previous test grants no permission to inspect or adjust the scanner, change firmware, reconnect Wi-Fi or run maintenance.
+**Refresh** contacts devices. **Check scanner** is a live, read-only hardware query that can include the firmware version, the counters and maintenance readings of front and back start positions, origin and ranges. It requires separate permission and an empty feeder. The device may decline a query. A previous test grants no permission to inspect or adjust the scanner, change firmware, reconnect Wi-Fi or run maintenance.
+
+The counters include scans, paper jams, double feeds and roller use. From the second check on, **Change** shows what was added since the check before. Clean the glass if the scanner reports dirt on it. Dirt can leave bright lines in a scan and cut off the far edge of a page.
 
 ### Testing one card
 
@@ -149,13 +155,15 @@ At 600 dpi a 3½-inch card occupies 2,100 rows along its long axis. A full 10 mm
 
 A saved device JPEG can contain more trailing rows than the decoded page. Compare it with the page and the crop before asking for another pass. A longer file alone does not establish backing at a particular corner. Use **Compare rescans** to inspect the selected pair and its source pages. Rows omitted at the end cannot supply missing pixels at the start. A rotated preview, canvas padding or a line drawn over a crop contributes no measurement.
 
-**Overscan + paper end** can leave backing beyond the reported end in the original Epson JPEG. Only a full matching frame with a verified backing strip can supply retained trailing rows. Inspect any extra rows flagged for review. They cannot independently clear a missing-margin warning or repair the leading edge. If the leading corners are missing, a separately confirmed opposite-edge view of the same suitable copy may supply complementary tips.
+**Overscan + paper end** can leave backing beyond the reported end in the original Epson JPEG. Only a full matching frame with a verified backing strip can supply retained trailing rows. The card's own shadow, a hair or dust may reach a little past the marker. A bright line from dirt on the glass may not, so clean the glass if a page still ends right behind the card. Calibration passes that an earlier version cut off can be [repaired offline](../drivers/ff680w/README.md#repair-passes-from-an-earlier-version). Inspect any extra rows flagged for review. They cannot independently clear a missing-margin warning or repair the leading edge. If the leading corners are missing, a separately confirmed opposite-edge view of the same suitable copy may supply complementary tips.
 
 ### Comparing image detail and feeding
 
 - Compare saved native and **Fine detail · JPEG 100** images at the same zoom. Quality 100 still uses lossy JPEG. It cannot increase optical resolution or change the physical trigger. Native transfer may use a different JPEG setting or RGB. Check the receipt and quantization tables. An unknown match is inconclusive, and a detail pass lacking a quality 100 match stays out of rankings.
 - Compare only like settings on A and B. A calibration speed request does not establish the state of the scanner’s physical Slow Mode control. Record the observed lamp state separately. Host elapsed time includes software work and cannot establish scanner throughput.
 - Leave double-feed detection at the device default for the pilot. Never reduce sensitivity to clear an obstruction or force questionable stock through the rollers. A default setting gives no assurance that a double feed will be detected. Physically reconcile both channels for every card.
+- To look for faint marks on white or black borders, compare one card with **Tone** on **Standard** and then on **Linear · Keep whites and blacks**. Use JPEG 100 and the same face, edge and setting for both. Each is a separate confirmed pass. **Saved pass** shows how much of the card was pure white or black in the scanner's image and whether the page still has the usual look. **Linear JPEG** is that image without a curve, so it looks flatter. The TIFF and the crop have the usual look. A linear pass stops before feeding if the scanner reports a different active curve. The pilot always uses standard tone.
+- If one image of a calibration stack arrives damaged, the driver reads the rest of the stack and then reports the problem. Check the message for a jam or double feed that the scanner announced later. The folder of that pass holds the intact pages, the damaged image and the scanner's replies. A pilot load stops at once instead, so that its finished pairs can still be recovered. See [Reply log and damaged images](../drivers/ff680w/README.md#reply-log-and-damaged-images).
 - Explicit capture options require the scanner to confirm the applicable feeder settings, window, color, resolution, transfer format and JPEG quality. On a failed check or interrupted transfer, preserve the files and inspect the job. No automatic repeat is appropriate.
 
 ### Building the Private Driver on macOS
@@ -164,7 +172,7 @@ Building the normal local module requires Xcode Command Line Tools plus Homebrew
 
 ```bash
 .venv/bin/python drivers/ff680w/build.py
-.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_calibration.py
+.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_card_replies.py tests/test_card_report.py tests/test_card_tone.py tests/test_calibration.py tests/test_recover_rows.py
 ```
 
 - [`drivers/ff680w/build.py`](../drivers/ff680w/build.py) downloads and SHA-256 verifies the SANE 1.4.0 source tarball, applies the [private driver patch and headers](../drivers/ff680w/README.md) to the GPL-2.0-only `epsonds` backend, and compiles only the local binary `src/card_grading/_epsonds_card_v1.so`.

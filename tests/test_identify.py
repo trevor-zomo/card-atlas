@@ -1,4 +1,3 @@
-import csv
 import json
 import urllib.error
 
@@ -94,8 +93,7 @@ def make_library(tmp_path, cards=2, *, direct=False, turns=None):
 
 
 def read_catalogue(library):
-    with open(library / capture.CATALOGUE_FILE, newline="") as f:
-        return list(csv.DictReader(f))
+    return capture.read_catalogue(library / capture.CATALOGUE_FILE)[1]
 
 
 def fake_model(monkeypatch, upright_rotation=270):
@@ -224,6 +222,7 @@ def test_a_pair_is_compared_once_more_when_the_answers_differ(monkeypatch):
     assert sizes == [identify.COMPARISON_SIZE, identify.COMPARISON_SIZE, 1050] * 3
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_problems_are_reported_plainly(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="scan or import cards first"):
         identify.main(["--library", str(tmp_path)])

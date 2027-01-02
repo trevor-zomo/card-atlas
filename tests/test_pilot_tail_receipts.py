@@ -20,7 +20,10 @@ def _sample(defect):
     raw.paste(strip.point(lambda v: 199 + v % 15), (0, END - 64))
     bottom = END + 10 if defect == "crossing" else END - 20
     raw.paste((246, 245, 240), (546, bottom - 2100, 2046, bottom))
-    if defect == "paint":
+    if defect == "shadow":
+        behind = (546, bottom, 2046, END + 30)
+        raw.paste(raw.crop(behind).point(lambda v: v - 60), behind)
+    elif defect == "paint":
         raw.paste((201, 205, 209), (1200, END + 12, 1300, END + 40))
     elif defect == "repeat":
         raw.paste(raw.crop((0, END - 16, WIDTH, END)), (0, END + 32))
@@ -58,6 +61,15 @@ def test_pilot_replay_checks_the_same_tail_as_decode(tmp_path, defect):
         with pytest.raises(scanner_evidence.CaptureError, match="beyond paper end"):
             scanner_evidence._check_pair(tiff, jpeg, info | {"received_lines": HEIGHT}, 600,
                                          pilot=True, window=WINDOW)
+
+
+def test_pilot_keeps_the_rows_behind_a_shadow_only_with_the_same_clean_start(tmp_path):
+    tiff, jpeg, info = _receive(tmp_path, "shadow")
+    assert info["received_lines"] == HEIGHT and info["backing_checked_from"] == END + 30
+    plain = {k: v for k, v in info.items() if k != "backing_checked_from"}
+    for changed in (plain, info | {"backing_checked_from": END}, info | {"backing_checked_from": END + 31}):
+        with pytest.raises(scanner_evidence.CaptureError, match="beyond paper end"):
+            scanner_evidence._check_pair(tiff, jpeg, changed, 600, pilot=True, window=WINDOW)
 
 
 @pytest.mark.parametrize("claim", [

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import cv2
 
-from card_grading import capture, consistency, defects, duplex_index, duplicates, grade_calibration
+from card_grading import capture, catalogue, consistency, defects, duplex_index, duplicates, grade_calibration
 from card_grading import scanner_bands as bands
 
 
@@ -152,7 +152,7 @@ def _publish(library: Path, index: dict) -> None:
 
 
 def _sample(library: Path, sample: Path) -> list[tuple[dict, dict]]:
-    rows = grade_calibration._rows(library / "cards.csv")
+    rows = catalogue.snapshot_rows(library)
     by_id = {r["card_id"]: r for r in rows}
     pairs = grade_calibration._rows(sample)
     if (not pairs or len(by_id) != len(rows) or len({p["card_id"] for p in pairs}) != len(pairs)

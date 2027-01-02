@@ -109,6 +109,11 @@ async function loadScanners(notifyUser: boolean) {
     detectedScanners = found;
     scannersLoaded = true;
     pilotAvailable = !!epsons.length && capabilities?.ff680w_pilot === true;
+    // A default is not a saved preference or permission to pick a pilot address.
+    // Keep a selected pilot blocked if a subsequent discovery loses support.
+    if (!feedPreference && pilotAvailable && (previous
+        ? found.some(item => item.device === previous && fastFoto680(item))
+        : preferred.every(fastFoto680))) pilotMode = true;
     // A sole preferred device may be preselected on first discovery. If a
     // previous selection vanished, never silently substitute another device.
     const candidate = previous || (preferred.length === 1 ? preferred[0]?.device ?? "" : "");

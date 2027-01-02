@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops
 
 from card_grading import capture, card_driver, sane_client, scanner_evidence
 
@@ -61,9 +61,9 @@ def _frames(raw, pairs, quality=90):
 def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False, speed=b"",
               maintenance=True, limits=b"", current=b"", pairs=1, ack=b"#parOK  ", readback=None,
               readback_header=b"", frames=None, idle=b"", quality=90, status=b"", transfer=b"",
-              positions=None, serial=b"TESTONLY", area_width=b"d850"):
+              positions=None, serial=b"TESTONLY", area_width=b"d850", tone=None, life=b"", status_code=b"STAT"):
     info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREA" + area_width + b"i0001550#ADFPREF"
-            b"#ADFOVSNd010d020#S/Nh008" + serial + b"#PRDh007" + model + b"#---")
+            b"#ADFOVSNd010d020#VERh006AB1.23#S/Nh008" + serial + b"#PRDh007" + model + b"#---")
     capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + speed + (b"#ADFOVSN" if overscan else b"")
             + b"#COLLISTC024#FMTLIST" + (b"RAW " if raw else b"JPG ") + b"#RSMLISTd300d600#---")
     images = _frames(raw, pairs, quality) if frames is None else iter(frames)
@@ -114,10 +114,12 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
             elif cmd == b"#ADF":
                 cmd = b"PARA"
                 tokens = b"#parFAIL" if reject else ack
-                area = request.index(b"#ACQ")
-                applied = {part[:3]: b"#" + part for part in request[:area + 36].split(b"#")[1:]}
+                area = request.index(b"#ACQ") + 36
+                applied = {part[:3]: b"#" + part for part in request[:area].split(b"#")[1:]}
+                # Curves and the color matrix are binary and can contain any byte.
+                curves = request[area:]
             if checking:
-                pending = {b"INFO": b"#---", b"CAPA": limits + b"#---",
+                pending = {b"INFO": life + b"#---", b"CAPA": limits + b"#---",
                            b"RESA": current + b"#---", b"FIN ": b""}[cmd]
             elif cmd == b"INFO":
                 pending = info
@@ -128,11 +130,12 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
                 flags = applied[b"ADF"][4:]
                 source = b"#ADF" + b"".join(b"#ADF" + flags[i:i+4] for i in range(0, len(flags), 4))
                 fields = b"".join(v for k, v in applied.items() if k != b"ADF")
+                fields += curves if tone is None else tone(curves)
                 pending = (source + fields if readback is None else readback) + b"#---"
             elif request == RESULT:
                 pending = idle
             elif cmd == b"STAT":
-                pending = status
+                cmd, pending = status_code, status
             elif cmd == b"TRDT":
                 tokens = transfer
             if cmd == b"IMG ":
@@ -175,11 +178,20 @@ def loopback(monkeypatch):
         yield run, commands
 
 
+def _only_replies(folder):
+    """A pass without any image leaves nothing but the scanner's own answers."""
+    return {path.name for path in folder.iterdir()} <= {"replies.jsonl"}
+
+
+def _replies(folder):
+    return [json.loads(line) for line in (folder / "replies.jsonl").read_text().splitlines()]
+
+
 def test_inspection_only_reads_the_selected_device(loopback):
     run, commands = loopback
     report = run(speed=b"#ADFFAST", limits=b"#ADFTOPFi-000100i0000200#ADFTOPBd-20d010#ADFORGMd000d250",
                  current=b"#ADFTOPFi-000005#ADFTOPBd000#ADFORGMd020")
-    assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000", b"\x1cZ",
+    assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"STATx0000000", b"FIN x0000000", b"\x1cZ",
                         b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000"]
     assert report["duplex"] and report["overscan"] and report["auto_prefeed"]
     assert report["crop_overscan"] is False and report["paper_end"] is False
@@ -197,7 +209,38 @@ def test_denied_inspection_does_not_retry_or_write(loopback):
     report = run(maintenance=False, overscan=False)
     assert report["warning"] and not report["overscan"]
     assert all(p["current"] is None and p["range"] is None for p in report["positions"].values())
-    assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000", b"\x1cZ"]
+    assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"STATx0000000", b"FIN x0000000", b"\x1cZ"]
+    assert report["firmware"] == "AB1.23" and report["counters"] == {}
+
+
+def test_full_check_keeps_every_reply_except_the_serial_number(loopback):
+    run, _ = loopback
+    # Longer than any reply seen so far. A gamma table in the active settings can hold any byte.
+    flags = CAPTURE_FLAGS + b"#XYZLIST" + b"ABCD" * 5000
+    report = run(speed=flags, idle=b"#GMTREDh100" + bytes(range(256)) + IDLE, status=b"#ERRADF PE  #GLSDIRT#---",
+                 life=b"#ADFRKITi0200000#S/Nh008TESTONLY", limits=POSITION_LIMITS + b"#ADFJAM RANGd000i0999999",
+                 current=POSITION_VALUES % (0, 0) + b"#ADFDCNTx00004d2#ADFJAM x0000003#ADFDFUSx0000001"
+                 b"#ADFRKITx0000320#ADFPRTFLOW #GLSNORM")
+    assert report["firmware"] == "AB1.23" and report["glass"] == "Dirt reported" and "Clean it" in report["cleaning"]
+    assert report["counters"] == {"Duplex scans": 1234, "Paper jams": 3, "Double feeds": 1,
+                                  "Roller kit": 800}
+    assert report["life_limits"] == {"Roller kit": 200000} and report["paper_protection"] == "Low"
+    assert not report["warning"] and report["positions"]["front"]["status"] == "reported"  # An open feeder is no fault.
+    normal, maintenance = report["replies"]["normal"], report["replies"]["maintenance"]
+    assert flags.decode() in normal["CAPA"] and IDLE.decode() in normal["RESA"]
+    assert bytes(range(256)).decode("latin-1") in normal["RESA"]
+    assert "#ADFJAM RANGd000i0999999" in maintenance["CAPA"]
+    # Only the characters of the number are blanked, in both places that report it.
+    assert "#S/N************#PRDh007FF-680W" in normal["INFO"] and "#S/N************#---" in maintenance["INFO"]
+    assert "TESTONLY" not in json.dumps(report) and "missing" not in report["replies"]
+
+
+@pytest.mark.parametrize("code", [b"UNKN", b"INVD"])
+def test_refused_status_request_leaves_the_rest_of_a_check(loopback, code):
+    run, _ = loopback
+    report = run(status_code=code, limits=POSITION_LIMITS, current=POSITION_VALUES % (0, 0) + b"#ADFJAM x0000003")
+    assert not report["warning"] and report["positions"]["front"]["status"] == "reported"
+    assert report["counters"] == {"Paper jams": 3} and report["glass"] is None
 
 
 def test_maintenance_error_records_do_not_hide_positions(loopback):
@@ -366,7 +409,7 @@ def test_double_feed_with_final_pixels_cannot_complete_a_pair(loopback, tmp_path
     frames = [(b"#typIMGA#peni0000064i0000064" + warning, jpeg.getvalue())]
     with pytest.raises(capture.CaptureError, match="double feed"):
         run(tmp_path, "native", frames=frames)
-    assert commands.count(b"IMG x0000000") == 1 and not list(tmp_path.iterdir())
+    assert commands.count(b"IMG x0000000") == 1 and _only_replies(tmp_path)
 
 
 @pytest.mark.parametrize("warning", [{"status": b"#ERRADF DFED#---"}, {"transfer": b"#errADF DFED"}])
@@ -457,7 +500,14 @@ def test_border_modes_read_back_the_window_before_one_feed(loopback, tmp_path, m
     assert len(pages) == 2 and [p["received_lines"] for p in report["pages"]] == [782, 775]
 
 
-def _paper_end_jpeg(width, rows, end, tail="backing"):
+def _shade(page, left, top, right, rows):
+    """A card's shadow on the backing. It is darkest along the card and still visible in its last row."""
+    fade = Image.linear_gradient("L").transpose(Image.Transpose.FLIP_TOP_BOTTOM).resize((right - left, rows))
+    fade = Image.merge("RGB", [fade.point(lambda level: 45 + level // 3)] * 3)
+    page.paste(ImageChops.subtract(page.crop((left, top, right, top + rows)), fade), (left, top))
+
+
+def _paper_end_jpeg(width, rows, end, tail="backing", *, shadow=0, quality=100):
     """The FF-680W can encode the full requested window while reporting an earlier paper end."""
     page = Image.new("RGB", (width, rows), (198, 207, 215))
     noise = random.Random(17).randbytes(width * (rows - end + 16))
@@ -471,8 +521,10 @@ def _paper_end_jpeg(width, rows, end, tail="backing"):
         page.paste((172, 181, 193), (0, 0, width // 50, end - 16))
     elif tail != "backing":
         page.paste(tail, (0, end, width, rows))
+    if shadow:
+        _shade(page, width // 4, end, width * 3 // 4, shadow)
     stream = io.BytesIO()
-    page.save(stream, format="JPEG", quality=100, subsampling=1)
+    page.save(stream, format="JPEG", quality=quality, subsampling=1)
     return stream.getvalue()
 
 
@@ -482,8 +534,8 @@ def test_only_verified_paper_end_preserves_extra_backing_per_face(loopback, tmp_
     run, commands = loopback
     width, rows = round(110 * dpi / 25.4) & ~7, round(100 * dpi / 25.4)
     frames, originals = [], []
-    for face, tail in [(b"A", "backing"), (b"B", "white")]:
-        data = _paper_end_jpeg(width, rows, end, tail)
+    for face, tail in [(b"A", "backing"), (b"B", "white")]:  # The front also has a shadow past the marker.
+        data = _paper_end_jpeg(width, rows, end, tail, shadow=20 if tail == "backing" else 0)
         originals.append(data)
         for offset in range(0, len(data), 65536):
             piece = data[offset:offset + 65536]
@@ -495,6 +547,7 @@ def test_only_verified_paper_end_preserves_extra_backing_per_face(loopback, tmp_
     assert [p["jpeg_lines"] for p in pages] == [rows, rows]
     assert [p["expected_lines"] for p in pages] == [end, end]
     assert [p["received_lines"] for p in pages] == [rows if mode == "overscan-end" else end, end]
+    assert [p.get("backing_checked_from") for p in pages] == [end + 20 if mode == "overscan-end" else None, None]
     for path, original, p in zip(paths, originals, pages, strict=True):
         assert path.with_suffix(".jpg").read_bytes() == original
         with Image.open(path) as saved, Image.open(io.BytesIO(original)) as source:
@@ -502,10 +555,48 @@ def test_only_verified_paper_end_preserves_extra_backing_per_face(loopback, tmp_
             assert saved.tobytes() == source.crop((0, 0, width, saved.height)).tobytes()
 
 
+@pytest.mark.parametrize("shadow", [0, 20])
 @pytest.mark.parametrize("tail", ["white", (198, 207, 215), "repeat", "sheet", "rails"])
-def test_uncertain_jpeg_tail_keeps_the_reported_end(tail):
-    data = _paper_end_jpeg(512, 480, 416, tail)
+def test_uncertain_jpeg_tail_keeps_the_reported_end(tail, shadow):
+    data = _paper_end_jpeg(512, 480, 416, tail, shadow=shadow)
     assert card_driver._decode(data, 512, 416, True, 0, paper_window=(512, 480)).height == 416
+
+
+@pytest.mark.parametrize("quality", [100, 90])
+@pytest.mark.parametrize("shadow,kept", [(1, True), (62, True), (108, True), (109, False)])
+def test_shadow_past_the_paper_end_needs_as_much_clean_backing_behind_it(shadow, kept, quality):
+    data = _paper_end_jpeg(2592, 2362, 2146, shadow=shadow, quality=quality)
+    details = {}
+    image = card_driver._decode(data, 2592, 2146, True, 0, measurements=details, paper_window=(2592, 2362))
+    assert image.height == (2362 if kept else 2146)
+    assert details.get("backing_checked_from") == (2146 + shadow if kept else None)
+    assert "card_crosses_paper_end" not in details
+    with Image.open(io.BytesIO(data)) as original:
+        assert image.tobytes() == original.crop((0, 0, *image.size)).tobytes()
+
+
+@pytest.mark.parametrize("mark,kept", [
+    (((40, 40, 45), (1500, 2154, 1540, 2156)), True),  # a hair just past the marker
+    (((40, 40, 45), (1500, 2300, 1540, 2302)), False),  # the same hair close to the end
+    (((252, 252, 250), (1500, 2154, 1503, 2157)), False),  # Bright marks can be the start of fill or paper.
+    (((198, 207, 215), (0, 2200, 2592, 2362)), False),  # fill that only starts behind the shadow
+    (((245, 245, 238), (546, 2230, 2046, 2362)), False),  # the next card, with a light or a dark border
+    (((40, 45, 60), (546, 2230, 2046, 2362)), False),
+])
+def test_only_dark_marks_near_the_marker_are_kept(mark, kept):
+    with Image.open(io.BytesIO(_paper_end_jpeg(2592, 2362, 2146, shadow=30))) as page:
+        page.paste(*mark)
+        assert card_driver.clear_from(page, 2146) == (2176 if kept else None)
+        assert not card_driver._backing_after_end(page, 2146)
+
+
+@pytest.mark.parametrize("levels,real", [(3, True), (2, False)])
+def test_smooth_backing_at_the_usual_jpeg_quality_is_not_called_fill(levels, real):
+    with Image.open(io.BytesIO(_paper_end_jpeg(2592, 2362, 2146))) as page:
+        square = Image.new("L", (12, 12), 205)
+        square.paste(205 + levels, (4, 4, 8, 8))
+        page.paste(square.convert("RGB"), (320, 2240))
+        assert card_driver.clear_from(page, 2146) == (2146 if real else None)
 
 
 def test_extra_rows_require_an_exact_window_and_more_than_block_rounding():
@@ -537,7 +628,7 @@ def test_invalid_or_lost_parameter_ack_aborts_before_readback(loopback, tmp_path
     with pytest.raises(capture.CaptureError, match="did not accept"):
         run(tmp_path, "overscan", ack=ack)
     assert commands.count(RESULT) == 1 and b"TRDTx0000000" not in commands
-    assert commands[-1] == b"FIN x0000000" and not list(tmp_path.iterdir())
+    assert commands[-1] == b"FIN x0000000" and _only_replies(tmp_path)
 
 
 @pytest.mark.parametrize("options", [
@@ -557,7 +648,7 @@ def test_unconfirmed_overscan_never_transfers_or_retries(loopback, tmp_path, opt
     with pytest.raises(capture.CaptureError, match="did not confirm"):
         run(tmp_path, "overscan", **options)
     assert commands.count(RESULT) == 2 and not any(c.startswith((b"TRDT", b"IMG ")) for c in commands)
-    assert commands[-1] == b"FIN x0000000" and not list(tmp_path.iterdir())
+    assert commands[-1] == b"FIN x0000000" and _only_replies(tmp_path)
 
 
 @pytest.mark.parametrize("applied", [b"OVTN", b"DPLXOVSN", b"DPLXOVTNSKEW", b"DPLXOVTNCRP ",
@@ -630,10 +721,10 @@ def test_unknown_side_or_error_with_page_end_never_becomes_a_front(loopback, tmp
         run(tmp_path, "software-overscan", speed=b"#ADFOVTN", frames=frames)
     assert commands.count(b"IMG x0000000") == 1
     if invalid.startswith(b"#typ"):
-        assert list(tmp_path.iterdir()) == [tmp_path / "unassigned.part"]
+        assert {p.name for p in tmp_path.iterdir()} == {"unassigned.part", "replies.jsonl"}
         assert (tmp_path / "unassigned.part").read_bytes() == jpeg.getvalue()
     else:
-        assert not list(tmp_path.iterdir())
+        assert _only_replies(tmp_path)
 
 
 @pytest.mark.parametrize("order", ["front", "back", "interleaved"])
@@ -664,7 +755,7 @@ def test_ambiguous_img_never_assigns_pixels_or_reads_again(loopback, tmp_path, f
     with pytest.raises(capture.CaptureError, match="duplex image headers"):
         run(tmp_path, pilot_cards=1, speed=CAPTURE_FLAGS, idle=IDLE, frames=[(fields, payload)])
     assert commands.count(b"TRDTx0000000") == commands.count(b"IMG x0000000") == 1
-    assert list(tmp_path.iterdir()) == [tmp_path / "unassigned.part"]
+    assert {p.name for p in tmp_path.iterdir()} == {"unassigned.part", "replies.jsonl"}
     assert (tmp_path / "unassigned.part").read_bytes() == payload
 
 
@@ -703,7 +794,7 @@ def test_ambiguous_header_cannot_mask_device_errors(loopback, tmp_path, warning,
     with pytest.raises(capture.CaptureError, match=f"(?i){error}"):
         run(tmp_path, "native", frames=[(FRONT + BACK + END + warning, _jpeg("red"))])
     assert commands.count(b"TRDTx0000000") == commands.count(b"IMG x0000000") == 1
-    assert not list(tmp_path.iterdir())
+    assert _only_replies(tmp_path)
 
 
 @pytest.mark.parametrize("first_complete", [True, False])
@@ -919,7 +1010,7 @@ def test_refusal_never_starts_feed_or_falls_back(loopback, tmp_path, options, er
     run, commands = loopback
     with pytest.raises(capture.CaptureError, match=error):
         run(tmp_path, "overscan", **options)
-    assert b"TRDTx0000000" not in commands and not list(tmp_path.iterdir())
+    assert b"TRDTx0000000" not in commands and _only_replies(tmp_path)
     assert commands[-1] == b"FIN x0000000"
 
 
@@ -1023,8 +1114,8 @@ def test_pilot_full_resolution_prefix_and_archive(loopback, tmp_path):
     folder = tmp_path / "transfer"
     folder.mkdir()
     frames = []
-    for face, tail in ((b"A", "backing"), (b"B", "white")):
-        data = _paper_end_jpeg(2592, 2362, 2146, tail)
+    for face, tail, shadow in ((b"A", "backing", 62), (b"B", "white", 0)):
+        data = _paper_end_jpeg(2592, 2362, 2146, tail, shadow=shadow)
         for offset in range(0, len(data), 65536):
             piece = data[offset:offset + 65536]
             marker = b"#peni0002592i0002146" if offset + len(piece) == len(data) else b""
@@ -1033,6 +1124,8 @@ def test_pilot_full_resolution_prefix_and_archive(loopback, tmp_path):
     assert commands.count(b"TRDTx0000000") == 1
     transfer = scanner_evidence.archive(folder, tmp_path / "catalogue", {"dpi": 600, "pilot_cards": 1})
     assert transfer.private and transfer.verified_transfer and transfer.dpi == 600
+    receipts = json.loads((folder / "sane.json").read_text())["pages"]
+    assert [p.get("backing_checked_from") for p in receipts] == [2208, None]
     for path, height in zip(transfer.pages, (2362, 2146), strict=True):
         with Image.open(path) as page, Image.open(path.with_suffix(".jpg")) as raw:
             assert page.size == (2592, height) and raw.size == (2592, 2362)
@@ -1067,10 +1160,11 @@ def test_invalid_pilot_never_looks_for_a_feeder(tmp_path, monkeypatch, options):
         capture.scan_pages(tmp_path, **(params | options))
 
 
+@pytest.mark.parametrize("shadow", [0, 62])
 @pytest.mark.parametrize("tail", ["repeat", "flat_patch", "mirror_patch", "backing"])
-def test_obscured_parts_of_a_full_size_captured_tail_are_a_veto_only(tail):
+def test_obscured_parts_of_a_full_size_captured_tail_are_a_veto_only(tail, shadow):
     width, height, end = 2592, 2362, 2146
-    encoded = _paper_end_jpeg(width, height, end, "repeat" if tail == "repeat" else "backing")
+    encoded = _paper_end_jpeg(width, height, end, "repeat" if tail == "repeat" else "backing", shadow=shadow)
     with Image.open(io.BytesIO(encoded)) as frame:
         if tail == "flat_patch":
             frame.paste((205, 205, 205), (320, end + 25, 332, end + 37))

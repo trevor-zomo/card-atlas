@@ -23,6 +23,7 @@ from card_grading import (
     app_settings,
     boundary,
     capture,
+    catalogue,
     centering,
     condition,
     confidence,
@@ -66,7 +67,7 @@ def select(library: Path, exclude: list[Path], *, sets: tuple[str, ...] = (), pe
     """Select before looking at measurements, once per unique design, using the physical pilot exclusions."""
     if min(per_set, ai_per_set) < 0 or (per_set and ai_per_set > per_set):
         raise ValueError("Invalid per-set limits")
-    rows = grade_calibration._rows(library / "cards.csv")
+    rows = catalogue.snapshot_rows(library)
     skip = {r["card_id"] for path in exclude for r in grade_calibration._rows(path)}
     pool = grade_calibration.candidates(rows, {}, skip, seed)
     cards, seen, counts = [], set(), Counter()
@@ -162,7 +163,7 @@ def model_id(state: dict) -> dict:
 def infer(library: Path, cards: list[dict], state: dict, path: Path) -> None:
     """Serial real predictions through the app's preprocessing. No catalogue assignments or uploads to training."""
     signature = model_id(state)
-    rows = {r["card_id"]: r for r in grade_calibration._rows(library / "cards.csv")}
+    rows = {r["card_id"]: r for r in catalogue.snapshot_rows(library)}
     with tempfile.TemporaryDirectory(prefix="card-consistency-") as folder, path.open("x", encoding="utf-8") as f:
         front, back = Path(folder) / "front.bmp", Path(folder) / "back.bmp"
         for card in cards:

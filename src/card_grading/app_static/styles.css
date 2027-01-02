@@ -1072,6 +1072,7 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
 #cal-hardware .cal-head { margin: 0; }
 #cal-hardware .hint { margin: 4px 0 0; }
 #cal-readings p { font-size: 13px; margin: 10px 0 0; }
+#cal-readings .notice { margin-top: 10px; }
 #cal-readings table { margin: 12px 0 6px; width: 100%; border-collapse: collapse; color: var(--ink); font-size: 13px; }
 #cal-readings th, #cal-readings td { padding: 6px 3px; text-align: right; border-bottom: 1px solid var(--line); }
 #cal-readings th:first-child { text-align: left; }

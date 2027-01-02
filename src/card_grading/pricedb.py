@@ -1,10 +1,9 @@
 """Local SQLite price and checklist database, plus SportsCardsPro / PriceCharting CSV & API importers.
 
 A library stores its indexed price guide and set checklists in ``<library>/prices.db``.
-Any edits to ``price_guide.csv`` or ``checklist.csv`` are automatically synced into SQLite
-per set (tracked by content hash), while bulk SportsCardsPro / PriceCharting CSV imports
-and live API lookups write directly into SQLite so libraries with hundreds of thousands of
-reference cards stay instant.
+Legacy lists are imported once. Database writes retain the historical 'csv'
+origin for the owner's local lists so quote precedence and provenance remain
+compatible. Only the optional spreadsheet mirror watches for later edits.
 
 SportsCardsPro / PriceCharting column mapping for sports cards (used by both CSV downloads
 and the REST API, where CSV values are in dollars and API values are in integer cents):
@@ -26,6 +25,7 @@ import datetime
 import hashlib
 import http.client
 import io
+import itertools
 import json
 import os
 import re
@@ -35,11 +35,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from functools import lru_cache
 from pathlib import Path
 
-from card_grading import miscut
+from card_grading import catalogue, miscut
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
 from card_grading.identify import _words
 
@@ -536,18 +536,26 @@ def _price_transaction(conn: sqlite3.Connection):
 
 
 def revision(library: Path) -> tuple:
-    """Read the last committed change without building a database or syncing any CSVs."""
+    """Return the committed guide version and list ownership without creating or syncing a DB."""
     path = library / DB_FILE
     try:
         identity = path.stat().st_ino
         with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            row = conn.execute("SELECT value FROM meta WHERE key = 'revision'").fetchone()
-            if row:
-                return identity, row[0]
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
         # A database made by an older release has no token until its first write.
-        return identity, _file_sig(path)
+        owned = tuple(kind for kind in ("checklist", "guide")
+                      if meta.get(kind + "_csv_sig") or meta.get(kind + "_owned"))
+        return identity, meta.get("revision") or _file_sig(path), owned
     except (OSError, sqlite3.Error):
         return ()
+
+
+def signature(library: Path) -> tuple:
+    """Include pending first imports and opt-in mirror edits, ignoring dormant spreadsheets."""
+    token = revision(library)
+    owned = token[2] if token and not catalogue.csv_mirror() else ()
+    return ("" if "checklist" in owned else _file_sig(library / CHECKLIST_FILE),
+            "" if "guide" in owned else _file_sig(library / GUIDE_FILE), token)
 
 
 def _get_meta(conn: sqlite3.Connection, key: str) -> str:
@@ -556,31 +564,36 @@ def _get_meta(conn: sqlite3.Connection, key: str) -> str:
 
 
 def _set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
-    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
+    conn.execute("""INSERT INTO meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value != excluded.value""", (key, value))
 
 
-def _csv_rows(path: Path, columns: list[str]) -> Iterator[list[str]]:
+def _csv_rows(path: Path, columns: list[str], *, strict: bool = False) -> Iterator[list[str]]:
     """Stream stripped fields in schema order, including legacy and reordered exports."""
     try:
         with path.open(newline="", encoding="utf-8-sig") as stream:
-            reader = csv.reader(stream)
+            reader = csv.reader(stream, strict=strict)
             header = [field.strip() for field in next(reader, [])]
             positions = {name: i for i, name in enumerate(header)}
-            if columns == GUIDE_COLUMNS:
-                missing = [name for name in GUIDE_KEY_COLUMNS if name not in positions]
+            if strict and (len(header) != len(positions) or "" in positions):
+                raise PriceDbError(f"{path} needs distinct column names.")
+            if strict or columns == GUIDE_COLUMNS:
+                missing = [name for name in (columns if strict else GUIDE_KEY_COLUMNS) if name not in positions]
                 if missing:
                     raise PriceDbError(f"{path} has no column {', '.join(missing)}: its first line has to be "
-                                       f"{','.join(GUIDE_COLUMNS)}")
+                                       f"{','.join(columns)}")
             order = [positions.get(name) for name in columns]
             direct = header == columns
             for row in reader:
                 if not row:
                     continue
+                if strict and len(row) != len(header):
+                    raise PriceDbError(f"Incomplete or extra fields on line {reader.line_num} of {path}")
                 if direct and len(row) == len(columns):
                     yield list(map(str.strip, row))
                 else:
                     yield [row[i].strip() if i is not None and i < len(row) else "" for i in order]
-    except UnicodeDecodeError as error:
+    except (UnicodeDecodeError, csv.Error) as error:
         raise PriceDbError(f"{path} cannot be read ({error}): save it as CSV in UTF-8") from error
 
 
@@ -610,7 +623,7 @@ def _csv_digests(entries: Iterator[_CsvEntry]) -> tuple[dict[_SetKey, str], bool
     return {key: h.hexdigest() for key, h in hashes.items()}, interleaved
 
 
-def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
+def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool, explicit: bool = False) -> None:
     """Hash each set in file order, then stream only changed sets into the same transaction.
 
     Standard exports group rows by set, so only a digest per set is kept in memory.
@@ -622,26 +635,31 @@ def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
     stamp = _file_sig(path)
     signature = _csv_digest(path, stamp)
     signature_key = f"{kind}_csv_sig"
-    if signature == _get_meta(conn, signature_key):
+    if not explicit and signature == _get_meta(conn, signature_key):
         return
 
     def entries() -> Iterator[_CsvEntry]:
         if not signature:
             return  # Removing the CSV removes the sets it supplied.
-        for row in _csv_rows(path, columns):
+        rows = _csv_rows(path, columns, strict=True) if explicit else _csv_rows(path, columns)
+        for row in rows:
             year, brand, number = row[:3]
+            if explicit and not (year and _brand_key(brand) and number.lstrip("#")):
+                raise PriceDbError(f"Expected a year, maker and card number in {path}")
             maker = _brand_key(brand)
             if year and maker and (guide or number.lstrip("#")):
                 yield (year, maker), row
 
     current, interleaved = _csv_digests(entries())
+    if explicit and not current and conn.execute(f"SELECT 1 FROM {kind} WHERE origin='csv' LIMIT 1").fetchone():
+        raise PriceDbError(f"No cards in {path}. The saved sets are unchanged.")
     previous = {(r["year"], r["brand_key"]): r["content_hash"] for r in conn.execute(
         "SELECT year, brand_key, content_hash FROM csv_sets WHERE kind = ?", (kind,)
     )}
     changed = {key: digest for key, digest in current.items() if previous.get(key) != digest}
     removed = previous.keys() - current.keys()
     conn.executemany(f"DELETE FROM {kind} WHERE year = ? AND brand_key = ? AND origin = 'csv'",
-                     removed | changed.keys())
+                     removed if explicit else removed | changed.keys())
     conn.executemany("DELETE FROM csv_sets WHERE kind = ? AND year = ? AND brand_key = ?",
                      ((kind, year, maker) for year, maker in removed))
 
@@ -650,11 +668,18 @@ def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
         if interleaved:
             order = {key: i for i, key in enumerate(changed)}
             rows = sorted(rows, key=lambda item: order[item[0]])
-        fields = [*columns, "brand_key", "number_key", "origin"]
-        conn.executemany(f"INSERT OR REPLACE INTO {kind} ({', '.join(fields)}) "
-                         f"VALUES ({', '.join('?' for _ in fields)})",
-                         ((year, row[1].upper(), *row[2:], maker, number_key(year, maker, row[2]), "csv")
-                          for (year, maker), row in rows))
+        if explicit:
+            # A full export may contain only one corrected quote. Keep all
+            # unaffected row IDs and let an explicitly blank price clear it.
+            for key, group in itertools.groupby(rows, key=lambda item: item[0]):
+                records = (dict(zip(columns, row, strict=True)) for _, row in group)
+                _merge_list(conn, kind, columns, key, records, preserve_lower=False)
+        else:
+            fields = [*columns, "brand_key", "number_key", "origin"]
+            conn.executemany(f"INSERT OR REPLACE INTO {kind} ({', '.join(fields)}) "
+                             f"VALUES ({', '.join('?' for _ in fields)})",
+                             ((year, row[1].upper(), *row[2:], maker, number_key(year, maker, row[2]), "csv")
+                              for (year, maker), row in rows))
         conn.executemany("INSERT OR REPLACE INTO csv_sets (kind, year, brand_key, content_hash) VALUES (?, ?, ?, ?)",
                          ((kind, *key, digest) for key, digest in changed.items()))
 
@@ -663,32 +688,179 @@ def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
     _set_meta(conn, signature_key, signature)
 
 
+def _require_current_mirrors(conn: sqlite3.Connection) -> None:
+    if conn.execute("SELECT 1 FROM meta WHERE key IN ('checklist_owned','guide_owned') AND value='1'").fetchone():
+        raise PriceDbError("There are newer set lists in SQLite. Turn off CARD_GRADING_CSV_MIRROR, export the "
+                           "current lists, and import-sets from the library folder before enabling it.")
+
+
+def check_list_mirrors(library: Path) -> None:
+    """Protect legacy commands that would otherwise read or overwrite an obsolete CSV directly."""
+    if (library / DB_FILE).is_file():
+        with contextlib.closing(_connect(library)) as conn:
+            _require_current_mirrors(conn)
+
+
+def needs_import(conn: sqlite3.Connection, library: Path, kind: str) -> bool:
+    """An old digest or a native write owns this list, even if its CSV disappears."""
+    path = library / (GUIDE_FILE if kind == "guide" else CHECKLIST_FILE)
+    digest = _get_meta(conn, kind + "_csv_sig")
+    if catalogue.csv_mirror():
+        _require_current_mirrors(conn)
+        return _csv_digest(path, _file_sig(path)) != digest
+    return not digest and not _get_meta(conn, kind + "_owned") and path.is_file()
+
+
 def ensure_synced(library: Path, sync_guide: bool = True, sync_checklist: bool = True) -> bool:
-    """Bring ``prices.db`` up to date with any CSV changes. Returns False if neither DB nor CSVs exist."""
-    db_path = library / DB_FILE
-    has_guide = (library / GUIDE_FILE).is_file()
-    has_checklist = (library / CHECKLIST_FILE).is_file()
-    if not db_path.is_file() and not (has_guide and sync_guide) and not (has_checklist and sync_checklist):
+    """Bootstrap each legacy list once. Both lists migrate in the same transaction."""
+    kinds = [kind for kind, wanted in (("guide", sync_guide), ("checklist", sync_checklist)) if wanted]
+    if (library / DB_FILE).is_file():
+        with contextlib.closing(_connect(library)) as conn:
+            if not any(needs_import(conn, library, kind) for kind in kinds):
+                return True
+    elif not ((sync_guide and (library / GUIDE_FILE).is_file()) or
+              (sync_checklist and (library / CHECKLIST_FILE).is_file())):
         return False
 
-    # Fast path without acquiring catalogue_lock when DB already matches current CSV signatures
-    if db_path.is_file():
-        with contextlib.closing(_connect(library)) as conn:
-            guide, checklist = library / GUIDE_FILE, library / CHECKLIST_FILE
-            guide_ok = not sync_guide or _csv_digest(guide, _file_sig(guide)) == _get_meta(conn, "guide_csv_sig")
-            checklist_ok = not sync_checklist or (
-                _csv_digest(checklist, _file_sig(checklist)) == _get_meta(conn, "checklist_csv_sig"))
-            if guide_ok and checklist_ok:
-                return True
-
-    with catalogue_lock(library):
-        with contextlib.closing(_connect(library)) as conn:
-            with _price_transaction(conn):
-                if sync_guide:
-                    _sync_csv(conn, library, guide=True)
-                if sync_checklist:
-                    _sync_csv(conn, library, guide=False)
+    with catalogue_lock(library), contextlib.closing(_connect(library)) as conn, _price_transaction(conn):
+        for kind in kinds:
+            if needs_import(conn, library, kind):
+                _sync_csv(conn, library, guide=kind == "guide")
     return True
+
+
+def import_lists(library: Path, source: Path) -> None:
+    """Explicitly replace both local lists from complete exports or roll back both."""
+    local = library.resolve() == source.resolve()
+    if catalogue.csv_mirror() and not local:
+        raise PriceDbError("Turn off CARD_GRADING_CSV_MIRROR to import set lists from another folder.")
+    paths = (source / CHECKLIST_FILE, source / GUIDE_FILE)
+    stamps = [_file_sig(path) for path in paths]
+    if not all(stamps):
+        raise PriceDbError(f"Both {CHECKLIST_FILE} and {GUIDE_FILE} are required in {source}")
+    with catalogue_lock(library), contextlib.closing(_connect(library)) as conn, _price_transaction(conn):
+        conn.execute("BEGIN IMMEDIATE")
+        for guide in (False, True):
+            _sync_csv(conn, source, guide=guide, explicit=True)
+        if local:
+            conn.execute("DELETE FROM meta WHERE key IN ('checklist_owned', 'guide_owned')")
+        else:
+            for kind in ("checklist", "guide"):
+                _set_meta(conn, kind + "_owned", "1")
+        if stamps != [_file_sig(path) for path in paths]:
+            raise PriceDbError("The set lists changed during import. The saved lists are unchanged.")
+
+
+@contextlib.contextmanager
+def _edit_lists(library: Path):
+    with catalogue_lock(library):
+        ensure_synced(library)
+        with contextlib.closing(_connect(library)) as conn, _price_transaction(conn):
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+
+def _own_sets(conn: sqlite3.Connection, kind: str, keys: set[_SetKey]) -> None:
+    # Invalidate just these per-set hashes. An explicit re-import of the original
+    # file must restore them even if the file digest is unchanged.
+    _set_meta(conn, kind + "_owned", "1")
+    conn.executemany("INSERT OR REPLACE INTO csv_sets (kind, year, brand_key, content_hash) VALUES (?, ?, ?, '')",
+                     ((kind, *key) for key in keys))
+
+
+def _merge_list(conn: sqlite3.Connection, table: str, columns: list[str], key: _SetKey,
+                rows: Iterable[dict], *, preserve_lower: bool = True) -> bool:
+    """Match by printed number and position within its variations. Never renumber the rest of a set."""
+    saved = collections.defaultdict(collections.deque)
+    earlier = {}
+    for old in conn.execute(f"""SELECT rowid AS slot, * FROM {table}
+                                WHERE year=? AND brand_key=? AND origin='csv' ORDER BY rowid""", key):
+        saved[old["number_key"]].append(old)
+        if table == "guide" and preserve_lower:
+            earlier[old["number_key"], old["player"].strip().upper()] = old
+
+    additions, changes = [], []
+    numbers = set()
+    for row in rows:
+        number = card_key(row)[2]
+        if table == "checklist":
+            if number in numbers:
+                raise PriceDbError(f"Repeated checklist number {row['year']} {row['brand']} #{row['card_number']}")
+            numbers.add(number)
+        row["brand"] = row["brand"].upper()
+        if prior := earlier.get((number, row["player"])):
+            keep_lower_prices(row, dict(prior))
+        values = tuple(row[name] for name in columns)
+        if saved[number]:
+            old = saved[number].popleft()
+            if values != tuple(old[name] for name in columns):
+                changes.append((*values, old["slot"]))
+        else:
+            additions.append((*values, key[1], number, "csv"))
+
+    removed = [(row["slot"],) for group in saved.values() for row in group]
+    if not (additions or changes or removed):
+        return False
+    fields = [*columns, "brand_key", "number_key", "origin"]
+    conn.executemany(f"DELETE FROM {table} WHERE rowid=?", removed)
+    conn.executemany(f"UPDATE {table} SET {', '.join(f'{name}=?' for name in columns)} WHERE rowid=?", changes)
+    conn.executemany(f"INSERT OR REPLACE INTO {table} ({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)})",
+                     additions)
+    return True
+
+
+def replace_sets(library: Path, keys: set[_SetKey], checklist: list[dict], guide: list[dict]) -> None:
+    """Install a batch of full local sets together. Leave other sets and quote sources alone."""
+    with _edit_lists(library) as conn:
+        for kind, columns, rows in (("checklist", CHECKLIST_COLUMNS, checklist), ("guide", GUIDE_COLUMNS, guide)):
+            by_set = collections.defaultdict(list)
+            for row in rows:
+                by_set[card_key(row)[:2]].append(row)
+            changed = {key for key in sorted(keys) if _merge_list(conn, kind, columns, key, by_set[key])}
+            if changed:
+                _own_sets(conn, kind, changed)
+
+
+def fill_quotes(library: Path, additions: dict, today: str) -> int:
+    """Fill only missing quotes on a single exact printing. A mismatch cancels the entire batch."""
+    with _edit_lists(library) as conn:
+        changed = set()
+        count = 0
+        for (key, player), addition in additions.items():
+            matches = [row for row in conn.execute(
+                "SELECT * FROM guide WHERE year=? AND brand_key=? AND number_key=? AND origin='csv'", key)
+                if row["player"].strip().upper() == player]
+            if not matches:
+                raise PriceDbError(f"No exact guide entry for {player} #{key[2]}. Check the sport, set and printing.")
+            if len(matches) != 1:
+                raise PriceDbError(f"More than one printing matches {player} #{key[2]}.")
+            row = matches[0]
+            fields = [field for field in PRICE_FIELDS if addition[field] and not row[field].strip()]
+            if fields:
+                labels = ", ".join(PRICE_LABELS[field] for field in fields)
+                detail = f"{labels} ({addition['source']}, {today})"
+                source = " · ".join(filter(None, [row["source"], detail]))
+                assignments = ", ".join(f"{field}=?" for field in fields)
+                conn.execute(f"UPDATE guide SET {assignments}, source=? WHERE id=?",
+                             (*(addition[field] for field in fields), source, row["id"]))
+                count += len(fields)
+                changed.add(key[:2])
+        if changed:
+            _own_sets(conn, "guide", changed)
+        return count
+
+
+def local_lists(library: Path) -> Iterator[tuple[str, list[str], Iterator[dict]]]:
+    """Stream the owner's two lists from one snapshot, including unpriced variations and sources."""
+    if not ensure_synced(library):
+        return
+    with contextlib.closing(_connect(library)) as conn:
+        conn.execute("BEGIN")
+        for name, table, columns in ((GUIDE_FILE, "guide", GUIDE_COLUMNS),
+                                     (CHECKLIST_FILE, "checklist", CHECKLIST_COLUMNS)):
+            rows = conn.execute(f"SELECT {', '.join(columns)} FROM {table} WHERE origin='csv' "
+                                "ORDER BY year, brand_key, rowid")
+            yield name, columns, map(dict, rows)
 
 
 def backup_database(source_db: Path, dest_db: Path) -> None:

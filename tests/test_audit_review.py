@@ -129,6 +129,7 @@ def test_selection_with_existing_draft_or_target_is_untouched(saved):
 
 
 @pytest.mark.parametrize("conflict", ["media", "guide", "identity", "executable", "mirror"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_inflight_changes_cannot_apply_an_obsolete_flag(saved, conflict):
     root, row, helper, _, responses = saved
 
@@ -155,6 +156,7 @@ def test_inflight_changes_cannot_apply_an_obsolete_flag(saved, conflict):
 
 
 @pytest.mark.parametrize("damage", ["images", "guide", "mirror", "helper"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_transaction_time_evidence_changes_rollback_the_whole_event(saved, monkeypatch, damage):
     root, row, helper, _, responses = saved
     responses.append(reply(verified_number="321"))
@@ -280,6 +282,7 @@ def test_later_failure_never_partially_flags_an_earlier_row(saved, failure):
 
 
 @pytest.mark.parametrize("which", ["catalogue", "guide", "missing", "import", "images"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_unreconciled_library_is_never_automatically_imported_or_recovered(saved, which):
     root, _, helper, log, _ = saved
     if which == "catalogue":

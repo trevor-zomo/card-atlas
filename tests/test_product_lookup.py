@@ -41,7 +41,7 @@ def test_product_warning_queries_only_the_requested_year_and_number(tmp_path, mo
         assert sets.product_warning(CARD, checklist) == warning
 
 
-def test_price_only_rival_still_blocks_an_automatic_quote(tmp_path):
+def test_price_only_rival_still_blocks_an_automatic_quote(tmp_path, csv_mirror):
     sets.add_set(tmp_path, "1996", "Topps Basketball", ["Alex Smith #138|3"], "base")
     (tmp_path / prices.GUIDE_FILE).write_text(
         "year,brand,card_number,player,price_ungraded,source,as_of\n"

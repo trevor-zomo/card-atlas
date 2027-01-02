@@ -74,6 +74,7 @@ async function refresh(retry = false) {
     }
     inspectCache = {};
     activeSet = null;
+    pilotMode = feedPreference === "pilot";
   }
   if (previous !== incoming || state.library !== snapshot.library || snapshot.scanner !== true) resetScanners();
   if (local && !macSession) {

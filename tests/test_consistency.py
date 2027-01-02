@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageDraw
 
+from card_grading import catalogue
 from card_grading import consistency as bench
 from card_grading import consistency_report as report
 
@@ -33,7 +34,11 @@ def library(tmp_path):
     return tmp_path
 
 
-def test_selection_excludes_reserved_and_graded_and_verifies_bytes(library):
+@pytest.mark.parametrize("sqlite_only", [False, True])
+def test_selection_excludes_reserved_and_graded_and_verifies_bytes(library, sqlite_only):
+    if sqlite_only:
+        catalogue.read_catalogue(library / "cards.csv")
+        (library / "cards.csv").unlink()
     a = bench.select(library, [library / "skip.csv"], ai_per_set=1)
     assert a == bench.select(library, [library / "skip.csv"], ai_per_set=1)
     assert {card["card_id"] for card in a} == {"id0", "id2"}

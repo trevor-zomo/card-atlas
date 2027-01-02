@@ -148,9 +148,23 @@ def _rows(library):
     return [row for row in app.read_catalogue(library)[1] if row["batch"] == "Box"]
 
 
+@pytest.mark.parametrize("cut", ["original", "commit"])
+def test_reopen_database_only_import_after_process_exit(tmp_path, cut):
+    library = _seed(tmp_path, existing=True)
+    _cut(library, True, cut)
+    state = _service(library)
+    assert len(_rows(library)) == (2 if cut == "commit" else 0)
+    _import(state, True, True)
+    assert len(_rows(library)) == 2
+    assert catalogue.review_data(library, "SELECT quantity FROM activity WHERE kind='add'") == [(2,)]
+    assert not catalogue.review_data(library, "SELECT 1 FROM meta WHERE key='unexported_loads'")
+    assert not (library / "cards.csv").exists()
+
+
 @pytest.mark.parametrize("named", [False, True])
 @pytest.mark.parametrize("cut", ["stage", "original", "crop", "all", "commit", "mirror", "before_added"])
 @pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.usefixtures("csv_mirror")
 def test_fatal_import_does_not_skip_positions_or_duplicate_on_retry(tmp_path, named, cut, protected):
     library = _seed(tmp_path, existing=protected)
     _cut(library, named, cut, protected)
@@ -225,6 +239,7 @@ def test_move_cannot_publish_a_short_copy_or_a_false_receipt(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("same_time", [False, True])
+@pytest.mark.usefixtures("csv_mirror")
 def test_post_commit_external_csv_edit_is_not_overwritten(tmp_path, same_time):
     library = _seed(tmp_path)
     _cut(library, True, "commit")
@@ -277,6 +292,7 @@ def _outside_edit(path, before, after):
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_named_receipt_checks_same_size_spreadsheet_edit_after_publication(tmp_path):
     library = _seed(tmp_path)
     _cut(library, True, "before_added")
@@ -287,6 +303,7 @@ def test_named_receipt_checks_same_size_spreadsheet_edit_after_publication(tmp_p
     assert refusal.value.status == 409 and len(_rows(library)) == 2
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_backup_sees_a_second_edit_to_an_older_mirror_even_if_the_file_time_is_restored(tmp_path):
     library = _seed(tmp_path)
     _cut(library, False, "commit")
@@ -303,6 +320,7 @@ def test_backup_sees_a_second_edit_to_an_older_mirror_even_if_the_file_time_is_r
         assert len(_rows(copy)) == 2 and len(_files(copy)) == 8
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_startup_export_does_not_clobber_an_unrelated_temporary_file(tmp_path):
     library = _seed(tmp_path)
     _cut(library, False, "commit")
@@ -331,6 +349,7 @@ def test_recovery_never_removes_a_changed_file_or_part_of_a_disputed_load(tmp_pa
     assert [r["card_id"] for r in _rows(library)] == ["Box-0001", "Box-0002"]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_sqlite_only_import_does_not_rewrite_an_older_mirror(tmp_path, monkeypatch):
     library = _seed(tmp_path)
     csv = library / "cards.csv"
@@ -451,6 +470,7 @@ def test_retry_must_not_confirm_a_load_whose_capture_fields_changed(tmp_path, ch
 
 
 @pytest.mark.parametrize("cut", ["commit", "all"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_same_length_same_mtime_edit_preserved_in_database_and_backup(tmp_path, monkeypatch, cut):
     library = _seed(tmp_path)
     path = library / "cards.csv"
@@ -482,6 +502,7 @@ def test_same_length_same_mtime_edit_preserved_in_database_and_backup(tmp_path, 
     assert len(_rows(library)) == (2 if cut == "commit" else 0)
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_staged_file_and_aliased_csv_reference_are_not_discarded(tmp_path):
     library = _seed(tmp_path)
     columns, rows = app.read_catalogue(library)

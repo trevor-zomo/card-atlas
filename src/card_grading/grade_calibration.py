@@ -17,7 +17,7 @@ from statistics import mean
 
 from PIL import Image, ImageOps
 
-from card_grading import app_cards, app_settings, confidence, grader
+from card_grading import app_cards, app_settings, catalogue, confidence, grader
 
 LEVELS = ("high", "moderate", "low")
 SCHEMA = "physical-grades-v1"
@@ -236,7 +236,7 @@ def main(argv: Iterable[str] | None = None) -> None:
             return
         if args.out.exists():
             raise ValueError("Choose a new output directory to preserve existing reviews")
-        rows = _rows(args.library / "cards.csv")
+        rows = catalogue.snapshot_rows(args.library)
         excluded = {r["card_id"] for path in args.exclude for r in _rows(path)}
         match = {k: getattr(args, k) for k in ("batch", "year", "brand", "dpi")}
         pool = candidates(rows, match, excluded, args.seed)

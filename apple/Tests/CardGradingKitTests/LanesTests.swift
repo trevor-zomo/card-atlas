@@ -1793,7 +1793,7 @@ struct LanesTests {
     }
 
     @MainActor
-    private func prepareFeeder(_ store: AppStore, ping: String = guardedPing) async throws {
+    private func prepareFeeder(_ store: AppStore, ping: String = guardedPing, devices: String = scannerList) async throws {
         let reviewed = #"{"scan":null,"work":null,"revision":"review-v1","feeder_revision":"guard-A"}"#
         store.state = try JSONDecoder().decode(AppState.self, from: Data(state(jobs: reviewed, queue: nil).utf8))
         store.state.cards[0].closerLook = "Check the top corners"
@@ -1802,7 +1802,7 @@ struct LanesTests {
         let jobs = Counter()
         LaneServer.handler = { method, path, _ in
             switch (method, path) {
-            case ("GET", "/api/scanners/v1"): return (200, scannerList)
+            case ("GET", "/api/scanners/v1"): return (200, devices)
             case ("GET", "/api/ping"): return (200, ping)
             case ("GET", "/api/jobs"): return (200, reviewed)
             case ("GET", "/api/failed_scans"): return (200, "[]")
@@ -2192,6 +2192,32 @@ struct LanesTests {
             #expect(!store.canScan)
             store.selectedDevice = "other:second"
             #expect(store.canScan)
+        }
+    }
+
+    @Test("Only a supported FF-680W defaults to overscan and it still needs a device and confirmation")
+    @MainActor func feederDefaultProfile() async throws {
+        let epson = scannerList.replacingOccurrences(of: "Epson", with: "EPSON FF-680W (Wi-Fi)")
+        try await withStore { store in
+            try await prepareFeeder(store)
+            #expect(store.feederProfile == .standard)
+            let noDriver = guardedPing.replacingOccurrences(of: #""ff680w_pilot":true"#, with: #""ff680w_pilot":false"#)
+            try await prepareFeeder(store, ping: noDriver, devices: epson)
+            #expect(store.feederProfile == .standard)
+            let mixed = epson.replacingOccurrences(of: #""USB","preferred":false"#, with: #""DS-530","preferred":true"#)
+            try await prepareFeeder(store, devices: mixed)
+            #expect(store.feederProfile == .standard)
+            try await prepareFeeder(store, devices: mixed.replacingOccurrences(of: "DS-530", with: "FF680W"))
+            #expect(store.feederProfile == .ff680w && store.pilotDevice.isEmpty && store.reviewFeeder() == nil)
+            store.pilotDevice = "epsonds:net:pretend"
+            let review = try #require(store.reviewFeeder())
+            #expect(review.message.contains("600 dpi") && review.message.contains("Overscan + paper end"))
+            #expect(LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
+            try await prepareFeeder(store, ping: noDriver, devices: epson)
+            #expect(store.feederProfile == .ff680w && !store.canScan)
+            store.feederProfile = .standard
+            try await prepareFeeder(store, devices: epson)
+            #expect(store.feederProfile == .standard)
         }
     }
 

@@ -14,6 +14,7 @@ from PIL import Image
 
 from card_grading import (
     capture,
+    card_store,
     catalogue,
     duplicates,
     edge_review,
@@ -527,7 +528,7 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
                  "ON c.capture_id=s.capture_id WHERE s.voided_at IS NULL"))
     query = "SELECT data_json FROM cards"
     for (data,) in catalogue.review_data(library, query):
-        row = catalogue.decode_card(data)
+        row = card_store.parse(data)
         recorded = (row["card_id"], row.get("scanned_at") or "") in submitted
         files, manifests = _card_paths(
             library, row.get("load_id") or "", bool(row.get("recovery_position")),

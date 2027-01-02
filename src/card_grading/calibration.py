@@ -19,6 +19,8 @@ from card_grading import (
     calibration_files,
     capture,
     card_driver,
+    card_replies,
+    card_tone,
     condition,
     duplicates,
     feeder_diagnostics,
@@ -233,6 +235,18 @@ def _head(page: Image.Image, dpi: int) -> capture.PageAnalysis:
     return capture.PageAnalysis(page if page.height <= depth else page.crop((0, 0, page.width, depth)))
 
 
+def _clipped(source: Path, pixels: np.ndarray, corners: np.ndarray) -> dict:
+    """Pure white and black as the scanner sent them. A linear pass only curves its TIFF."""
+    original = source.with_suffix(".jpg")
+    if original.is_file():
+        try:
+            with Image.open(original, formats=["JPEG"]) as image:
+                pixels = np.asarray(image.convert("RGB"))
+        except (OSError, Image.DecompressionBombError):
+            return {}  # The transfer check refuses this pass.
+    return card_tone.clipped(pixels, corners)
+
+
 def _page(source: Path, number: int, dpi: int, *, replay: bool = False) -> tuple[dict, float | None]:
     """Keep the raw TIFF untouched. Reproduce the ordinary card extraction and saved JPEG."""
     def render(kind, image, **options):
@@ -271,6 +285,8 @@ def _page(source: Path, number: int, dpi: int, *, replay: bool = False) -> tuple
         along, down = corners[1] - corners[0], corners[3] - corners[0]
         result.update(feed="long" if np.linalg.norm(along) > np.linalg.norm(down) else "short",
                       skew_deg=round(float(np.degrees(np.arctan2(along[1], along[0]))), 2))
+        if not replay:  # A replay never compares this reading.
+            result["clipped"] = _clipped(source, head, corners)
         stop = int(np.flatnonzero(~found.padding_rows)[-1]) + 1
         incoming = _edges(head[:stop], backing, dpi, corners, complete=stop == page.height or stop < len(head))
         raw = head[:stop, max(0, x):x + width]
@@ -466,7 +482,7 @@ def inspect_hardware(library: Path, device: str) -> dict:
 
 
 def _inspections(library: Path) -> dict:
-    """The last check per connection and first complete start readings per physical scanner."""
+    """The last check per connection, and what the same physical scanner reported before it."""
     folder = _root(library) / "hardware"
     reports = []
     if folder.is_symlink():
@@ -485,14 +501,19 @@ def _inspections(library: Path) -> dict:
                 reports.append(r)
         except (OSError, ValueError, TypeError, KeyError):
             continue
-    latest, baseline = {}, {}
+    latest, baseline, counted, previous = {}, {}, {}, {}
     for report in sorted(reports, key=lambda r: r["checked_at"]):
         latest[report["device"]] = report
         # An address can be reused. Link separate reads only by the serial digest.
-        if report["scanner_id"] and all(report["positions"][s].get("status") == "reported" for s in ("front", "back")):
-            baseline.setdefault(report["scanner_id"], report)
+        unit = report["scanner_id"]
+        if unit and all(report["positions"][s].get("status") == "reported" for s in ("front", "back")):
+            baseline.setdefault(unit, report)
+        if unit and report.get("counters"):
+            previous[report["id"]] = counted.get(unit)
+            counted[unit] = {key: report[key] for key in ("checked_at", "counters")}
     return {device: {"latest": {**r, "card_modes": card_driver.supported_modes(r)},
-                     "baseline": baseline.get(r["scanner_id"])} for device, r in latest.items()}
+                     "baseline": baseline.get(r["scanner_id"]), "previous": previous.get(r["id"])}
+            for device, r in latest.items()}
 
 
 def artifact(library: Path, session: str, run: str, name: str) -> Path | None:
@@ -773,6 +794,8 @@ def _compare_passes(a, b, *, reversed_faces=False):
         setting += "/jpeg100"
     if options.double_feed != "default":
         setting += "/df-" + options.double_feed
+    if options.tone != "standard":
+        setting += "/" + options.tone
     pair = {"profile": profile, "feed": feed, "flipped": flipped, "setting": setting,
             "copy_confirmed": False,
             **options.fields(), **_summary(pages)}
@@ -842,7 +865,8 @@ def _unfinished(library: Path, completed: set[tuple[str, str]]) -> list[dict]:
         try:
             assigned, incomplete, unassigned = calibration_files.inventory(folder)
             has_report = (folder / "report.json").exists()
-            remnants = any(p.name != "request.json" for p in folder.iterdir())
+            # The scanner's answers alone are no pages. A refused setting leaves them too.
+            remnants = any(p.name not in ("request.json", card_replies.FILE) for p in folder.iterdir())
         except (OSError, ValueError):
             assigned, incomplete, unassigned = 0, 0, 1
             has_report, remnants = False, True
@@ -1014,6 +1038,43 @@ def valid_setup(card_count, feed, flipped) -> bool:
             and feed in FEEDS and type(flipped) is bool)
 
 
+def _clipped_share(pages: list[dict]) -> dict | None:
+    """Average over every side, or nothing if one side could not be measured."""
+    sides = [p.get("clipped") for p in pages]
+    if not sides or not all(sides):
+        return None
+    return {key: round(sum(side[key] for side in sides) / len(sides), 4) for key in ("white", "black")}
+
+
+def _tone(folder: Path, report: dict, previous: list[dict]) -> dict:
+    """What the scanner clipped, and whether a linear pass kept the look of the last standard one."""
+    def setup(run):
+        return run["profile"], run["edge"], run.get("feed", "long"), run.get("flipped", False)
+
+    def standard(run):
+        return card_driver.Options.from_request(run).tone == "standard"
+
+    def side(page):  # The same face of the same card, even if the stack was loaded in another order.
+        return page.get("card", (page["number"] + 1) // 2), page["number"] % 2
+
+    tone = {"clipped": _clipped_share(report["pages"])}
+    before = next((r for r in reversed(previous) if r["usable"] and standard(r) and setup(r) == setup(report)), None)
+    if standard(report) or not report["usable"] or not before:
+        return tone
+    names = {side(p): f"crop_{p['number']}.jpg" for p in before["pages"]}
+    sealed = before.get("evidence", {}).get("files", {})
+    gaps = []
+    for p in report["pages"]:
+        original = folder.parent / before["id"] / names.get(side(p), "")
+        if not scanner_evidence.file_stamp(original) or (
+                sealed and not scanner_evidence.matches(original, sealed.get(original.name))):
+            return tone
+        with Image.open(original) as first, Image.open(folder / f"crop_{p['number']}.jpg") as second:
+            gaps.append(card_tone.difference(first, second))
+    return tone | {"reference": before["id"], "before": _clipped_share(before["pages"]), "difference": max(gaps),
+                   "limit": card_tone.MAX_DIFFERENCE}
+
+
 @capture.scanner_session()
 def scan_pass(library: Path, session: str, profile: str, edge: str, device: str, *,
               card_count: int = 1, feed: str = "long", flipped: bool = False,
@@ -1098,6 +1159,9 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
             raise
         assigned, incomplete, unassigned = scanner_evidence.page_inventory(folder)
         if not assigned and not unassigned:
+            if (folder / card_replies.FILE).is_file() and "No feed started" not in str(error):
+                problem = str(error).rstrip(".")
+                raise capture.CaptureError(f"{problem}. The scanner's answers are in {folder}.") from error
             raise
         raise capture.CaptureError(
             f"{str(error).rstrip('.')}. Kept {assigned} calibration page(s) in {folder} "
@@ -1118,7 +1182,7 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
         raise capture.CaptureError("Calibration stopped")
     expected = [folder / f"page_{n:04d}.tif" for n in range(1, 2 * count + 1)]
     if (pages != expected or sorted(folder.glob("page_*.tif")) != expected
-            or scanner_evidence.page_inventory(folder) != (len(expected), 0, 0)
+            or calibration_files.inventory(folder) != (len(expected), 0, 0)
             or any(p.is_symlink() or not p.is_file() or not p.stat().st_size for p in expected)):
         label = "one card" if count == 1 else "ten cards"
         raise capture.CaptureError(f"Expected both sides of {label}. Partial scans were kept. "
@@ -1178,7 +1242,8 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
                       "Originals kept for review.")
     report.update(pages=faces, usable=not issues, issues=issues, summary=_summary(faces),
                   channels=feeder_diagnostics.channels(faces, capture.EXTRACT_SURROUND_MM))
-    if scanner_evidence.page_inventory(folder) != (len(expected), 0, 0):
+    report["tone"] = _tone(folder, report, previous)
+    if calibration_files.inventory(folder) != (len(expected), 0, 0):
         raise capture.CaptureError("The saved calibration pages changed. Check the originals before another pass.")
     calibration_files.record(folder, report, before, rendered)
     if stop_event and stop_event.is_set():

@@ -15,7 +15,7 @@ def _copies(tmp_path):
     target = disk / library.name
     row = {"card_id": "Box-0001", "scanned_at": "today", "note": "first",
            "front_file": "images/front.jpg", "front_crop_sha256": hashlib.sha256(b"first").hexdigest()}
-    catalogue.write_catalogue(library / "cards.csv", [], [row])
+    catalogue.write_catalogue(library / "cards.csv", [], [row], sync_csv=True)
     (library / "images").mkdir()
     (library / row["front_file"]).write_bytes(b"first")
     shutil.copytree(library, target)

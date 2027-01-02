@@ -82,6 +82,60 @@ def test_stopped_second_channel_keeps_complete_first_and_exact_rejected_bytes(
     assert scanner_evidence.page_inventory(tmp_path) == (2, 1, int(failure == "limit"))
 
 
+def _announce(frame, rows):
+    """Let the header announce more rows than the data holds, as the FF-680W does when a card ends early."""
+    at = frame.index(b"\xff\xc0") + 5
+    return frame[:at] + rows.to_bytes(2, "big") + frame[at + 2:]
+
+
+def _unstuffed(size):
+    """A complete image whose last data byte is FF, without the 00 that the FF-680W leaves out after it."""
+    for seed in range(200):
+        out = io.BytesIO()
+        Image.frombytes("RGB", size, random.Random(seed).randbytes(size[0] * size[1] * 3)).save(
+            out, format="JPEG", quality=100, subsampling=1)
+        if out.getvalue().endswith(b"\xff\0\xff\xd9"):
+            return out.getvalue()[:-3] + b"\xff\xd9"
+    raise AssertionError("No image ends in FF")
+
+
+@pytest.mark.parametrize("quirk", ["early end", "unstuffed end", "both"])
+def test_the_scanners_own_endings_are_complete_but_any_loss_still_counts(tmp_path, quirk):
+    width, sent = 256, 192
+    frame = _jpeg((width, sent)) if quirk == "early end" else _unstuffed((width, sent))
+    rows = sent if quirk == "unstuffed end" else 256
+    frame = _announce(frame, rows)
+    for damaged in (frame[:-600] + frame[-2:], frame[:32768] + frame[98304:], frame[:32768] + frame[49152:]):
+        with pytest.raises(RuntimeError, match="corrupt FF-680W JPEG"):
+            strict_jpeg.verify(damaged, (width, rows), required=True, rows=189)
+    # The data ends with the block row that holds the paper end. Neither more nor less is accepted.
+    for end, complete in ((184, False), (185, True), (192, True), (193, False), (None, False)):
+        if complete or quirk == "unstuffed end":
+            assert strict_jpeg.verify(frame + bytes(3), (width, rows), required=True, rows=end) is (rows == sent)
+        else:
+            with pytest.raises(RuntimeError, match="corrupt FF-680W JPEG"):
+                strict_jpeg.verify(frame, (width, rows), required=True, rows=end)
+
+    page = card_driver._decode(bytearray(frame), width, 189, True, 0, pilot=True)
+    assert page.size == (width, 189)
+    tif, jpeg = tmp_path / "page_0001.tif", tmp_path / "page_0001.jpg"
+    page.save(tif, dpi=(600, 600))
+    jpeg.write_bytes(frame)
+    receipt = {"transfer": "JPEG", "bytes": len(frame), "width": width, "expected_lines": 189, "received_lines": 189,
+               "jpeg_lines": rows, "jpeg_table_match": 100}
+    scanner_evidence._check_pair(tif, jpeg, receipt, 600, pilot=False, window=[0, 0, width, rows], detail=True)
+
+
+def test_rows_that_the_scanner_never_sent_cannot_become_backing(monkeypatch):
+    """A decoder fills missing rows with even grey. Do not even ask whether they look like the feeder."""
+    monkeypatch.setattr(card_driver, "clear_from", lambda image, end: end)
+    whole = _jpeg((64, 64))
+    short = _announce(_jpeg((64, 48)), 64)
+    for frame, height in ((whole, 64), (short, 45)):
+        page = card_driver._decode(bytearray(frame), 64, 45, True, 0, pilot=True, paper_window=(64, 64))
+        assert page.size == (64, height)
+
+
 def test_strict_check_keeps_progressive_images_and_allowed_padding():
     stream = io.BytesIO()
     Image.new("RGB", (32, 32)).save(stream, "JPEG", quality=100, progressive=True)

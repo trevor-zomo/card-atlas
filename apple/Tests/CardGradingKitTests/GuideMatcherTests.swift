@@ -497,6 +497,39 @@ struct GuideMatcherTests {
         #expect(other.candidates.first { $0.id == "1976|topps|449" }?.evidence.year == .conflict)
     }
 
+    @Test("A numbered full name and the printed short name corroborate a size twin independently")
+    func numberedTwinName() {
+        func proof(_ back: [ReadLine]) -> FaceEvidence {
+            let match = matcher.match(sides: [robertsonFront, back])
+            return matcher.faceEvidence(front: robertsonFront, back: back, match: match)
+        }
+        let bio = line("Bob's first grand slam came in June.", 0.09, 0.82, 0.79, 0.03)
+        let both = proof(topps75Back() + [bio])
+        #expect(both.sure && both.twin && both.warning.isEmpty)
+        #expect(both.front == "BOB ROBERTSON" && both.back == both.front && both.number == "409")
+        #expect(proof(topps75Back(name: "BOB EUGENE ROBERTSON • 1B")).back == both.front)
+        let family = topps75Back(name: "BOB EUGENE ROBERTSON (SILVA) • 1B")
+        #expect(proof(family + [bio]).back == both.front)
+        var joined = topps75Back()
+        joined.removeAll { $0.text == "409" }
+        joined[3] = line("409 ROBERT EUGENE ROBERTSON • 1B", 0.06, 0.37, 0.86, 0.04)
+        #expect(proof(joined + [bio]).back == both.front)
+
+        // A shared surname, a name in the trivia, a different first name or
+        // a statistic elsewhere on the back cannot supply the missing proof.
+        for back in [
+            topps75Back(), family, topps75Back() + [line("When did Bob play?", 0.1, 0.22, 0.7, 0.02)],
+            topps75Back(name: "BOB EUGENE ROBERTSON (JOE SMITH) • 1B") + [bio],
+            topps75Back(name: "BOB EUGENE ROBERTSON (JR.) • 1B") + [bio],
+            topps75Back(name: "BILL EUGENE ROBERTSON • OF") + [bio],
+            topps75Back(name: "ROBERT EUGENE ROBERTS • OF") + [bio],
+            topps75Back(number: "411", extraFigure: "409") + [bio],
+            topps75Back(copyright: "") + [bio],
+        ] {
+            #expect(proof(back).back != both.front)
+        }
+    }
+
     @Test("The whole name of another player ends a match by surname and number, or by number and year")
     func anotherPlayersCard() {
         let lists = GuideMatcher(guide: OfflineGuide(version: "test", sets: [
