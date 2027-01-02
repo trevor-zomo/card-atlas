@@ -626,7 +626,7 @@ def test_coverage_warning_keeps_a_faithful_preview_out_of_recommendations(tmp_pa
         (folder / "sane.json").write_text(json.dumps(receipt))
         return paths
 
-    def verify(data, size, *, required):
+    def verify(data, size, *, required, rows):
         assert required
         if warning == "decoder":
             raise RuntimeError("Premature end of data segment")

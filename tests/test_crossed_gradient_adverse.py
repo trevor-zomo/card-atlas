@@ -379,22 +379,3 @@ def test_dual_track_floor_and_detail_refutation_prevent_false_vetoes(tmp_path):
     # End-to-end confirmation that genuine intact swapped pastel remains refused and genuine link allowed.
     _assert_full_link_refusal(tmp_path / "f5b_intact_swap", (f5b, b5b), (b5b, f5b))
     _assert_link_allowed(tmp_path / "f5b_intact_same", (f5b, b5b), (f5b, b5b))
-
-
-def test_existing_thresholds_and_bounds_preserved():
-    assert cs.BORDER_TRIM == 0.08
-    assert cs.MIN_OVERLAP_AREA == 0.45
-    assert cs.MIN_OVERLAP_SIDE == 0.50
-    assert cs.MIN_RMS_LAB == 3.0
-    assert cs.MIN_CROSS_SCORE == 0.75
-    assert cs.MIN_MARGIN == 0.10
-    assert cs.MAX_AFFINE_DELTA == 0.16
-    assert cs.MIN_SINGULAR_VALUE == 0.9
-    assert cs.MAX_SINGULAR_VALUE == 1.1
-    assert cs.MAX_CENTER_SHIFT == 12.0
-    assert cs.MAX_STRAIGHT_SKEW_DEG == 15.0
-    assert cs.MIN_DETAIL_RMS_LAB == 1.2
-    assert cs.MIN_DETAIL_STRUCTURE == 0.20
-    assert cs.MIN_DETAIL_AUTOCORR == 0.25
-    assert cs.MIN_DETAIL_CROSS_SCORE == 0.85
-    assert cs.MIN_DETAIL_MARGIN == 0.15

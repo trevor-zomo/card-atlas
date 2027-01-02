@@ -1994,6 +1994,44 @@ def test_check_button_only_posts_inspection_and_blocks_feeding(js_runtime, serve
     assert inspection["progress"] == "One pass at a time"
 
 
+def test_scanner_check_shows_its_warnings_and_what_changed(js_runtime, server, library, tmp_path, monkeypatch):
+    from card_grading import calibration
+
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
+    card_driver.PLUGIN.touch()
+    device = "epsonds:net:127.0.0.1"
+    older = {"model": "FF-680W", "scanner_id": "unit1", "speeds": [], "overscan": True, "crop_overscan": False,
+             "positions": {key: card_driver._position(b"d-20d030", b"d000") for key in ("front", "back", "origin")},
+             "warning": ""}
+    facts = {"firmware": "AB1.23", "glass": "No dirt reported", "cleaning": "", "paper_protection": None,
+             "life_limits": {"Roller kit": 900}, "replies": {"normal": {}, "maintenance": {}},
+             "counters": {"Duplex scans": 100, "One-sided scans": 0, "Paper jams": 2, "Double feeds": 0,
+                          "Roller kit": 890}}
+    later = {"glass": "Dirt reported", "cleaning": "The scanner sees dirt on its glass.",
+             "counters": facts["counters"] | {"Duplex scans": 110, "Paper jams": 3, "Roller kit": 10,
+                                              "Cleaning warnings": 1}}
+
+    def shown(report):
+        monkeypatch.setattr(capture, "inspect_scanner", lambda _: dict(report))
+        calibration.inspect_hardware(library, device)
+        history = tmp_path / "history.json"
+        history.write_text(json.dumps(call(server + "/api/calibration")[1]))
+        page = _load_page(js_runtime, server, tmp_path, "--inspection", str(history))
+        assert not page["errors"]
+        return " ".join(page["inspection"]["readings"].split())
+
+    text = shown(older)
+    assert "Rebuild the card driver and check the scanner again" in text and "Counter" not in text
+    text = shown(older | facts)
+    assert "Firmware · AB1.23 Glass · No dirt reported Paper protection · Not reported" in text
+    assert "Counter Total Duplex scans 100 Paper jams 2 Double feeds 0 Roller kit 890 of 900" in text
+    assert "Change" not in text and "Rebuild" not in text and "Front start 0 -20 to 30" in text
+    text = shown(older | facts | later)
+    assert "Glass · Dirt reported" in text and "The scanner sees dirt on its glass." in text
+    assert ("Counter Total Change Duplex scans 110 +10 Paper jams 3 +1 Double feeds 0 0 Roller kit 10 of 900 Reset "
+            "Cleaning warnings 1 — Change since the check on") in text
+
+
 def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(
         js_runtime, server, library, tmp_path, monkeypatch):
     from card_grading import calibration
@@ -2032,6 +2070,52 @@ def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(
     assert result["reset"] and "JPEG 100" in result["optionsLabel"] and "Low sensitivity" in result["optionsLabel"]
     request = setup | {"capture_options": {"detail": True, "double_feed": "low"}}
     assert result["posts"] == [["/api/calibration/v1", request]]
+
+
+def test_tone_is_a_separate_test_setting_with_a_readable_result(js_runtime, server, library, tmp_path, monkeypatch):
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
+    card_driver.PLUGIN.touch()
+    data = call(server + "/api/calibration")[1]
+    device, session = "epsonds:net:127.0.0.1", "c" * 32
+    setup = dict(session=session, profile="300-native", edge="A", device=device, card_count=1, feed="short",
+                 flipped=False)
+    runs = []
+    for run_id, tone, status in (("a" * 32, "standard", "contact"), ("b" * 32, "linear", "clear")):
+        options = card_driver.Options(True, "default", tone).fields()
+        white = {"white": 0.0004 if tone == "linear" else 0.127, "black": 0.0 if tone == "linear" else 0.0681}
+        page = dict(status=status, pixels=[1296, 1080], corners=4, clipped=white)
+        transfer = dict(transfer="JPEG", first_bytes_ms=1, received_ms=2)
+        driver = dict(backend="epsonds-card-v1", mode="native", overscan_requested=False, verified_dpi=300,
+                      verified_color_bits=24, pages=[transfer, transfer], **options)
+        run = dict(**setup, **options, id=run_id, captured="2026-12-29T09:00:00-08:00", driver=driver, issues=[],
+                   usable=True, pages=[dict(page, number=n) for n in (1, 2)], tone={"clipped": white})
+        if tone == "linear":
+            driver.update(applied_tone=["red"])
+            run["tone"].update(reference="a" * 32, before=runs[0]["tone"]["clipped"], difference=1.2, limit=6.0)
+        runs.append(run)
+    data.update(session=session, sessions=[dict(id=session, started=runs[0]["captured"], device=device)], runs=runs)
+    history = tmp_path / "tone.json"
+    history.write_text(json.dumps(data))
+    ui = _load_page(js_runtime, server, tmp_path, "--tone", str(history))
+    assert not ui["errors"]
+    result = ui["tone"]
+    linear, standard = result["linear"], result["standard"]
+    # The latest pass was linear, so its setting is selected again and only its own passes count.
+    assert linear["tone"] == "linear" and "JPEG 100 · Linear tone" in linear["choice"]
+    assert "Standard tone first" in linear["hint"] and linear["slot"].endswith("Clear")
+    assert "Pure white 12.7% → 0.0% · Pure black 6.8% → 0.0%" in linear["report"]
+    assert "keeps the look" in linear["report"] and "1.2 levels" in linear["report"]
+    assert "reported back red." in linear["report"] and "Linear JPEG" in linear["report"]
+    assert "does not look like" in result["mismatch"] and "14.2 levels" in result["mismatch"]
+    assert "keeps the look" not in result["mismatch"]
+    assert "Linear" not in standard["choice"] and "Linear" not in standard["hint"]
+    assert standard["slot"].endswith("No gap") and "Scanner JPEG" in standard["report"]
+    assert "Pure white 12.7% · Pure black 6.8%" in standard["report"] and "look" not in standard["report"]
+    options = {"detail": True, "double_feed": "default", "tone": "linear"}
+    assert "Linear tone" in result["reviewed"]
+    assert result["posts"] == [["/api/calibration/v1", setup | {"edge": "B", "capture_options": options}]]
+    curved = confirmed_load(server, setup | {"capture_options": {"tone": "curved"}})
+    assert call(server + "/api/calibration", curved)[0] == 400
 
 
 @pytest.mark.parametrize("library", ["legacy"], indirect=True)

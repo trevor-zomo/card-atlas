@@ -424,7 +424,7 @@ def test_recorded_crossing_needs_both_the_matching_historical_experiment_and_opt
     # No device interface is involved. A claim in the receipt cannot extend a normal pass.
     end = 2146
     page = {"initial_lines": end, "card_crosses_paper_end": True, "backing_checked_from": end + 30}
-    monkeypatch.setattr(card_driver, "_backing_after_end", lambda *_: False)
+    monkeypatch.setattr(card_driver, "clear_from", lambda *_: None)
     monkeypatch.setattr(epson_trial, "crosses_paper_end", lambda *_: True)
     assert not scanner_evidence._checked_tail(None, end, page, trial=False)
     assert not scanner_evidence._checked_tail(None, end, page | {"initial_lines": end - 1}, trial=True)

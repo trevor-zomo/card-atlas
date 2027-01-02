@@ -141,6 +141,8 @@ process.on("unhandledRejection", error => errors.push("unhandled: " + (error && 
 
 const shown = () => views.filter(view => !view.hidden).map(view => view.id.replace("view-", ""));
 const words = node => typeof node === "object" ? node.children.map(words).join(" ") : String(node);
+const content = node => typeof node === "object" ?
+  [node.textContent, ...node.children.map(content)].join(" ") : String(node);
 // The VM has no decoder. Deliver the exact browser events, including missing
 // files, and exercise the same controls with real images in browser_changes.js.
 function finishComparison(host, failed = -1) {
@@ -3945,7 +3947,6 @@ function checkGuideTitles(run) {
     dialog.close = () => { dialog.open = false; };
     const result = report.center = {}, ordinaryFetch = page.fetch;
     const card = state.cards[0], cardID = card.card_id;
-    const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
     page.fetch = async (url, options) => {
       if (url.endsWith("/boundary?side=front")) {
         result.measurements = (result.measurements ?? 0) + 1;
@@ -4365,7 +4366,8 @@ function checkGuideTitles(run) {
     await button.onclick();
     await button.onclick();
     report.inspection = { offline, choices, posts, blocked: getElementById("cal-start").disabled,
-      progress: getElementById("cal-progress").textContent, choice: getElementById("cal-choice").textContent };
+      progress: getElementById("cal-progress").textContent, choice: getElementById("cal-choice").textContent,
+      readings: content(getElementById("cal-readings")) };
   }
   if (flags.includes("--borders") && !errors.length) {
     const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--borders") + 1], "utf8"));
@@ -4388,7 +4390,6 @@ function checkGuideTitles(run) {
     const select = label => getElementById("cal-grid").children.find(b =>
       b.tagName === "BUTTON" && b.ariaLabel.startsWith("300 dpi · " + label + ", edge A"));
     const first = picker.value, check = data.inspections[first].latest;
-    const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
     const result = report.borders = { posts, summary: content(getElementById("cal-report")),
       firstEnd: !!select("Overscan + paper end"), firstBorder: !!select("Extra border") };
     const quality = getElementById("cal-quality"), dfd = getElementById("cal-double-feed");
@@ -4424,6 +4425,44 @@ function checkGuideTitles(run) {
     await start.onclick();
     await confirmFeed();
     await start.onclick();
+  }
+  if (flags.includes("--tone") && !errors.length) {
+    // Two saved passes with the same setup. The first is standard and the second is linear.
+    const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--tone") + 1], "utf8"));
+    const posts = [];
+    page.fetch = async (url, options) => {
+      if (url === "/api/ping") return {ok:true, json:async () => answers(url)};
+      if (url === "/api/jobs") return {ok:true, json:async () => state.jobs};
+      if (options.method === "POST") {
+        posts.push([url, feedSettings(url, options)]);
+        return { ok: true, json: async () => ({ kind: "calibration", request_id:feedRequests.at(-1).body.request_id,
+          number: 1, lane: "scan", state: "running", name: "Calibrate scanner", log: [] }) };
+      }
+      return { ok: true, json: async () => data };
+    };
+    await discoverFixture([{ device: data.sessions[0].device, preferred: true, label: "Pretend Epson" }]);
+    await vm.runInContext('showTab("scan"); chooseSource("feeder"); $("calibration").open = true; loadCalibration()', page);
+    const tone = getElementById("cal-tone");
+    const view = run => {
+      page.tonePass = run.id;
+      vm.runInContext("calShown = tonePass; renderCalibration()", page);
+      return { tone: tone.value, choice: getElementById("cal-choice").textContent,
+        hint: getElementById("cal-options-hint").textContent,
+        slot: getElementById("cal-grid").children.find(b => b.tagName === "BUTTON").ariaLabel,
+        report: content(getElementById("cal-report")) };
+    };
+    const [standard, linear] = data.runs;
+    const result = report.tone = { posts, linear: view(linear) };
+    linear.tone.difference = 14.2;
+    result.mismatch = view(linear).report;
+    tone.value = "standard";
+    tone.onchange();
+    result.standard = view(standard);
+    tone.value = "linear";
+    tone.onchange();
+    await getElementById("cal-start").onclick();
+    result.reviewed = words(getElementById("feed-settings"));
+    await confirmFeed();
   }
   if (flags.includes("--boundary") && !errors.length) {
     // Switch faces before the first response arrives. The delayed front must never paint over the back.

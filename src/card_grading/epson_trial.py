@@ -5,6 +5,7 @@ from __future__ import annotations
 import filecmp
 import json
 import os
+import shutil
 from pathlib import Path
 
 import cv2
@@ -133,9 +134,10 @@ def _verified_frames(folder: Path, codes: list[int], driver: dict):
             crossing = (tuple(codes) == EARLY_CODES and end < image.height
                         and (saved.height == end or page.get("card_crosses_paper_end"))
                         and crosses_paper_end(image, end))
-            if saved.height > end and not crossing and not card_driver._backing_after_end(image, end):
+            clear = end + ADVANCE_ROWS if crossing else card_driver.clear_from(image, end)
+            if saved.height > end and clear is None:
                 raise ValueError("Unverified trial rows beyond the paper end")
-            yield source, image, page, crossing
+            yield source, image, page, crossing, clear
 
 
 def review_frames(folder: Path, frames: Path, codes: list[int], driver: dict) -> list[int]:
@@ -143,8 +145,8 @@ def review_frames(folder: Path, frames: Path, codes: list[int], driver: dict) ->
     if tuple(codes) != EARLY_CODES:
         raise ValueError("Only an earlier-start trial can be reviewed in full frame")
     manual = []
-    for n, (source, image, page, crossing) in enumerate(_verified_frames(folder, codes, driver), 1):
-        if page["received_lines"] < image.height and not crossing:
+    for n, (source, image, page, _, clear) in enumerate(_verified_frames(folder, codes, driver), 1):
+        if page["received_lines"] < image.height and clear is None:
             if not _review_streak(image, page["expected_lines"]):
                 raise ValueError("Could not verify the full frame for manual review")
             manual.append(n)
@@ -156,28 +158,39 @@ def review_frames(folder: Path, frames: Path, codes: list[int], driver: dict) ->
 def stage_pages(folder: Path, stage: Path, codes: list[int], driver: dict) -> list[Path]:
     """Use verified JPEG data only. Never shrink a page or edit an original transfer."""
     pages = []
-    for source, image, page, crossing in _verified_frames(folder, codes, driver):
+    for source, image, page, crossing, clear in _verified_frames(folder, codes, driver):
         target = stage / source.name
         end = page["expected_lines"]
-        expand = crossing and page["received_lines"] == end
-        if crossing:
-            page.update(received_lines=image.height, card_crosses_paper_end=True,
-                        initial_lines=end, backing_checked_from=end + ADVANCE_ROWS)
-        if expand:
+        if clear is not None and page["received_lines"] == end:
+            page.update({"card_crosses_paper_end": True} if crossing else {},
+                        received_lines=image.height, initial_lines=end, backing_checked_from=clear)
+            _preserve_original(source, stage)
             image.save(target, format="TIFF", compression="raw", dpi=(DPI, DPI))
         else:
             # Calibration only reads pages. Keep intact originals byte for byte.
             os.link(source, target)
         pages.append(target)
+    if any(stage.glob("page_*.original")):  # The old measurements belong to the old page.
+        for name in ("sane.json", "report.json", "comparison.json"):
+            if (folder / name).exists():
+                _preserve_original(folder / name, stage)
     (stage / "sane.json").write_text(json.dumps(driver, indent=2))
     return pages
+
+
+def _preserve_original(source: Path, stage: Path) -> None:
+    """Include the pre-repair file, with its date and permissions, in the same rollback-protected publication."""
+    previous = source.with_name(source.name + ".original")
+    if previous.is_symlink() or previous.exists() or source.is_symlink():
+        raise ValueError("Cannot overwrite an archived scanner original")
+    shutil.copy2(source, stage / previous.name)
 
 
 def publish(stage: Path, folder: Path) -> None:
     """Replace only changed derivatives. Retain the previous set if a rename fails."""
     order = {"sane.json": 1, "report.json": 2, "comparison.json": 3}
     changed = []
-    for source in sorted(stage.iterdir(), key=lambda p: order.get(p.name, 0)):
+    for source in sorted(stage.iterdir(), key=lambda p: order.get(p.name, -1 if p.suffix == ".original" else 0)):
         dest = folder / source.name
         if dest.is_symlink() or (dest.exists() and not dest.is_file()):
             raise ValueError("Invalid trial output path")
@@ -190,9 +203,13 @@ def publish(stage: Path, folder: Path) -> None:
     try:
         for source, dest in changed:
             backup = previous / dest.name
-            if dest.exists():
-                os.link(dest, backup)
-            source.replace(dest)
+            if source.suffix == ".original":
+                os.link(source, dest)  # Archive first and never overwrite a previous original.
+            else:
+                if dest.exists():
+                    os.link(dest, backup)
+                    shutil.copymode(dest, source)  # A trial's files are private.
+                source.replace(dest)
             applied.append((backup, dest))
     except BaseException:
         for backup, dest in reversed(applied):

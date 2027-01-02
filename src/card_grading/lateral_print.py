@@ -22,6 +22,7 @@ from card_grading import (
     app_cards,
     capture,
     card_driver,
+    card_tone,
     catalogue,
     copy_positions,
     defect_evidence,
@@ -340,7 +341,7 @@ def _bounds(paths: tuple[Path, ...], stamps: tuple, dpi: int) -> tuple[int, int,
     info = driver["pages"][number - 1]
     scanner_evidence._check_pair(page, jpeg, info, dpi, pilot=bool(driver.get("pilot_cards")),
                                  window=driver["verified_window_px"],
-                                 detail=card_driver.Options.from_request(driver).detail)
+                                 detail=card_driver.Options.from_request(driver).detail, look=card_tone.used(driver))
     if stamps != tuple(map(scanner_evidence.file_stamp, paths)):
         raise ValueError("Transfer changed during comparison")
     height = info["received_lines"]
