@@ -62,12 +62,16 @@ def current(library: Path, row: dict, saved: dict) -> dict:
     return record if record and record.get("signature") == signature(library, row) else {}
 
 
-def held_ids(library: Path, rows: list[dict]) -> set[str]:
-    """Background work must not rewrite cards in the collector's review queue."""
+def held_ids(library: Path, rows: list[dict], *, settling: set[str] | frozenset = frozenset()) -> set[str]:
+    """Background work must not rewrite cards in the collector's review queue.
+
+    ``settling``: cards whose pair the caller is about to settle. A saved draft keeps those on hold too.
+    """
     from card_grading import capture_quality, match_evidence
 
     saved = records(library)
-    return {r["card_id"] for r in rows if capture_quality.pair_flagged(r) or match_evidence.pair_hold(r)
+    return {r["card_id"] for r in rows if capture_quality.pair_flagged(r)
+            or (r["card_id"] not in settling and match_evidence.pair_hold(r))
             or (not r.get("card_code") and current(library, r, saved))}
 
 

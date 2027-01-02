@@ -1009,8 +1009,60 @@ def _different_product(row: dict, listed: dict) -> bool:
         chosen_maker == publisher + sport for sport in pricedb.QUALIFIED_SPORTS))
 
 
+def full_name_on_back(row: dict, checklist: Checklist) -> dict:
+    """What settles the names of a card whose back gives the player's full name, as that of 1975 Topps does.
+
+    "DARRELL EVANS" and "DARRELL WAYNE EVANS" are one player when the set has the very name of the front under
+    the number on the back, and both sides give the same surname. So the front of one brother never goes with
+    the back of the other, which has another number. ``check_identity`` has its say with both names first. A
+    back that names another card of the set leaves the card to you, and so does one that the set has beside the
+    front's name: those are two printings ("WILLY MONTANEZ", "WILLIE MONTANEZ"). Empty for any other card.
+    """
+    from card_grading import match_evidence
+
+    if (row.get("read_source") != "reader" or row.get(identify.READ_BY_COLUMN) == identify.BY_HAND
+            or not match_evidence.two_spellings(row)
+            or match_evidence.pair_hold(row) not in ("", match_evidence.DIFFERENT_NAMES)):
+        return {}
+    front, back = (row["read_" + face].upper() for face in ("front", "back"))
+    remarks = [note for note in (row.get("identify_note") or "").split("; ")
+               if note and note not in match_evidence.PAIR_WARNINGS and not note.startswith(NOTE_NAME_DIFFERS)]
+    both = "; ".join([f"{NOTE_NAME_DIFFERS} front ({front}) and back ({back})", *remarks])
+    listed = check_identity(row | {"player": front, "identify_note": both}, checklist)
+    key = prices._key(row | listed)
+    entry = checklist.cards.get(key)
+    if not listed.get("card_code") or "card_number" in listed or not entry:
+        return {}
+    names = {" ".join(identify._words(name)): name for name in entry["player"].split(NAMES_SEPARATOR)}
+    name = names.get(" ".join(identify._words(front)))
+    other = _card_named(back, checklist.sets[key[:2]])
+    if (name is None or " ".join(identify._words(back)) in names
+            or other is not None and prices._key(other) != key):
+        return {}
+    return {"player": name, "read_listed": name, "read_warning": "", "identify_note": listed["identify_note"]}
+
+
+def awaits_list(row: dict) -> bool:
+    """Whether a card is only on hold for two spellings of one name, which the list of its set may settle."""
+    from card_grading import match_evidence
+
+    return (row.get("read_source") == "reader" and duplicates.original(row) and match_evidence.two_spellings(row)
+            and match_evidence.pair_hold(row) == match_evidence.DIFFERENT_NAMES)
+
+
 def as_listed(row: dict, checklist: Checklist, of_load: tuple[str, str] | None = None) -> dict:
     """The columns of a card that was read which the lists change: that of its set, or that of its load's set."""
+    from card_grading import match_evidence
+
+    if named := full_name_on_back(row, checklist):
+        listed = named | _of_its_size(row | named, checklist, of_load)
+        if listed.get("card_code") or listed["read_warning"] in match_evidence.SIZE_WARNINGS:
+            return listed
+    return _of_its_size(row, checklist, of_load)
+
+
+def _of_its_size(row: dict, checklist: Checklist, of_load: tuple[str, str] | None) -> dict:
+    """The same, once the names on the two sides are settled: the size first, which tells two sets apart."""
     from card_grading import match_evidence
 
     size = match_evidence.size_choice(row, checklist)
@@ -1179,7 +1231,8 @@ def _held_for_check(library: Path | None, rows: list[dict], batch: str | None, *
         if groups:
             held.update(copy_positions.Positions(root, probed).blocked)
         if include_drafts:
-            held.update(identity_drafts.held_ids(root, probed))
+            held.update(identity_drafts.held_ids(
+                root, probed, settling={row["card_id"] for row in probed if awaits_list(row)}))
     if batch is not None:
         # A change affecting a linked card across boxes needs a library-wide check.
         held.update(r["card_id"] for r in probed if r["card_id"] in groups and r.get("batch") != batch)
@@ -1250,6 +1303,11 @@ def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None 
     resolved_root = root.resolve() if root is not None else None
     probed = _probe_rows(rows)
     held = _held_for_check(resolved_root, rows, batch)
+    if resolved_root is not None:
+        # The lists settle the names of some cards on hold. The others stay as they are for you to compare their sides
+        held.update(duplicates.linked_owners(probed, {
+            row["card_id"] for row in probed if row["card_id"] not in held and awaits_list(row)
+            and not as_listed(row, checklist).get("card_code")}))
     outside = {_row_key(row, i) for i, row in enumerate(rows)
                if batch is not None and row.get("batch") != batch}
     for _ in range(_CHECK_ATTEMPTS):

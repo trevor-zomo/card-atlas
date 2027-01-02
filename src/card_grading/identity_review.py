@@ -65,7 +65,7 @@ PAGE_DISPUTE = ("An original image may belong to more than one pair. "
                 "Compare both faces and restore the correct originals before identifying this card.")
 SIZE_WARNING = match_evidence.SIZE_WARNING
 READ_FIELDS = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_front", "read_back", "read_number",
-               "read_warning")
+               "read_warning", "read_listed")
 
 
 def measured_targets(rows: list[dict], changed: set[str], shared_before: set[str]) -> set[str]:
@@ -846,6 +846,7 @@ def _record(app, row: dict, reading: dict, source: str, suggestions: list | None
         if conflict:
             fields["read_warning"] = conflict
     elif reading.get("read_source") == "reader":
+        fields |= sets.full_name_on_back(row | fields | {"read_source": "reader"}, sets.load_checklist(app.library))
         if conflict := match_evidence.face_conflict(row | fields | {"read_source": "reader"}):
             fields["read_warning"] = conflict
     original = _reading(row, previous or {})
@@ -859,7 +860,7 @@ def _record(app, row: dict, reading: dict, source: str, suggestions: list | None
                    and not (fields["read_back"] or fields["read_number"]))
         fields["read_warning"] = conflict or prior
         if not new_pair and not missing and match_evidence.pair_hold(original):
-            for key in ("read_front", "read_back", "read_number"):
+            for key in ("read_front", "read_back", "read_number", "read_listed"):
                 fields[key] = original.get(key) or ""
     if not _pair_problem(fields):
         checklist = sets.load_checklist(app.library)
@@ -892,7 +893,7 @@ def _stage(app, options: dict, row: dict, previous: dict | None = None) -> dict:
     if any(n not in (0, 90, 180, 270) for n in angles):
         raise ApiError("Check the scan orientation.")
     observed = reading | {"read_front": proof.get("front"), "read_back": proof.get("back"),
-                          "read_number": proof.get("number"), "read_warning": proof.get("warning")}
+                          "read_number": proof.get("number"), "read_warning": proof.get("warning"), "read_listed": ""}
     return _record(app, row, observed, "Apple Vision", candidates, angles, previous=previous)
 
 
@@ -1014,7 +1015,7 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
         update = None
         if pending:
             # Matches reads facts from the capture. Do not adopt even a complete proposed player or number.
-            row.update({k: fields[k] for k in ("read_front", "read_back", "read_number")})
+            row.update({k: fields[k] for k in ("read_front", "read_back", "read_number", "read_listed")})
             row.update(read_by=reading["read_by"].strip(), read_source="device", read_warning=conflict,
                        identify_note=conflict, read_size="")
             duplicates.hold(row, conflict)

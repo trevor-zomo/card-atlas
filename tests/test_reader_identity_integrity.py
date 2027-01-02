@@ -21,7 +21,7 @@ from card_grading import (
     sets,
 )
 from card_grading.app_card_ops import CardOpsMixin
-from card_grading.app_settings import ApiError, read_catalogue, write_catalogue
+from card_grading.app_settings import ApiError, Job, read_catalogue, write_catalogue
 from independent_faces import independent_faces
 
 CARD = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE")
@@ -200,6 +200,136 @@ def test_agreeing_clues_can_still_expand_an_imprint_or_qualify_a_unique_sport():
         result = row | sets.as_listed(row, sets.Checklist([CARD | dict(brand=printed)]))
         assert result["brand"] == printed and result["card_code"] and not match_evidence.pair_hold(result)
         assert prices.guide_prices(result, [GUIDE | dict(brand=printed)])["price_ungraded"] == "30.00"
+
+
+def scanned(local, monkeypatch, *faces, mini=False):
+    """Read feeder scans whose two sides give these names and this number. Returns their saved rows."""
+    root = local.library
+    columns, (blank,) = read_catalogue(root)
+    size = (680, 950) if mini else (750, 1050)
+    rows, texts = [], {}
+    for index, (front, back, number) in enumerate(faces):
+        files = {side + "_file": f"images/{index}-{side}.png" for side in ("front", "back")}
+        for side, green, text in (("front", 90, {"player": front}), ("back", 180, {
+                "player": back, "card_number": number, "year": "1975", "brand": "TOPPS"})):
+            shade = (40 + index, green, 60)
+            Image.new("RGB", size, shade).save(root / files[side + "_file"], dpi=(300, 300))
+            texts[shade] = text
+        rows.append(blank | files | dict(card_id=f"c{index}", dpi="300", capture_source="scanner",
+                                         card_size="mini" if mini else "standard"))
+    write_catalogue(root, columns, rows)
+    monkeypatch.setattr(identify, "upright_rotation", lambda *args: 0)
+    monkeypatch.setattr(identify, "likely_rotation", lambda *args: 0)
+    monkeypatch.setattr(identify, "read_card", lambda front, back, *args: tuple(
+        texts[image.convert("RGB").getpixel((0, 0))] for image in (front, back)))
+    identify.identify_library(root, workers=1)
+    return read_catalogue(root)[1]
+
+
+@pytest.mark.parametrize("mini", [False, True])
+def test_the_list_settles_a_back_that_gives_the_players_full_name(local, monkeypatch, mini):
+    """1975 Topps and Topps Mini do so, some with the mother's surname in brackets."""
+    root, brand = local.library, "TOPPS MINI" if mini else "TOPPS"
+    faces = [("DARRELL EVANS", "DARRELL WAYNE EVANS", "475"), ("BILL PARSONS", "WILLIAM RAYMOND PARSONS", "613"),
+             ("Tony Taylor", "ANTONIO NEMESIO TAYLOR (SANCHEZ)", "574"), ("DWIGHT EVANS", "DWIGTH EVANS", "255")]
+    names = ["Darrell Evans #475|3", "Bill Parsons #613|3", "Tony Taylor #574|3", "Dwight Evans #255|3"]
+    for set_brand, price in (("Topps", "3"), ("Topps Mini", "8")):
+        sets.add_set(root, "1975", set_brand, [name.replace("|3", "|" + price) for name in names])
+    rows = scanned(local, monkeypatch, *faces, mini=mini)
+    prices.price_library(root)
+    for refresh in (False, True):
+        if refresh:
+            assert not sets.check_library(root)
+            prices.price_library(root, redo=True)
+        for row, (front, back, number) in zip(read_catalogue(root)[1], faces, strict=True):
+            assert (row["player"], row["brand"], row["card_number"]) == (front.upper(), brand, number)
+            assert row["card_code"] == f"1975-{brand.replace(' ', '')}-{number}-{front.split()[-1].upper()}"
+            assert (row["read_front"], row["read_back"]) == (front, back)       # as they were read
+            assert not row["read_warning"] and not match_evidence.pair_hold(row)
+            assert row["price_ungraded"] == ("8.00" if mini else "3.00") and row["price_binding"] != "review"
+    # A second pass that could not read the back adds nothing. Another name or number needs a new answer.
+    first = rows[0]
+    assert match_evidence.weaker_read(first, first | dict(read_back=""))
+    for change in (dict(read_front="DWIGHT EVANS"), dict(read_back="JOE EVANSTON"), dict(read_number="255"),
+                   dict(player="DWIGHT EVANS"), dict(card_number="255"), dict(read_listed="")):
+        assert match_evidence.pair_hold(first | change)
+
+
+def test_two_names_that_the_list_does_not_settle_stay_on_hold(local, monkeypatch):
+    root = local.library
+    sets.add_set(root, "1975", "Topps", [
+        "Joe Niekro #595|3", "Phil Niekro #130|3", "Bob Tolan #402|3", "Darrell Evans #475|3", "Dwight Evans #255|3",
+        "Willie Montanez #162|3", "Willy Montanez #162|9", "Cubs Team / Jim Marshall #638|3", "Bill Madlock #104|3"])
+    rows = scanned(
+        local, monkeypatch,
+        ("PHIL NIEKRO", "JOSEPH FRANKLIN NIEKRO", "595"),   # the front of one brother, the back of the other
+        ("BOBBY TOLAN", "ROBERT TOLAN", "402"),             # the list has neither name
+        ("WILLY MONTANEZ", "WILLIE MONTANEZ", "162"),       # ... or has both: two printings, at two prices
+        ("EVANS", "DARRELL WAYNE EVANS", "475"),            # no full name on the front
+        ("DARRELL EVANS", "DWIGHT EVANS", "475"),           # the back names another card of the set
+        ("DARRELL EVANS", "DARRELL WAYNE EVANS", "255"),    # the number is another player's
+        ("DARRELL EVANS", "DARRELL WAYNE EVANS", "999"),    # ... or nobody's
+        ("JIM MARSHALL", "BILL MADLOCK", "104"), ("JIM MARSHALL", "JAMES MARSHALL", "638"))
+    prices.price_library(root)
+    assert not sets.check_library(root)
+    for row in rows:
+        assert row["read_warning"] == match_evidence.DIFFERENT_NAMES
+        assert not any(row.get(key) for key in ("card_code", "read_listed", "price_ungraded"))
+    assert [{key: value for key, value in row.items() if value} for row in read_catalogue(root)[1]] == [
+        {key: value for key, value in row.items() if value} for row in rows]
+
+
+def test_a_list_that_comes_later_settles_the_names_of_saved_cards(local, monkeypatch):
+    root = local.library
+    full = ("DARRELL EVANS", "DARRELL WAYNE EVANS", "475")
+    rows = scanned(local, monkeypatch, full, full, ("PHIL NIEKRO", "JOSEPH FRANKLIN NIEKRO", "475"))
+    assert all(row["read_warning"] == match_evidence.DIFFERENT_NAMES and not row["card_code"] for row in rows)
+    # one of them is in the review queue, where nothing may change behind your back
+    identity_review.decide(local, dict(card_id="c1", action="later",
+                                       version=identity_review.detail(local, "c1")["version"]))
+    sets.add_set(root, "1975", "Topps", ["Darrell Evans #475|3"])
+    assert sets.check_library(root) == 1
+    settled, *others = read_catalogue(root)[1]
+    assert (settled["card_code"], settled["player"]) == ("1975-TOPPS-475-EVANS", "DARRELL EVANS")
+    assert not match_evidence.pair_hold(settled)
+    for row, before in zip(others, rows[1:], strict=True):
+        assert {k: v for k, v in row.items() if v} == {k: v for k, v in before.items() if v}
+
+
+def test_only_the_list_can_say_that_two_names_are_one_player(local):
+    """A device can send its reading of both sides, not the answer of the list."""
+    _, (row,) = read_catalogue(local.library)
+    reading = CARD | dict(read_listed="PETE ROSE", evidence=PROOF | dict(back="PETER EDWARD ROSE"))
+    identity_review.decide(local, dict(action="stage", card_id="A", reading=reading, suggestions=[CARD],
+                                       version=identity_drafts.version(local.library, row, {})))
+    shown = identity_review.detail(local, "A")
+    assert shown["check_pair"] and not shown["quick"] and shown["warning"] == match_evidence.DIFFERENT_NAMES
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_a_card_that_is_read_later_gets_its_listed_name_as_a_draft(local, monkeypatch, listed):
+    """"Read missing" asks the same reader. Without the list the draft asks you to compare the two sides."""
+    sets.add_set(local.library, "1975", "Topps", ["Darrell Evans #475|3"] if listed else ["Dwight Evans #255|3"])
+    local.await_guide = lambda: None
+    local.start = lambda name, work, **kw: work(Job(name, False))
+    local.reader_state = lambda **kw: {"reachable": True}
+    local.settings = lambda: dict(reader_url="unused", reader_model="unused")
+    monkeypatch.setattr(identify, "upright_rotation", lambda *args: 0)
+    monkeypatch.setattr(identify, "read_card", lambda *args: (
+        dict(player="DARRELL EVANS"), CARD | dict(player="DARRELL WAYNE EVANS", card_number="475")))
+    identity_review.read_missing(local, dict(card_id="A"))
+    shown = identity_review.detail(local, "A")
+    assert shown["check_pair"] is not listed
+    evans = CARD | dict(player="DARRELL EVANS", card_number="475")
+    confirm = dict(action="confirm", card_id="A", version=shown["version"], fields=evans)
+    if not listed:
+        with pytest.raises(ApiError, match="both scans belong"):
+            identity_review.decide(local, confirm)
+        return
+    assert {key: shown["candidates"][0][key] for key in evans} == evans
+    assert identity_review.decide(local, confirm)["price"] == "3.00"
+    (row,) = read_catalogue(local.library)[1]
+    assert row["card_code"] == "1975-TOPPS-475-EVANS" and not match_evidence.pair_hold(row)
 
 
 @pytest.mark.parametrize("name", ["ROSE", "PETE", "BILL"])
@@ -392,8 +522,6 @@ def test_unpriced_review_does_not_write_an_empty_ladder_or_create_a_second_undo_
 @pytest.mark.parametrize("manual", [False, True])
 @pytest.mark.usefixtures("csv_mirror")
 def test_dispute_and_its_old_quote_change_together_in_one_undo(local, monkeypatch, route, manual):
-    from card_grading.app_settings import Job
-
     root = local.library
     _, (blank,) = read_catalogue(root)
     row = blank | CARD | dict(identify_note="uncertain")

@@ -397,10 +397,15 @@ def _words(text: str) -> list[str]:
     return re.findall(r"[A-Z0-9']+", text.upper().replace(".", ""))
 
 
+def number_agrees(row: dict) -> bool:
+    """Whether a draft or saved identity has the number that was read on the back."""
+    number = (row.get("read_number") or "").strip().lstrip("#").lower()
+    return bool(number) and number == (row.get("card_number") or "").strip().lstrip("#").lower()
+
+
 def paired_name(row: dict) -> list[str]:
     """The full name on both faces while a draft or saved identity agrees with the printed number."""
-    number = (row.get("read_number") or "").strip().lstrip("#").lower()
-    if not number or number != (row.get("card_number") or "").strip().lstrip("#").lower():
+    if not number_agrees(row):
         return []
     name = _words(row.get("player") or "")
     if len(name) < 2 or any(_words(row.get(face) or "") != name for face in ("read_front", "read_back")):
@@ -730,7 +735,7 @@ def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation:
 
         result.update(read_source="reader", read_front=_printed(readings[0], "player")[:200],
                       read_back=_printed(readings[1], "player")[:200],
-                      read_number=result.get("card_number") or "", read_warning="", read_size="")
+                      read_number=result.get("card_number") or "", read_warning="", read_size="", read_listed="")
         front_club, back_club = (club_of(_printed(side, "team")) for side in readings)
         if (front_club and back_club and front_club != back_club
                 and (not result["read_back"] or is_team_card(result["player"]))):
