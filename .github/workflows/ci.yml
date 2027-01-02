@@ -28,7 +28,7 @@ jobs:
         id: python
         with:
           python-version: "3.12"
-      # The three Linux jobs install different extras from the same pyproject.toml.
+      # The Linux jobs install different extras from the same pyproject.toml.
       - &cache-pip
         uses: actions/cache@v4
         with:
@@ -43,9 +43,13 @@ jobs:
             bash -n "$script"
           done
 
-  checks:
+  python-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - *setup-node
@@ -53,8 +57,22 @@ jobs:
       - *cache-pip
       - name: Install the package
         run: python -m pip install -e ".[scan,dev]"
-      - name: Run the full Python suite
-        run: python -m pytest --durations=10
+      - name: Run Python tests (group ${{ matrix.shard }} of ${{ strategy.job-total }})
+        env:
+          CI_SHARD_INDEX: ${{ strategy.job-index }}
+          CI_SHARD_TOTAL: ${{ strategy.job-total }}
+        run: python -m pytest -p scripts.ci_shard --durations=10
+
+  layouts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - *setup-node
+      - *setup-python
+      - *cache-pip
+      - name: Install the package
+        run: python -m pip install -e ".[scan,dev]"
       - name: Check phone and desktop layouts on sample cards
         timeout-minutes: 5
         run: python scripts/pretend_server.py --demo --check-ui "$RUNNER_TEMP/card-screens"
@@ -66,6 +84,21 @@ jobs:
           path: ${{ runner.temp }}/card-screens/
           if-no-files-found: ignore
           retention-days: 7
+
+  # Preserve the required check even when an upstream job fails or is skipped.
+  checks:
+    needs: [python-tests, layouts]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every Python group and the browser layouts to pass
+        env:
+          PYTHON_RESULT: ${{ needs.python-tests.result }}
+          LAYOUT_RESULT: ${{ needs.layouts.result }}
+        run: |
+          echo "Python groups $PYTHON_RESULT, browser layouts $LAYOUT_RESULT"
+          test "$PYTHON_RESULT" = success && test "$LAYOUT_RESULT" = success
 
   vision:
     runs-on: ubuntu-latest
