@@ -17,7 +17,15 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import calibration, capture, card_driver, epson_trial, sane_client, scanner_guard
+from card_grading import (
+    calibration,
+    capture,
+    card_driver,
+    card_replies,
+    epson_trial,
+    sane_client,
+    scanner_guard,
+)
 
 PLUGIN = Path(__file__).with_name("_epsonds_lead_trial_v1.so")
 DETAIL = card_driver.Options(detail=True)
@@ -137,7 +145,7 @@ def _recovery_connection(device: str, scanner_id: str):
         yield connection
 
 
-def _capture(lib, handle, folder: Path):
+def _capture(lib, handle, folder: Path, replies=None):
     if lib.sane_epsonds_trial_control_v1(handle):
         raise RuntimeError("Could not return to control mode on the verified scanner")
     options = sane_client._read_options(lib, handle)
@@ -151,13 +159,18 @@ def _capture(lib, handle, folder: Path):
     receipt = card_driver.prepare(lib, handle, MODE, settings, options=DETAIL)
     sane_client._verify_profile(lib, handle, options, "ADF Duplex", "Color", 600)
     requested = time.monotonic()
+    if replies:
+        replies.started = requested
     code = lib.sane_start(handle)
     started = time.monotonic()
+    if replies:
+        replies.collect(sane_client._strstatus(lib, code) if code else "")
     try:
         card_driver.record_window(lib, handle, receipt, code == 0)
         if code:
             raise RuntimeError(f"FF-680W scan stopped. {sane_client._strstatus(lib, code)}")
-        card_driver.receive_pair(lib, handle, folder, 600, receipt, requested, started)
+        # Read on after a damaged image. The double feed or jam that spoiled it is reported later.
+        card_driver.receive_load(lib, handle, folder, 600, receipt, requested, started, 1, replies=replies)
     finally:
         if not code:
             lib.sane_cancel(handle)
@@ -226,6 +239,7 @@ def _run(root: Path, pending: Path, baseline: dict, scanner_id: str) -> dict:
                   trial_top_codes=list(SHIFT), **DETAIL.fields())
     (folder / "request.json").write_text(json.dumps(report, indent=2))
     armed = False
+    replies = failure = None
     try:
         with _connection(device, scanner_id) as (lib, handle, current, check):
             if current != ZERO:
@@ -251,11 +265,22 @@ def _run(root: Path, pending: Path, baseline: dict, scanner_id: str) -> dict:
         with _connection(device, scanner_id) as (lib, handle, current, _):
             if current != SHIFT:
                 raise RuntimeError("Start positions did not persist across connections. No scan started.")
-            report["scan_seconds"] = _capture(lib, handle, folder)
+            replies = card_replies.Replies(lib)
+            report["scan_seconds"] = _capture(lib, handle, folder, replies)
+    except RuntimeError as error:
+        failure = error
+        raise
     finally:
-        if armed:
-            restore(pending, confirmed=True)
-            scanner_guard.trial_finished(pending)
+        if replies:
+            replies.collect()  # The connection has closed. This adds its last answers.
+        try:
+            if armed:
+                restore(pending, confirmed=True)
+                scanner_guard.trial_finished(pending)
+        finally:
+            # A diagnostic write must never delay cancellation or restoration.
+            if replies:
+                replies.keep(folder, failure)
     return report
 
 

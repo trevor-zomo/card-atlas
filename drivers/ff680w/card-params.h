@@ -91,7 +91,7 @@ enum {
 struct card_parameters {
 	const epsonds_scanner *scanner;
 	SANE_Bool accepted, detection;
-	SANE_Int adf;
+	SANE_Int adf, tone;
 	int required, seen;
 };
 
@@ -133,6 +133,42 @@ card_matching_adf(const struct card_parameters *p)
 	else if ((p->adf & (CARD_FAST | CARD_SLOW)) != (CARD_FAST | CARD_SLOW))
 		expected |= p->adf & (CARD_FAST | CARD_SLOW);
 	return p->adf == expected;
+}
+
+/* A linear pass must never feed with a curve still active. The scanner echoes
+ * its tables and matrix in the full result. Refuse any that differ or repeat.
+ * Ignore a table that a color scan does not use. */
+static SANE_Status
+card_applied_tone(struct card_parameters *p, const char *token, int len)
+{
+	static const char colors[][4] = {"RED ", "GRN ", "BLU "};
+	const unsigned char *value = (const unsigned char *)token + 3;
+	int part = 0;
+	if (!memcmp(token, "CMX", 3)) {
+		part = 8;
+		if (len == 8 + 9 && !memcmp(value, "UM08h009", 8)) {
+			for (int i = 0; i < 9; ++i)
+				if (value[8 + i] != (i % 4 ? 0 : 32))
+					return SANE_STATUS_INVAL;
+		} else if (len != 4 || memcmp(value, "UNIT", 4)) {
+			return SANE_STATUS_INVAL;
+		}
+	} else {
+		for (int i = 0; i < 3; ++i)
+			if (len >= 4 && !memcmp(value, colors[i], 4))
+				part = 1 << i;
+		if (!part)
+			return SANE_STATUS_GOOD;
+		if (len != 8 + 256)
+			return SANE_STATUS_INVAL;
+		for (int i = 0; i < 256; ++i)
+			if (value[8 + i] != i)
+				return SANE_STATUS_INVAL;
+	}
+	if (!p->required || (p->tone & part))
+		return SANE_STATUS_INVAL;
+	p->tone |= part;
+	return SANE_STATUS_GOOD;
 }
 
 /* STAT uses upper-case ERR. Other command headers use lower-case err.
@@ -178,6 +214,8 @@ card_parameter_cb(void *opaque, char *token, int len)
 		p->accepted = SANE_TRUE;
 	} else if (!memcmp(token, "ADF", 3)) {
 		return card_applied_adf(p, value, len);
+	} else if (s->card_linear && (!memcmp(token, "GMT", 3) || !memcmp(token, "CMX", 3))) {
+		return card_applied_tone(p, token, len);
 	} else if (!memcmp(token, "ACQ", 3)) {
 		if (!card_same_area(s, value, len))
 			return SANE_STATUS_INVAL;
@@ -219,7 +257,7 @@ card_set_parameters(epsonds_scanner *s, char *parameters, int len)
 	    (s->left != 1251 || s->top != 0 || s->params.pixels_per_line != 2592 ||
 	     s->params.lines != 2362 || s->val[OPT_RESOLUTION].w != 600 ||
 	     s->card_flags != (CARD_OVSN | CARD_PEDT) || !s->mode_jpeg ||
-	     !s->card_detail || s->card_speed || s->card_dfd)) {
+	     !s->card_detail || s->card_linear || s->card_speed || s->card_dfd)) {
 		s->card_check = -3;
 		return SANE_STATUS_INVAL;
 	}
@@ -229,7 +267,7 @@ card_set_parameters(epsonds_scanner *s, char *parameters, int len)
 	if (!p.accepted)
 		return SANE_STATUS_INVAL;
 	s->card_check = 0;
-	if (!s->card_flags && !s->card_detail && !s->card_dfd && !s->card_speed)
+	if (!s->card_flags && !s->card_detail && !s->card_dfd && !s->card_speed && !s->card_linear)
 		return SANE_STATUS_GOOD;
 
 	/* The unit answers a filtered request with just #ADF and #ACQ.
@@ -247,6 +285,7 @@ card_set_parameters(epsonds_scanner *s, char *parameters, int len)
 	 * omitted speed flag says nothing about the physical Slow Mode lamp. */
 	s->card_applied_dfd = p.detection ? p.adf & (CARD_DFL1 | CARD_DFL2 | CARD_DFL3) : -1;
 	s->card_applied_speed = (p.adf & CARD_FAST) ? 1 : (p.adf & CARD_SLOW) ? 2 : 0;
+	s->card_applied_tone = p.tone;
 	s->card_check = 1;
 	return SANE_STATUS_GOOD;
 }

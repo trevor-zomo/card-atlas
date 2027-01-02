@@ -12,7 +12,7 @@ from pathlib import Path
 import cv2
 from PIL import Image, ImageChops
 
-from card_grading import capture, card_driver, scanner_evidence, strict_jpeg
+from card_grading import capture, card_driver, card_tone, scanner_evidence, strict_jpeg
 
 VERSION = "evidence_version"
 FILES = re.compile(r"(?:page_00(0[1-9]|1\d|20)\.(?:tif|jpg)|(?:crop_([1-9]|1\d|20)\.jpg)"
@@ -160,7 +160,8 @@ def record(folder: Path, report: dict, before: dict[str, tuple], rendered: dict[
 
 
 @lru_cache(maxsize=1024)
-def _jpeg_issue(page: Path, jpeg: Path, stamps: tuple, receipt: str, dpi: int, window: tuple, trial: bool) -> str:
+def _jpeg_issue(page: Path, jpeg: Path, stamps: tuple, receipt: str, dpi: int, window: tuple, trial: bool,
+                look: str = "") -> str:
     """Match the original transfer first. A faithful preview need not prove physical coverage."""
     if max(s[2] for s in stamps) > card_driver.MAX_BYTES:
         raise capture.CaptureError(CHANGED)
@@ -174,6 +175,7 @@ def _jpeg_issue(page: Path, jpeg: Path, stamps: tuple, receipt: str, dpi: int, w
     card_driver.check_jpeg_stream(data)
     with Image.open(io.BytesIO(data), formats=["JPEG"]) as raw, Image.open(page, formats=["TIFF"]) as saved:
         end = info["expected_lines"]
+        shown = card_tone.Look(json.loads(look)).apply(raw) if look else raw
         if (raw.mode != "RGB" or saved.mode != "RGB" or saved.n_frames != 1 or max(raw.size) > card_driver.MAX_EDGE
                 or saved.size != (info["width"], info["received_lines"]) or raw.width != saved.width
                 or not end <= saved.height <= raw.height or info.get("jpeg_lines", raw.height) != raw.height
@@ -181,7 +183,7 @@ def _jpeg_issue(page: Path, jpeg: Path, stamps: tuple, receipt: str, dpi: int, w
                                 or raw.height > window[3] + card_driver.JPEG_BLOCK_SLACK))
                 or (info.get("jpeg_table_match") in (90, 100)
                     and raw.quantization != card_driver._jpeg_tables(info["jpeg_table_match"]))
-                or ImageChops.difference(saved, raw.crop((0, 0, *saved.size))).getbbox() is not None):
+                or ImageChops.difference(saved, shown.crop((0, 0, *saved.size))).getbbox() is not None):
             raise capture.CaptureError(CHANGED)
         if trial:
             return ""  # Never ranked. Compact repairs have their own two-TIFF check.
@@ -190,7 +192,7 @@ def _jpeg_issue(page: Path, jpeg: Path, stamps: tuple, receipt: str, dpi: int, w
         except RuntimeError as error:
             return f"{jpeg.name} is for inspection only. {error}"
         if end < saved.height and (saved.size != window[2:] or saved.size != raw.size
-                                   or not scanner_evidence._checked_tail(raw, end, info, trial=False)):
+                                   or not scanner_evidence._checked_tail(shown, end, info, trial=False)):
             return f"{jpeg.name} is for inspection only. Could not verify backing beyond the paper end."
     return ""
 
@@ -210,6 +212,7 @@ def _transfers_match(folder: Path, report: dict, stamps: dict, coverage_issues: 
     if (driver or VERSION not in report) and not calibration._source_inputs(folder, pages, receipts, report["dpi"]):
         return False
     trial = "trial_top_codes" in report
+    look = json.dumps(driver["look"], sort_keys=True) if card_tone.used(driver) else ""
     for n, info in enumerate(receipts, 1):
         page = folder / f"page_{n:04d}.tif"
         jpeg = page.with_suffix(".jpg")
@@ -233,7 +236,7 @@ def _transfers_match(folder: Path, report: dict, stamps: dict, coverage_issues: 
         if f"{page.name}.original" in preserved:
             continue  # The compact trial was checked against both TIFFs by _same_transfer.
         issue = _jpeg_issue(page, jpeg, (stamps[page.name], stamps[jpeg.name]), json.dumps(info, sort_keys=True),
-                            report["dpi"], tuple(driver.get("verified_window_px", ())), trial)
+                            report["dpi"], tuple(driver.get("verified_window_px", ())), trial, look)
         if issue and coverage_issues is not None:
             coverage_issues.append(issue)
     return True

@@ -1085,6 +1085,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                 command.append("--card-detail")
             if card_options.double_feed != "default":
                 command += ["--double-feed", card_options.double_feed]
+            if card_options.tone != "standard":
+                command += ["--card-tone", card_options.tone]
         for opt in extra_options:
             command.append(f"--extra-option={opt}")
     else:

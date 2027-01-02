@@ -12,11 +12,11 @@ import json
 import re
 from pathlib import Path
 
-from card_grading import capture, card_driver, strict_jpeg
+from card_grading import capture, card_driver, card_replies, strict_jpeg
 from card_grading import scanner_evidence as evidence
 from card_grading.scanner_guard import CaptureError
 
-_RECEIPTS = {evidence.ACQUISITION, evidence.SPOOL_ORIGIN, "request.json", "sane.json"}
+_RECEIPTS = {evidence.ACQUISITION, evidence.SPOOL_ORIGIN, "request.json", "sane.json", card_replies.FILE}
 _PARTS = (".part", ".tif.part")
 _ORIGINALS = (".jpg", ".tif")
 

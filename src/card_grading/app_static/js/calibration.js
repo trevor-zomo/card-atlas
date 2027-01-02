@@ -8,12 +8,17 @@ const calFlipped = () => $("cal-face").value === "flipped";
 const calCount = () => $("cal-session").value === "new-stack" ? 10 :
   calibrationData?.sessions.find(s => s.id === calibrationData.session)?.card_count || 1;
 const calDetection = { default: "Device default", low: "Low", "very-low": "Very low", high: "High" };
+const calLinear = opts => opts?.tone === "linear";
 const calOptions = () => ({ detail: calCardDriver() && $("cal-quality").value === "100",
-  double_feed: (calCardDriver() && $("cal-double-feed").value) || "default" });
+  double_feed: (calCardDriver() && $("cal-double-feed").value) || "default",
+  ...(calCardDriver() && $("cal-tone").value === "linear" ? { tone: "linear" } : {}) });
 const calExtra = opts => (opts?.detail ? " · JPEG 100" : "") +
-  (opts?.double_feed && opts.double_feed !== "default" ? " · " + calDetection[opts.double_feed] + " sensitivity" : "");
+  (opts?.double_feed && opts.double_feed !== "default" ? " · " + calDetection[opts.double_feed] + " sensitivity" : "") +
+  (calLinear(opts) ? " · Linear tone" : "");
 const calCurrent = r => (r.feed || "long") === calFeed() && !!r.flipped === calFlipped() &&
-  !!r.capture_options?.detail === calOptions().detail && (r.capture_options?.double_feed || "default") === calOptions().double_feed;
+  calExtra(r.capture_options) === calExtra(calOptions());
+const calClipped = (now, before) => ["white", "black"].map(key => "Pure " + key + " " +
+  [before, now].filter(Boolean).map(share => (100 * share[key]).toFixed(1) + "%").join(" → ")).join(" · ");
 const calDirection = r => (r.feed === "short" ? "Vertical" : "Horizontal") + (r.flipped ? " · Flipped" : "");
 const calLabels = { clear: "Clear", contact: "At page start", thin: "Narrow margin", crop: "Tight crop", unknown: "Check scan" };
 const calClear = page => page.status === "clear" && page.corners === 4 && !page.pair_issue && !page.protection &&
@@ -140,6 +145,7 @@ function updateCalibrationSettings(speed = $("cal-speed").value, options = calOp
     .map(d => h("option", { value: d }, calDetection[d] +
       (d !== "default" && !levels.includes(d) ? " · Saved only" : ""))));
   $("cal-double-feed").value = options.double_feed || "default";
+  $("cal-tone").value = options.tone || "standard";
   renderScannerCheck();
   nextCalibrationSlot();
   renderCalibration();
@@ -188,6 +194,7 @@ function gateCalibration() {
   $("cal-speed").disabled = busyNow || calLoading;
   $("cal-quality").disabled = busyNow || calLoading;
   $("cal-double-feed").disabled = busyNow || calLoading;
+  $("cal-tone").disabled = busyNow || calLoading;
   $("cal-driver").disabled = busyNow || calLoading;
   $("cal-session").disabled = busyNow || calLoading;
   $("cal-feed").disabled = busyNow || calLoading;
@@ -344,6 +351,7 @@ function renderCalibration() {
   $("cal-choice").textContent = calSlot ? calName(profile) + calExtra(opts) + " · Edge " + edge + " first" : "All passes complete";
   $("cal-options-hint").textContent = (opts.detail ? "JPEG 100 uses less compression and may take longer over Wi-Fi. " : "") +
     (opts.double_feed !== "default" ? "Use separate, unsleeved paper cards. Always check the pairs. " : "") +
+    (calLinear(opts) ? "Linear tone keeps marks on white and black areas in the original. Scan the same card with Standard tone first to compare. " : "") +
     (calExtra(opts) ? "Epson must confirm these settings before feeding." : "These settings apply only to this test pass.");
   $("cal-guide").textContent = !calSlot ? "Select a result to inspect or repeat it." :
     (edge === "B" ? "Turn 180° from A. Feed the opposite " : "Feed the same ") + calFeed() +
@@ -530,7 +538,19 @@ function renderCalibrationReport() {
     const d = r.capture_options.double_feed;
     box.append(h("p", {}, "Epson confirmed " + r.driver.verified_dpi + " dpi on both axes, " +
       r.driver.verified_color_bits + "-bit color" + (r.capture_options.detail ? ", JPEG 100" : "") +
-      (d !== "default" ? " and " + calDetection[d].toLowerCase() + " double-feed sensitivity" : "") + "."));
+      (d !== "default" ? " and " + calDetection[d].toLowerCase() + " double-feed sensitivity" : "") + "." +
+      (!calLinear(r.capture_options) ? "" : r.driver.applied_tone.length === 4 ? " It reported linear tone as active." :
+        " It accepted linear tone and reported back " + (r.driver.applied_tone.join(", ") || "nothing") + ".")));
+  }
+  if (r.tone?.clipped) {
+    const { clipped, before, reference, difference, limit } = r.tone;
+    box.append(h("p", {}, h("strong", {}, calClipped(clipped, before)), h("br"),
+      "Share of the card where at least one color has no detail left in the scanner’s original." +
+      (!calLinear(r.capture_options) ? "" : !reference ? " Scan the same card with Standard tone, then repeat this pass to compare the look." :
+        difference > limit ? "" : " The page keeps the look of the last standard pass. Tones differ by " + difference +
+          " levels on average. Repeat scans of a card differ by up to 4.")));
+    if (difference > limit) box.append(h("div", { className: "notice warn" }, "The page does not look like the last standard pass. " +
+      "Tones differ by " + difference + " levels on average. Keep using Standard tone and check both images."));
   }
   if (!r.sourceFailed) renderChannelMargins(box, r.channels);
   if (r.pages.some(p => p.tight_mm)) {
@@ -671,11 +691,12 @@ function renderCalibrationReport() {
       }
       face.append(skew);
     }
+    if (p.clipped?.white != null) face.append(h("p", { className: "hint" }, calClipped(p.clipped)));
     if (p.corners != null) face.append(h("strong", {}, p.corners + " of 4 corners measured"));
     if (p.corner_views) face.append(calibrationCorners(base, p));
     const pageFile = "page_" + String(p.number).padStart(4, "0");
     const links = h("div", { className: "cal-links" },
-      h("a", { href: asset(pageFile + ".tif") }, "Raw TIFF"));
+      h("a", { href: asset(pageFile + ".tif") }, calLinear(r.capture_options) ? "TIFF · Usual look" : "Raw TIFF"));
     if (p.raw) links.append(h("button", { type: "button", className: "ghost small", onclick: () =>
       openLightbox(asset("source_" + p.number + ".png"), "Page " + p.number + " · As scanned · Original angle and pixels")
     }, "View as scanned"));
@@ -684,7 +705,7 @@ function renderCalibrationReport() {
     }, "View wider frame"));
     const transfer = r.driver?.pages?.[p.number - 1];
     if (transfer?.transfer === "JPEG") {
-      links.append(h("a", { href: asset(pageFile + ".jpg") }, "Scanner JPEG"));
+      links.append(h("a", { href: asset(pageFile + ".jpg") }, calLinear(r.capture_options) ? "Linear JPEG" : "Scanner JPEG"));
       if ("jpeg_table_match" in transfer) face.append(h("p", { className: "hint" },
         (transfer.jpeg_table_match ? "JPEG tables match quality " + transfer.jpeg_table_match : "Unrecognized JPEG tables") +
         (transfer.jpeg_sampling ? " · " + transfer.jpeg_sampling + " color sampling" : "")));
@@ -733,7 +754,7 @@ $("cal-driver").onchange = () => {
   calDriverChosen = true;
   updateCalibrationSettings();
 };
-$("cal-quality").onchange = $("cal-double-feed").onchange =
+$("cal-quality").onchange = $("cal-double-feed").onchange = $("cal-tone").onchange =
 $("cal-speed").onchange = $("cal-feed").onchange = $("cal-face").onchange = () => {
   nextCalibrationSlot();
   renderCalibration();
@@ -767,7 +788,7 @@ function calibrationPass() {
   const options = calOptions();
   const body = {session:calibrationData.session, profile, edge, device:$("cal-device").value,
     card_count:calCount(), feed:calFeed(), flipped:calFlipped(),
-    ...(options.detail || options.double_feed !== "default" ? {capture_options:options} : {})};
+    ...(calExtra(options) ? {capture_options:options} : {})};
   return {purpose:"calibration", path:"/api/calibration/v1", body, count:body.card_count, title:"Calibration pass",
     selection:$("cal-session").value, request:calRequest, privateDriver:calCardDriver(),
     detail:calName(profile) + calExtra(options) + " · Duplex · " + nice(body.feed) + " edge " + edge +

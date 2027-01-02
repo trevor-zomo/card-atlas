@@ -635,6 +635,8 @@ def test_lost_second_face_keeps_first_and_restores_without_another_feed(tmp_path
     assert scanner.values == [0, 0] and not scanner.pending.exists()
     original, = scanner.root.glob("*/page_*.jpg")
     assert original.read_bytes() == image and not (original.parent / "comparison.json").exists()
+    log = [json.loads(line) for line in (original.parent / "replies.jsonl").read_text().splitlines()]
+    assert "transfer failed" in log[-1]["error"] and "#errADF PE" in "".join(entry.get("header", "") for entry in log)
 
 
 @pytest.mark.parametrize("tilt,clear", [(0, True), (0.87, True), (1.0, False)])

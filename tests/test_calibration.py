@@ -516,6 +516,7 @@ def test_detail_and_feed_options_need_their_own_matching_passes_and_quality_evid
     calibration.scan_pass(tmp_path, session, "300-native", "B", DEVICE, operator_confirmed=True, card_options=options)
     pair, = calibration.history(tmp_path)["comparison"]["pairs"]
     assert pair["setting"] == "300-native/jpeg100/df-low"
+    assert first["tone"].keys() == {"clipped"} and first["tone"]["clipped"].keys() == {"white", "black"}
     measured = 90
     report = calibration.scan_pass(tmp_path, session, "300-native", "B", DEVICE,
                                    operator_confirmed=True, card_options=options)

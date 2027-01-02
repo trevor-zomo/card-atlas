@@ -27,6 +27,8 @@ EXTRA_MODES = ("software-overscan", "overscan-end")
 SPEEDS = {"fast": 1, "slow": 2}
 # These are capability bits in the private ABI, not ordered sensitivity values.
 DOUBLE_FEED = {"default": 0, "low": 128, "high": 256, "very-low": 512}
+# Standard is the document curve that SANE loads into the scanner. See card_tone.
+TONES = ("standard", "linear")
 FORMATS = {"JPEG": 1024, "RAW": 2048}
 CALIBRATION_COUNTS = (1, 10)
 PILOT_COUNTS = (1, 3, 4, 5, 10)
@@ -44,22 +46,28 @@ class Options:
 
     detail: bool = False
     double_feed: str = "default"
+    tone: str = "standard"
 
     def __post_init__(self):
         if (type(self.detail) is not bool or not isinstance(self.double_feed, str)
-                or self.double_feed not in DOUBLE_FEED):
-            raise ValueError("Choose a supported JPEG quality and double-feed setting")
+                or self.double_feed not in DOUBLE_FEED or self.tone not in TONES):
+            raise ValueError("Choose a supported JPEG quality, double-feed setting and tone")
 
     def __bool__(self):
-        return self.detail or self.double_feed != "default"
+        return self.detail or self.double_feed != "default" or self.tone != "standard"
 
     def fields(self) -> dict:
-        return {"capture_options": asdict(self)} if self else {}
+        if not self:
+            return {}
+        fields = asdict(self)
+        if self.tone == "standard":  # The same receipt as before this setting existed.
+            del fields["tone"]
+        return {"capture_options": fields}
 
     @classmethod
     def from_request(cls, request: dict) -> Options:
         fields = request.get("capture_options", {})
-        if not isinstance(fields, dict) or set(fields) - {"detail", "double_feed"}:
+        if not isinstance(fields, dict) or set(fields) - {"detail", "double_feed", "tone"}:
             raise ValueError("Invalid FF-680W capture options")
         return cls(**fields)
 
@@ -129,6 +137,11 @@ def confirmed(report: dict, mode: str, speed: str, dpi: int, count: int, *, requ
         return False
     if options and (report.get("verified_dpi") != dpi or report.get("verified_color_bits") != 24):
         return False
+    if options.tone == "linear":
+        from card_grading import card_tone
+
+        if not card_tone.valid(report):
+            return False
     # Older saved passes predate the reader marker. Never promote an explicitly
     # labelled legacy control to a newly verified pass.
     native_control = (mode == "native" and not options and speed == "default"
@@ -282,6 +295,9 @@ def prepare(lib, handle, mode: str, settings: dict, speed: str = "default", opti
     # Older modules can request a speed but omit the active readback in Card native.
     if (speed != "default" or options.double_feed != "default") and not hasattr(lib, "sane_epsonds_card_applied_v1"):
         raise RuntimeError("Rebuild the FF-680W card driver to verify feeder controls. No feed started.")
+    if options.tone == "linear" and not (hasattr(lib, "sane_epsonds_card_tone_v1")
+                                         and hasattr(lib, "sane_epsonds_card_look_v1")):
+        raise RuntimeError("Rebuild the FF-680W card driver for linear tone. No feed started.")
     native_control = mode == "native" and not options and speed == "default"
     reader, version = _image_reader(lib, native_control=native_control)
     configure = getattr(lib, "sane_epsonds_card_prepare_v2", None)
@@ -320,6 +336,12 @@ def prepare(lib, handle, mode: str, settings: dict, speed: str = "default", opti
         apply_options.restype = ctypes.c_int
         if apply_options(handle, options.detail, DOUBLE_FEED[options.double_feed]):
             raise RuntimeError("The capture options are unavailable for this transfer format. No feed started.")
+        if options.tone == "linear":
+            straighten = lib.sane_epsonds_card_tone_v1
+            straighten.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            straighten.restype = ctypes.c_int
+            if straighten(handle, 1):
+                raise RuntimeError("Linear tone is unavailable for this scanner. No feed started.")
     return {"backend": "epsonds-card-v1", "img_reader": version, "mode": mode, "advertised_modes": _modes(supported),
             **formats, **options.fields(),
             "overscan_advertised": bool(supported & OVSN),  # The original OVSN flag for earlier clients.
@@ -356,7 +378,7 @@ def record_window(lib, handle, report: dict, started: bool) -> None:
         raise RuntimeError("sane_start: The Epson did not accept the scan settings. No feed started.")
     if result == -2:
         if report.get("capture_options"):
-            raise RuntimeError("sane_start: The Epson did not confirm the feed, area, color, dpi or image format "
+            raise RuntimeError("sane_start: The Epson did not confirm the feed, area, color, tone, dpi or image format "
                                "and quality. No feed started.")
         raise RuntimeError("sane_start: The Epson did not confirm the feeder mode and scan area. "
                            "No feed started. Check the scanner or choose Card native.")
@@ -382,6 +404,10 @@ def record_window(lib, handle, report: dict, started: bool) -> None:
                 raise RuntimeError("Conflicting active feeder settings. Stop and reconcile the load.")
         if report.get("capture_options"):
             report.update(verified_dpi=report["settings"]["resolution"], verified_color_bits=24)
+            if report["capture_options"].get("tone") == "linear":
+                from card_grading import card_tone
+
+                report.update(card_tone.read_look(lib, handle))
 
 
 @cache
@@ -524,7 +550,7 @@ def check_jpeg_stream(data: bytes | bytearray) -> None:
 
 def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
             *, measurements: dict | None = None, paper_window: tuple[int, int] | None = None,
-            pilot: bool = False) -> Image.Image:
+            pilot: bool = False, look=None) -> Image.Image:
     """Use page end unless a verified paper-end scan also returned backing within the requested window."""
     if not (0 < width <= MAX_EDGE and 0 < height <= MAX_EDGE):
         raise RuntimeError(f"Invalid FF-680W page size {width} × {height}")
@@ -532,7 +558,8 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
         stride = width * 3 + dummy
         if not 0 <= dummy <= 1024 or len(data) != stride * height:
             raise RuntimeError("Incomplete or inconsistent RGB data from the FF-680W")
-        return Image.frombytes("RGB", (width, height), bytes(data), "raw", "RGB", stride, 1)
+        image = Image.frombytes("RGB", (width, height), bytes(data), "raw", "RGB", stride, 1)
+        return look.apply(image) if look else image
     check_jpeg_stream(data)
     try:
         with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
@@ -549,6 +576,8 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
                     (q for q in (90, 100) if image.quantization == _jpeg_tables(q)), None)
                 measurements["jpeg_sampling"] = {0: "4:4:4", 1: "4:2:2", 2: "4:2:0"}.get(
                     JpegImagePlugin.get_sampling(image))
+            if look:  # The backing checks below know the usual look.
+                image = look.apply(image)
             # A decoder fills rows that were never sent with even grey. They are not backing.
             if (whole and image.size == paper_window and image.width == width
                     and _backing_after_end(image, height)):
@@ -574,11 +603,45 @@ def _keep_unassigned(folder: Path, block: _Chunk) -> None:
             os.fsync(stream.fileno())
 
 
-def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: float, started: float) -> None:
+def receive_load(lib, handle, folder: Path, dpi: int, report: dict, requested: float, started: float, cards: int,
+                 *, replies=None, stopped=lambda: False) -> None:
+    """Read one transfer. A calibration stack goes on after a damaged image, as Epson's own driver does.
+
+    The scanner can report a jam or a double feed after the image that it spoiled,
+    and a stack must not stop halfway. A pilot load stops at once. It can only be
+    recovered if nothing was saved after the unfinished pair (see recovery_source).
+    """
+    from card_grading import card_tone
+
+    look = card_tone.used(report)
+    damaged = None if report.get("pilot_cards") else []
+    then, cause = "The scanner reported no fault and sent the rest of the load.", None
+    try:
+        for _ in range(cards):
+            if stopped():
+                then = "The scan was stopped."
+                break
+            receive_pair(lib, handle, folder, dpi, report, requested, started,
+                         damaged=damaged, replies=replies, look=look)
+    except (RuntimeError, OSError) as error:
+        if not damaged:
+            raise
+        then, cause = f"The load then ended early. {error}", error
+    if damaged:
+        first, more = damaged[0], len(damaged) - 1
+        others = {0: "", 1: " One more image was damaged."}.get(more, f" {more} more images were damaged.")
+        advice = "Keep the stack in order and check the saved files."
+        then = then.removesuffix(advice).rstrip()
+        raise RuntimeError(f"{first['error']} at {first['where']}.{others} {then} {advice}") from cause
+
+
+def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: float, started: float, *,
+                 damaged: list[dict] | None = None, replies=None, look=None) -> None:
     """Keep the device's side order even if chunks interleave or the back finishes first."""
     from card_grading.sane_client import (
         SANE_STATUS_EOF,
         SANE_STATUS_GOOD,
+        SANE_STATUS_INVAL,
         SANE_STATUS_IO_ERROR,
         SANE_STATUS_JAMMED,
         _strstatus,
@@ -599,11 +662,14 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
                     else None)
     offset = len(pages)
     pages.extend([None, None])
+    waiting = {0, 1}
     deadline = time.monotonic() + 90
-    while None in pages[offset:]:
+    while waiting:
         block = _Chunk()
         rc = reader(handle, ctypes.byref(block))
         now = time.monotonic()
+        if replies is not None:
+            replies.collect("" if rc in (SANE_STATUS_GOOD, SANE_STATUS_EOF) else _strstatus(lib, rc))
         if rc == SANE_STATUS_JAMMED:
             raise RuntimeError(scan_failure(f"FF-680W image transfer failed at pair {offset // 2 + 1}. "
                                              "Possible jam or double feed. Any completed pages were kept."))
@@ -611,6 +677,8 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
             _keep_unassigned(folder, block)
             raise RuntimeError("FF-680W image transfer failed. Missing or conflicting duplex image headers. "
                                "Check the saved data and both faces before pairing.")
+        if rc == SANE_STATUS_INVAL:  # The scanner had announced its last page.
+            raise RuntimeError(f"FF-680W image transfer ended before pair {offset // 2 + 1} was complete.")
         if rc not in (SANE_STATUS_GOOD, SANE_STATUS_EOF):
             raise RuntimeError(f"FF-680W image transfer failed. {_strstatus(lib, rc)}")
         if rc == SANE_STATUS_GOOD and block.size == 0 and block.dummy < 0:
@@ -621,7 +689,7 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
                                    "Keep the stack in order and check the saved files.")
             continue
         side = block.back
-        if side not in (0, 1) or pages[offset + side] is not None:
+        if side not in waiting:
             _keep_unassigned(folder, block)
             raise RuntimeError("Unexpected page in the FF-680W duplex transfer")
         if block.dummy >= 0:
@@ -656,12 +724,23 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
             raise RuntimeError(f"Timed out waiting for {where}. Keep the stack in order and check the saved files.")
         if rc != SANE_STATUS_EOF:
             continue
+        waiting.remove(side)
         measurements = {}
         try:
             image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side] or 0,
-                            measurements=measurements, paper_window=paper_window, pilot=bool(report.get("pilot_cards")))
+                            measurements=measurements, paper_window=paper_window, pilot=bool(report.get("pilot_cards")),
+                            look=look)
         except RuntimeError as error:
-            raise RuntimeError(f"{error} at {where}. Keep the stack in order and check the saved files.") from error
+            if damaged is None or not block.jpeg:
+                raise RuntimeError(f"{error} at {where}. Keep the stack in order and check the saved files.") from error
+            # Its bytes stay in the .part file. Never add a synthetic end marker.
+            damaged.append({"page": ordinal, "where": where, "error": str(error), "bytes": len(data),
+                            "sha256": hashlib.sha256(data).hexdigest(), "final_block_bytes": block.size,
+                            "width": block.width, "expected_lines": block.height})
+            report["damaged"] = damaged
+            atomic_json(folder / "sane.json", report)
+            data.clear()
+            continue
         if not data:
             raise RuntimeError("The FF-680W returned an empty page")
         original = folder / (name + (".jpg" if block.jpeg else ".raw"))

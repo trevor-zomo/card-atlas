@@ -21,7 +21,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from card_grading import capture, card_driver
+from card_grading import capture, card_driver, card_replies
 from card_grading import scanner_evidence as evidence
 from card_grading.recovery_inventory import _PairChecks
 from card_grading.recovery_source import PilotSource, inspect_pilot_source
@@ -32,7 +32,7 @@ _RECORD = "recovery.json"
 _INTENT = "intent.json"
 _CONFIRMATION = "confirmation.json"
 _SUFFIX = ".evidence"
-_SPOOL = {evidence.ACQUISITION, evidence.SPOOL_ORIGIN, "request.json", "sane.json"} | {
+_SPOOL = {evidence.ACQUISITION, evidence.SPOOL_ORIGIN, "request.json", "sane.json", card_replies.FILE} | {
     f"page_{n:04d}{suffix}" for n in range(1, 2 * max(card_driver.PILOT_COUNTS) + 1)
     for suffix in (".jpg", ".tif", ".part", ".tif.part")
 }

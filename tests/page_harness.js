@@ -4425,6 +4425,45 @@ function checkGuideTitles(run) {
     await confirmFeed();
     await start.onclick();
   }
+  if (flags.includes("--tone") && !errors.length) {
+    // Two saved passes with the same setup. The first is standard and the second is linear.
+    const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--tone") + 1], "utf8"));
+    const posts = [];
+    page.fetch = async (url, options) => {
+      if (url === "/api/ping") return {ok:true, json:async () => answers(url)};
+      if (url === "/api/jobs") return {ok:true, json:async () => state.jobs};
+      if (options.method === "POST") {
+        posts.push([url, feedSettings(url, options)]);
+        return { ok: true, json: async () => ({ kind: "calibration", request_id:feedRequests.at(-1).body.request_id,
+          number: 1, lane: "scan", state: "running", name: "Calibrate scanner", log: [] }) };
+      }
+      return { ok: true, json: async () => data };
+    };
+    await discoverFixture([{ device: data.sessions[0].device, preferred: true, label: "Pretend Epson" }]);
+    await vm.runInContext('showTab("scan"); chooseSource("feeder"); $("calibration").open = true; loadCalibration()', page);
+    const tone = getElementById("cal-tone");
+    const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
+    const view = run => {
+      page.tonePass = run.id;
+      vm.runInContext("calShown = tonePass; renderCalibration()", page);
+      return { tone: tone.value, choice: getElementById("cal-choice").textContent,
+        hint: getElementById("cal-options-hint").textContent,
+        slot: getElementById("cal-grid").children.find(b => b.tagName === "BUTTON").ariaLabel,
+        report: content(getElementById("cal-report")) };
+    };
+    const [standard, linear] = data.runs;
+    const result = report.tone = { posts, linear: view(linear) };
+    linear.tone.difference = 14.2;
+    result.mismatch = view(linear).report;
+    tone.value = "standard";
+    tone.onchange();
+    result.standard = view(standard);
+    tone.value = "linear";
+    tone.onchange();
+    await getElementById("cal-start").onclick();
+    result.reviewed = words(getElementById("feed-settings"));
+    await confirmFeed();
+  }
   if (flags.includes("--boundary") && !errors.length) {
     // Switch faces before the first response arrives. The delayed front must never paint over the back.
     const scans = JSON.parse(fs.readFileSync(flags[flags.indexOf("--boundary") + 1], "utf8"));

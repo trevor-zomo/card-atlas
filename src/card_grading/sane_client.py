@@ -24,7 +24,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import card_driver, scanner_guard
+from card_grading import card_driver, card_replies, scanner_guard
 from card_grading.scan_arguments import ScanSetting
 
 ENPC_PORT = 3289
@@ -34,6 +34,7 @@ EPSON_SCAN_TCP_PORT = 1865
 SANE_STATUS_GOOD = 0
 SANE_STATUS_CANCELLED = 2
 SANE_STATUS_DEVICE_BUSY = 3
+SANE_STATUS_INVAL = 4
 SANE_STATUS_EOF = 5
 SANE_STATUS_JAMMED = 6
 SANE_STATUS_NO_DOCS = 7
@@ -451,6 +452,16 @@ def _fresh_output(folder: Path, original: os.stat_result | None = None) -> os.st
     raise scanner_guard.CaptureError("Choose an empty output folder. Keep saved scans for review. No feed started.")
 
 
+def _left_data(folder: Path) -> bool:
+    """The importer discards a folder without pages or fragments. Anything else is kept for review."""
+    from card_grading.scanner_evidence import page_inventory
+
+    try:
+        return any(page_inventory(folder))
+    except OSError:
+        return False
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     device = args.device
     if (not getattr(args, "confirm_loose", False) or not device.strip()
@@ -469,6 +480,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if args.pilot_cards:
         if (not args.calibration or args.card_driver != "overscan-end"
                 or not args.card_detail or args.double_feed != "default" or args.card_speed != "default"
+                or args.card_tone != "standard"
                 or args.resolution != 600 or args.pilot_cards not in card_driver.PILOT_COUNTS):
             print("The pilot requires the fixed duplex FF-680W 600 dpi profile", file=sys.stderr)
             return 1
@@ -484,7 +496,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                              or args.driver_crop or args.extra_option):
         print("Calibration needs an uncropped duplex color scan without extra options", file=sys.stderr)
         return 1
-    card_options = card_driver.Options(args.card_detail, args.double_feed)
+    card_options = card_driver.Options(args.card_detail, args.double_feed, args.card_tone)
     if (args.card_speed != "default" or card_options) and not args.card_driver:
         print("Feed and quality options require the private calibration driver", file=sys.stderr)
         return 1
@@ -523,6 +535,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     handle = ctypes.c_void_p()
     stop_requested = False
     scanning_started = False
+    replies = failure = None
+    complete = False
 
     def handle_signal(_signum, _frame) -> None:
         nonlocal stop_requested
@@ -575,6 +589,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 if args.pilot_cards:
                     card_driver.arm_pilot(lib, handle)
                     diagnostics["pilot_cards"] = args.pilot_cards
+                replies = card_replies.Replies(lib)
         _verify_profile(lib, handle, options, args.source, args.mode, args.resolution)
         _fresh_output(output_dir, original)
         chunk_size = 65536
@@ -584,8 +599,12 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
         while not stop_requested:
             requested = time.monotonic()
+            if replies:
+                replies.started = requested
             rc = lib.sane_start(handle)
             started = time.monotonic()
+            if replies:
+                replies.collect("" if rc == SANE_STATUS_GOOD else _strstatus(lib, rc))
             if rc in (SANE_STATUS_NO_DOCS, SANE_STATUS_EOF):
                 if page_num == 0:
                     print(scan_failure(f"sane_start: {_strstatus(lib, rc)}"), file=sys.stderr)
@@ -603,11 +622,10 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             if args.card_driver:
                 # One ESC/I-2 transfer contains the whole load. A second sane_start
                 # would hand the next card to the stock decoder and lose its origin.
-                for _ in range(args.calibration_cards):
-                    if stop_requested:
-                        return SANE_STATUS_CANCELLED
-                    card_driver.receive_pair(lib, handle, output_dir, args.resolution, diagnostics, requested, started)
-                return SANE_STATUS_CANCELLED if stop_requested else 0
+                card_driver.receive_load(lib, handle, output_dir, args.resolution, diagnostics, requested, started,
+                                         args.calibration_cards, replies=replies, stopped=lambda: stop_requested)
+                complete = not stop_requested
+                return 0 if complete else SANE_STATUS_CANCELLED
 
             params = _SaneParameters()
             rc = lib.sane_get_parameters(handle, ctypes.byref(params))
@@ -679,6 +697,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
         return SANE_STATUS_CANCELLED
     except (RuntimeError, AttributeError, OSError) as error:
+        failure = error
         print(str(error), file=sys.stderr)
         return 1
     finally:
@@ -686,9 +705,15 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             if scanning_started:
                 lib.sane_cancel(handle)
             lib.sane_close(handle)
+        if replies:
+            replies.collect()  # The answers to the cancel and the goodbye.
         lib.sane_exit()
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
+        # Only now is the scanner free. A complete pilot load needs no log, and one without
+        # pages must stay as empty as it is, or it would wait for a review of nothing.
+        if replies and (not args.pilot_cards or not complete and _left_data(output_dir)):
+            replies.keep(output_dir, failure)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -722,6 +747,8 @@ def main(argv: list[str] | None = None) -> int:
     scan_p.add_argument("--card-speed", action=ScanSetting, choices=["default", *card_driver.SPEEDS], default="default")
     scan_p.add_argument("--card-detail", action="store_true", help="Require confirmed JPEG quality 100")
     scan_p.add_argument("--double-feed", action=ScanSetting, choices=card_driver.DOUBLE_FEED, default="default")
+    scan_p.add_argument("--card-tone", action=ScanSetting, choices=card_driver.TONES, default="standard",
+                        help="Linear keeps whites and blacks in the original. The usual look is applied afterwards")
     scan_p.add_argument("--extra-option", action=ScanSetting, nargs=1, default=[])
     args = parser.parse_args(argv)
     if args.command == "list":

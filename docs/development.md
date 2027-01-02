@@ -38,7 +38,7 @@ CardAtlas is a **single-server, multi-client** local-first architecture:
 | Area | Key Modules |
 | --- | --- |
 | **HTTP server & pipeline** | `app.py`, `app_http.py`, `app_settings.py`, `app_cards.py`, `app_card_ops.py`, `app_pipeline.py`, `offline.py` |
-| **Scanning & extraction** | `capture.py`, `sane_client.py`, `card_driver.py`, `scans.py`, `capture_quality.py`, `pairing.py`, `loads.py`, `load_history.py`, `calibration.py` |
+| **Scanning & extraction** | `capture.py`, `sane_client.py`, `card_driver.py`, `card_tone.py`, `card_replies.py`, `scans.py`, `capture_quality.py`, `pairing.py`, `loads.py`, `load_history.py`, `calibration.py` |
 | **Collector workflows** | `dashboard.py`, `inbox.py`, `quick_review.py`, `identity_review.py`, `identity_drafts.py`, `guided.py`, `cleanup.py`, `repairs.py`, `rescan_center.py`, `grading_center.py`, `grading_plan.py`, `storage.py`, `activity.py`, `specimens.py`, `catalogue.py`, `backup.py` |
 | **Condition & inspection** | `centering.py`, `condition.py`, `confidence.py`, `grade_explanation.py`, `card_review.py`, `measurement_review.py`, `boundary.py`, `boundary_reviews.py`, `defects.py`, `defect_evidence.py`, `finding_reviews.py`, `corner_analysis.py`, `corner_precision.py`, `edge_recovery.py`, `print_frame.py`, `black_border.py`, `ink_analysis.py`, `line_evidence.py`, `line_tracks.py`, `texture.py`, `scanner_bands.py`, `scanner_profile.py`, `duplex.py`, `duplex_index.py`, `severity.py`, `assess.py` |
 | **Offline audit & calibration CLIs** | `consistency.py`, `consistency_report.py`, `grade_calibration.py`, `precision_review.py`, `recovery_review.py`, `frame_review.py`, `severity_review.py`, `black_border_review.py`, `line_review.py`, `texture_review.py`, `scanner_reference.py` |

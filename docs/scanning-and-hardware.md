@@ -160,6 +160,8 @@ A saved device JPEG can contain more trailing rows than the decoded page. Compar
 - Compare saved native and **Fine detail · JPEG 100** images at the same zoom. Quality 100 still uses lossy JPEG. It cannot increase optical resolution or change the physical trigger. Native transfer may use a different JPEG setting or RGB. Check the receipt and quantization tables. An unknown match is inconclusive, and a detail pass lacking a quality 100 match stays out of rankings.
 - Compare only like settings on A and B. A calibration speed request does not establish the state of the scanner’s physical Slow Mode control. Record the observed lamp state separately. Host elapsed time includes software work and cannot establish scanner throughput.
 - Leave double-feed detection at the device default for the pilot. Never reduce sensitivity to clear an obstruction or force questionable stock through the rollers. A default setting gives no assurance that a double feed will be detected. Physically reconcile both channels for every card.
+- To look for faint marks on white or black borders, compare one card with **Tone** on **Standard** and then on **Linear · Keep whites and blacks**. Use JPEG 100 and the same face, edge and setting for both. Each is a separate confirmed pass. **Saved pass** shows how much of the card was pure white or black in the scanner's image and whether the page still has the usual look. **Linear JPEG** is that image without a curve, so it looks flatter. The TIFF and the crop have the usual look. A linear pass stops before feeding if the scanner reports a different active curve. The pilot always uses standard tone.
+- If one image of a calibration stack arrives damaged, the driver reads the rest of the stack and then reports the problem. Check the message for a jam or double feed that the scanner announced later. The folder of that pass holds the intact pages, the damaged image and the scanner's replies. A pilot load stops at once instead, so that its finished pairs can still be recovered. See [Reply log and damaged images](../drivers/ff680w/README.md#reply-log-and-damaged-images).
 - Explicit capture options require the scanner to confirm the applicable feeder settings, window, color, resolution, transfer format and JPEG quality. On a failed check or interrupted transfer, preserve the files and inspect the job. No automatic repeat is appropriate.
 
 ### Building the Private Driver on macOS
@@ -168,7 +170,7 @@ Building the normal local module requires Xcode Command Line Tools plus Homebrew
 
 ```bash
 .venv/bin/python drivers/ff680w/build.py
-.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_calibration.py
+.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_card_replies.py tests/test_card_tone.py tests/test_calibration.py
 ```
 
 - [`drivers/ff680w/build.py`](../drivers/ff680w/build.py) downloads and SHA-256 verifies the SANE 1.4.0 source tarball, applies the [private driver patch and headers](../drivers/ff680w/README.md) to the GPL-2.0-only `epsonds` backend, and compiles only the local binary `src/card_grading/_epsonds_card_v1.so`.

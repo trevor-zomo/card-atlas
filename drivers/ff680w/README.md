@@ -19,7 +19,7 @@ Calibration requests one or ten duplex pairs. Pilot loads are restricted to one,
 
 The spaces above separate four-byte codes for readability. The [Epson Scan 2 source mirror](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Defs.h#L255-L276) defines the options. Its [scan area controller](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/Controller/Src/KeysValues/All/ScanAreaHeight.cpp#L116-L151) uses the two combinations for different capture paths. These definitions alone do not establish support on a particular unit.
 
-The driver rechecks the live `CAPA` flags on every open. It requires a positive `PARA` acknowledgement. For overscan or optional capture settings it then requests the [full control-mode result](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L1851-L1855). The Wi-Fi FF-680W returned only a bare `#ADF` and the scan window for a filtered query. Its full response included `#ADF#ADFDPLX` and the image settings. The first field selects the feeder. Duplex and other options require explicit flags, which can appear together or in separate fields. The parser skips binary gamma and color tables by length.
+The driver rechecks the live `CAPA` flags on every open. It requires a positive `PARA` acknowledgement. For overscan or optional capture settings it then requests the [full control-mode result](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L1851-L1855). The Wi-Fi FF-680W returned only a bare `#ADF` and the scan window for a filtered query. Its full response included `#ADF#ADFDPLX` and the image settings. The first field selects the feeder. Duplex and other options require explicit flags, which can appear together or in separate fields. The parser reads binary gamma and color tables by length, so their bytes never count as flags.
 
 `sane.json` records the available modes and, for a verified overscan pass, `verified_window_px` in left, top, width, height order. Each face records the Epson paper-end marker in `expected_lines`, the original JPEG height in `jpeg_lines` when available, and the TIFF height in `received_lines`. CardAtlas preserves the original JPEG byte for byte.
 
@@ -53,6 +53,28 @@ These are conservative acceptance rules. Saved JPEGs and receipts do not show wh
 
 Conflicting sides, malformed fields, repeated ends and multiple JPEG streams in one face stop the pass without another start. One JPEG can contain a thumbnail and have trailing NUL padding. Completed pages stay in place, unfinished originals remain in `page_*.part`, and a length-checked block rejected for ambiguous headers is saved separately as `unassigned.part` if it contains bytes. Keep the entire folder together for review. The labels associate blocks with sides but cannot prove which physical card supplied them. Check the count and both faces of every pair.
 
+### Linear tone
+
+Every stock request loads a document curve into the scanner. It turns the darkest 38 levels black and the brightest 46 white before the JPEG is made. Fine marks on a white or black border are lost in every copy of that image. The request also carries a color matrix that differs slightly from the one in Epson's own profile for this scanner.
+
+For a calibration pass, **Linear · Keep whites and blacks** sends straight tables and a neutral matrix in the same fields. The rest of the request is identical, including the scanner's own gamma of about 1.8. Epson's driver also asks sheet-fed scanners for straight tables and curves the image in software. If the scanner reports any other active curve or matrix, the pass stops before feeding. `applied_tone` in `sane.json` lists the parts it reported back. An empty list means it accepted the request without reporting its tables.
+
+The JPEG stays linear. CardAtlas applies the stock curve and matrix to the TIFF, so crops, margins and corner checks see the usual look. `look` in `sane.json` holds both, enough to redo it from the JPEG. The matrix comes first, then the curves. The scanner's own order is undocumented. Greys come out the same either way. Strong colors can differ, by less than 8 levels for 95% of colors. Two real passes of one card can settle the order.
+
+The report shows how much of the card has at least one color at 0 or 255 in the scanner's original. It also compares a linear pass with the last standard pass of the same card, setting, edge and face, using each color's sorted levels. In 40 comparisons of saved standard passes, one card face differed by a median of 1.2 levels and at most 3.8. A curve applied twice or left out gives at least 13. More than 6 is flagged. This check finds a wrong curve. It cannot see a small color shift.
+
+**No linear pass has been scanned on the physical FF-680W yet.** Offline, 36 saved card faces were rebuilt as linear originals and sent through the same code. Every status, side and corner count matched the original pass, and no margin moved by more than 0.17 mm. Use JPEG 100 for the first comparison. Curving the image after compression makes compression errors slightly larger.
+
+The pilot always uses the standard curve.
+
+### Reply log and damaged images
+
+Each calibration pass writes `replies.jsonl` next to its images, with one scanner reply per line. A line holds the time in milliseconds since the scan request, the reply header as received, the data of a status or settings reply and the driver's result if the call failed. Identical empty replies share one line. Pixels and the reply with the serial number are never logged. The file is written once the scanner is free. It is also there when the scanner refused a setting and fed nothing. A pilot load keeps the log only if it stops with pages or fragments on disk. The log is then part of the saved originals and must not be changed. A complete pilot load needs none.
+
+The scanner can mark a face complete and still send a JPEG that stops short. In a calibration stack, the driver notes the damaged face and reads the rest of the load, as Epson's own driver does. The stack does not stop halfway, and a jam or double feed that is reported after the damaged image appears in the same error. The pass still fails, intact pages stay on disk and nothing is fed again. A pilot load stops at the damaged face. Its finished pairs can only be recovered if nothing was saved after the gap.
+
+The damaged bytes stay in `page_*.part`. For a calibration pass, `damaged` in `sane.json` lists the page, channel, error, byte count, checksum and expected size of each one. These files are private evidence. They never count as a page or qualify for import. A malformed JPEG alone cannot establish a mechanical jam or a network failure.
+
 ## Build & Test (macOS)
 
 For an offline build, supply `--archive /path/to/sane-backends-1.4.0.tar.gz` to `build.py`. It checks the same pinned SHA-256 before applying the patch.
@@ -61,7 +83,7 @@ Install Xcode Command Line Tools and Homebrew dependencies (`pkgconf`, `jpeg-tur
 
 ```bash
 .venv/bin/python drivers/ff680w/build.py
-.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_calibration.py
+.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_card_replies.py tests/test_card_tone.py tests/test_calibration.py
 ```
 
 ## Standalone 600 dpi start-position experiment
@@ -80,7 +102,7 @@ library="/path/to/isolated-copy"
 
 **No device operation is authorized here.** The `--lead-trial` build is separate from the normal driver. The tool’s `one-card-trial` action can change device-wide settings and operate the feeder. It requires new, separate approvals for the exact temporary adjustment and the exact eligible card physically loaded and ready. Its `--confirm-device-adjustment` and `--confirm-loose` flags can start that operation without further prompting. Never automate them or reuse earlier consent. Power loss, a lost connection or an interrupted process can leave a change active.
 
-The trial checks the serial digest and original adjustments, writes a recovery record to disk and verifies both channels after each change. Maintenance capability lists and the five-entry error record are separate from live feeder status. The driver checks live status before making an adjustment and again before scanning. A fresh reservation must confirm both temporary values before one duplex transfer. The tool attempts restoration after a failed transfer or handled interruption. An independent read must confirm both original zeros before analysis.
+The trial checks the serial digest and original adjustments, writes a recovery record to disk and verifies both channels after each change. Maintenance capability lists and the five-entry error record are separate from live feeder status. The driver checks live status before making an adjustment and again before scanning. A fresh reservation must confirm both temporary values before one duplex transfer. The tool attempts restoration after a failed transfer or handled interruption. An independent read must confirm both original zeros before analysis. The scanner's replies are saved in `replies.jsonl` after the restoration attempt.
 
 The first Wi-Fi connection after ejection can fail or take about a minute to close. Keep the scanner powered on until restoration finishes. During recovery, the tool can retry a failed reservation twice, after 2 and 5 seconds. This never repeats a feed or resends a settings command. Identity mismatches, unknown adjustments and rejected writes stop the operation. Inspect the recorded request, images and result before considering another run.
 
@@ -124,11 +146,13 @@ Flat or repeated rows, a wider patch, mixed faces, insufficient leading clearanc
 | [`card-params.h`](card-params.h) | Feeder flag parsing and pre-feed parameter verification |
 | [`card-img.h`](card-img.h) | Per-reply duplex side, row metadata and page-end validation |
 | [`card-scan.h`](card-scan.h) | Private scan configuration, confirmed window and duplex data interface |
+| [`card-tone.h`](card-tone.h) | Linear tone and the stock curve and matrix it replaces |
+| [`card-log.h`](card-log.h) | Scanner replies of one pass, without pixels or the serial number |
 | [`lead-trial.h`](lead-trial.h) | Fixed two-channel adjustment and restoration, compiled only with `--lead-trial` |
 | [`lead_trial.py`](lead_trial.py) | Offline plan and analysis, supervised single-card pass and recovery |
 | [`epson_trial.py`](../../src/card_grading/epson_trial.py) | Validate a saved duplex pair, check the paper-end crossing and stage new derivatives |
 
-Rebuild the normal module after updating the driver. The same filename can hide an older binary lacking the verified pilot entry points. If the requested capability is unavailable, stop and verify the library server’s build. Avoid switching to **Card native** to bypass a failed check. **Check scanner** is a separate live inspection requiring approval and an empty feeder. To uninstall the private module, close the application after all jobs finish and remove `src/card_grading/_epsonds_card_v1.so` from that installation.
+Rebuild the normal module after updating the driver. The same filename can hide an older binary lacking the verified pilot entry points. If the requested capability is unavailable, stop and verify the library server’s build. Avoid switching to **Card native** to bypass a failed check. Linear tone and the reply log need a module built from this version. **Check scanner** is a separate live inspection requiring approval and an empty feeder. To uninstall the private module, close the application after all jobs finish and remove `src/card_grading/_epsonds_card_v1.so` from that installation.
 
 ## License
 

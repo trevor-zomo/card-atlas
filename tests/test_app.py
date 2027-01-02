@@ -2034,6 +2034,52 @@ def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(
     assert result["posts"] == [["/api/calibration/v1", request]]
 
 
+def test_tone_is_a_separate_test_setting_with_a_readable_result(js_runtime, server, library, tmp_path, monkeypatch):
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
+    card_driver.PLUGIN.touch()
+    data = call(server + "/api/calibration")[1]
+    device, session = "epsonds:net:127.0.0.1", "c" * 32
+    setup = dict(session=session, profile="300-native", edge="A", device=device, card_count=1, feed="short",
+                 flipped=False)
+    runs = []
+    for run_id, tone, status in (("a" * 32, "standard", "contact"), ("b" * 32, "linear", "clear")):
+        options = card_driver.Options(True, "default", tone).fields()
+        white = {"white": 0.0004 if tone == "linear" else 0.127, "black": 0.0 if tone == "linear" else 0.0681}
+        page = dict(status=status, pixels=[1296, 1080], corners=4, clipped=white)
+        transfer = dict(transfer="JPEG", first_bytes_ms=1, received_ms=2)
+        driver = dict(backend="epsonds-card-v1", mode="native", overscan_requested=False, verified_dpi=300,
+                      verified_color_bits=24, pages=[transfer, transfer], **options)
+        run = dict(**setup, **options, id=run_id, captured="2026-12-29T09:00:00-08:00", driver=driver, issues=[],
+                   usable=True, pages=[dict(page, number=n) for n in (1, 2)], tone={"clipped": white})
+        if tone == "linear":
+            driver.update(applied_tone=["red"])
+            run["tone"].update(reference="a" * 32, before=runs[0]["tone"]["clipped"], difference=1.2, limit=6.0)
+        runs.append(run)
+    data.update(session=session, sessions=[dict(id=session, started=runs[0]["captured"], device=device)], runs=runs)
+    history = tmp_path / "tone.json"
+    history.write_text(json.dumps(data))
+    ui = _load_page(js_runtime, server, tmp_path, "--tone", str(history))
+    assert not ui["errors"]
+    result = ui["tone"]
+    linear, standard = result["linear"], result["standard"]
+    # The latest pass was linear, so its setting is selected again and only its own passes count.
+    assert linear["tone"] == "linear" and "JPEG 100 · Linear tone" in linear["choice"]
+    assert "Standard tone first" in linear["hint"] and linear["slot"].endswith("Clear")
+    assert "Pure white 12.7% → 0.0% · Pure black 6.8% → 0.0%" in linear["report"]
+    assert "keeps the look" in linear["report"] and "1.2 levels" in linear["report"]
+    assert "reported back red." in linear["report"] and "Linear JPEG" in linear["report"]
+    assert "does not look like" in result["mismatch"] and "14.2 levels" in result["mismatch"]
+    assert "keeps the look" not in result["mismatch"]
+    assert "Linear" not in standard["choice"] and "Linear" not in standard["hint"]
+    assert standard["slot"].endswith("No gap") and "Scanner JPEG" in standard["report"]
+    assert "Pure white 12.7% · Pure black 6.8%" in standard["report"] and "look" not in standard["report"]
+    options = {"detail": True, "double_feed": "default", "tone": "linear"}
+    assert "Linear tone" in result["reviewed"]
+    assert result["posts"] == [["/api/calibration/v1", setup | {"edge": "B", "capture_options": options}]]
+    curved = confirmed_load(server, setup | {"capture_options": {"tone": "curved"}})
+    assert call(server + "/api/calibration", curved)[0] == 400
+
+
 @pytest.mark.parametrize("library", ["legacy"], indirect=True)
 def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(js_runtime, server, library, tmp_path):
     scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))

@@ -61,7 +61,7 @@ def _frames(raw, pairs, quality=90):
 def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False, speed=b"",
               maintenance=True, limits=b"", current=b"", pairs=1, ack=b"#parOK  ", readback=None,
               readback_header=b"", frames=None, idle=b"", quality=90, status=b"", transfer=b"",
-              positions=None, serial=b"TESTONLY", area_width=b"d850"):
+              positions=None, serial=b"TESTONLY", area_width=b"d850", tone=None):
     info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREA" + area_width + b"i0001550#ADFPREF"
             b"#ADFOVSNd010d020#S/Nh008" + serial + b"#PRDh007" + model + b"#---")
     capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + speed + (b"#ADFOVSN" if overscan else b"")
@@ -114,8 +114,10 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
             elif cmd == b"#ADF":
                 cmd = b"PARA"
                 tokens = b"#parFAIL" if reject else ack
-                area = request.index(b"#ACQ")
-                applied = {part[:3]: b"#" + part for part in request[:area + 36].split(b"#")[1:]}
+                area = request.index(b"#ACQ") + 36
+                applied = {part[:3]: b"#" + part for part in request[:area].split(b"#")[1:]}
+                # Curves and the color matrix are binary and can contain any byte.
+                curves = request[area:]
             if checking:
                 pending = {b"INFO": b"#---", b"CAPA": limits + b"#---",
                            b"RESA": current + b"#---", b"FIN ": b""}[cmd]
@@ -128,6 +130,7 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
                 flags = applied[b"ADF"][4:]
                 source = b"#ADF" + b"".join(b"#ADF" + flags[i:i+4] for i in range(0, len(flags), 4))
                 fields = b"".join(v for k, v in applied.items() if k != b"ADF")
+                fields += curves if tone is None else tone(curves)
                 pending = (source + fields if readback is None else readback) + b"#---"
             elif request == RESULT:
                 pending = idle
@@ -173,6 +176,15 @@ def loopback(monkeypatch):
                 sim.result()
 
         yield run, commands
+
+
+def _only_replies(folder):
+    """A pass without any image leaves nothing but the scanner's own answers."""
+    return {path.name for path in folder.iterdir()} <= {"replies.jsonl"}
+
+
+def _replies(folder):
+    return [json.loads(line) for line in (folder / "replies.jsonl").read_text().splitlines()]
 
 
 def test_inspection_only_reads_the_selected_device(loopback):
@@ -366,7 +378,7 @@ def test_double_feed_with_final_pixels_cannot_complete_a_pair(loopback, tmp_path
     frames = [(b"#typIMGA#peni0000064i0000064" + warning, jpeg.getvalue())]
     with pytest.raises(capture.CaptureError, match="double feed"):
         run(tmp_path, "native", frames=frames)
-    assert commands.count(b"IMG x0000000") == 1 and not list(tmp_path.iterdir())
+    assert commands.count(b"IMG x0000000") == 1 and _only_replies(tmp_path)
 
 
 @pytest.mark.parametrize("warning", [{"status": b"#ERRADF DFED#---"}, {"transfer": b"#errADF DFED"}])
@@ -537,7 +549,7 @@ def test_invalid_or_lost_parameter_ack_aborts_before_readback(loopback, tmp_path
     with pytest.raises(capture.CaptureError, match="did not accept"):
         run(tmp_path, "overscan", ack=ack)
     assert commands.count(RESULT) == 1 and b"TRDTx0000000" not in commands
-    assert commands[-1] == b"FIN x0000000" and not list(tmp_path.iterdir())
+    assert commands[-1] == b"FIN x0000000" and _only_replies(tmp_path)
 
 
 @pytest.mark.parametrize("options", [
@@ -557,7 +569,7 @@ def test_unconfirmed_overscan_never_transfers_or_retries(loopback, tmp_path, opt
     with pytest.raises(capture.CaptureError, match="did not confirm"):
         run(tmp_path, "overscan", **options)
     assert commands.count(RESULT) == 2 and not any(c.startswith((b"TRDT", b"IMG ")) for c in commands)
-    assert commands[-1] == b"FIN x0000000" and not list(tmp_path.iterdir())
+    assert commands[-1] == b"FIN x0000000" and _only_replies(tmp_path)
 
 
 @pytest.mark.parametrize("applied", [b"OVTN", b"DPLXOVSN", b"DPLXOVTNSKEW", b"DPLXOVTNCRP ",
@@ -630,10 +642,10 @@ def test_unknown_side_or_error_with_page_end_never_becomes_a_front(loopback, tmp
         run(tmp_path, "software-overscan", speed=b"#ADFOVTN", frames=frames)
     assert commands.count(b"IMG x0000000") == 1
     if invalid.startswith(b"#typ"):
-        assert list(tmp_path.iterdir()) == [tmp_path / "unassigned.part"]
+        assert {p.name for p in tmp_path.iterdir()} == {"unassigned.part", "replies.jsonl"}
         assert (tmp_path / "unassigned.part").read_bytes() == jpeg.getvalue()
     else:
-        assert not list(tmp_path.iterdir())
+        assert _only_replies(tmp_path)
 
 
 @pytest.mark.parametrize("order", ["front", "back", "interleaved"])
@@ -664,7 +676,7 @@ def test_ambiguous_img_never_assigns_pixels_or_reads_again(loopback, tmp_path, f
     with pytest.raises(capture.CaptureError, match="duplex image headers"):
         run(tmp_path, pilot_cards=1, speed=CAPTURE_FLAGS, idle=IDLE, frames=[(fields, payload)])
     assert commands.count(b"TRDTx0000000") == commands.count(b"IMG x0000000") == 1
-    assert list(tmp_path.iterdir()) == [tmp_path / "unassigned.part"]
+    assert {p.name for p in tmp_path.iterdir()} == {"unassigned.part", "replies.jsonl"}
     assert (tmp_path / "unassigned.part").read_bytes() == payload
 
 
@@ -703,7 +715,7 @@ def test_ambiguous_header_cannot_mask_device_errors(loopback, tmp_path, warning,
     with pytest.raises(capture.CaptureError, match=f"(?i){error}"):
         run(tmp_path, "native", frames=[(FRONT + BACK + END + warning, _jpeg("red"))])
     assert commands.count(b"TRDTx0000000") == commands.count(b"IMG x0000000") == 1
-    assert not list(tmp_path.iterdir())
+    assert _only_replies(tmp_path)
 
 
 @pytest.mark.parametrize("first_complete", [True, False])
@@ -919,7 +931,7 @@ def test_refusal_never_starts_feed_or_falls_back(loopback, tmp_path, options, er
     run, commands = loopback
     with pytest.raises(capture.CaptureError, match=error):
         run(tmp_path, "overscan", **options)
-    assert b"TRDTx0000000" not in commands and not list(tmp_path.iterdir())
+    assert b"TRDTx0000000" not in commands and _only_replies(tmp_path)
     assert commands[-1] == b"FIN x0000000"
 
 

@@ -21,7 +21,7 @@ from pathlib import Path
 
 from PIL import Image, ImageChops
 
-from card_grading import card_driver, scans, strict_jpeg
+from card_grading import card_driver, card_replies, card_tone, scans, strict_jpeg
 from card_grading.scanner_guard import CaptureError
 
 ARCHIVES = Path("originals/loads")
@@ -31,7 +31,7 @@ ACQUISITION = "acquisition.json"
 SPOOL_ORIGIN = ".spool.json"
 FAILED_META_FILE = ".failed_scans_meta.json"
 RECEIPTS = (ACQUISITION, SPOOL_ORIGIN, "request.json", "sane.json", "transfer.json", "report.json", "restored.json",
-            "report-before-fix.json")
+            "report-before-fix.json", card_replies.FILE)
 CAPTURE_FIELDS = ("dpi", "single_sided", "turned_sides", "pilot_cards")
 RESCAN_FIELDS = ("second_look", "rescan_target", "rescan_stamp", "rescan_code", "rescan_step", "rescan_sites")
 MEDIA_PATH = re.compile(r"images/([A-Za-z0-9][A-Za-z0-9_.-]*)/\1-\d{4,}_(front|back)\.jpg")
@@ -854,7 +854,7 @@ def _checked_tail(raw: Image.Image, end: int, info: dict, *, trial: bool) -> boo
 
 
 def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: bool, trial: bool = False,
-                window: list[int] | None = None, detail: bool = False) -> None:
+                window: list[int] | None = None, detail: bool = False, look: card_tone.Look | None = None) -> None:
     """Epson may supply extra trailing rows beyond paper end. Match the actual retained prefix."""
     try:
         with jpeg.open("rb") as stream:
@@ -879,7 +879,8 @@ def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: b
                 raise CaptureError(f"{page.name} disagrees with the Epson image, DPI or transfer receipt.")
             if pilot or (window and detail):
                 strict_jpeg.verify(data, raw.size, required=pilot, rows=saved.height)
-            if ImageChops.difference(raw.crop((0, 0, *saved.size)), saved).getbbox() is not None:
+            shown = look.apply(raw) if look else raw
+            if ImageChops.difference(shown.crop((0, 0, *saved.size)), saved).getbbox() is not None:
                 raise CaptureError(f"{page.name} is not the original JPEG's decoded first rows. Check the pairing.")
             # A pilot never uses a start-position trial or a repaired TIFF. Check this
             # even for a prefix, where no retained tail would trigger the pixel check.
@@ -888,7 +889,7 @@ def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: b
                 raise CaptureError(f"{page.name} has a trial receipt on an ordinary pilot. Keep both originals.")
             if (paper_end and paper_end < saved.height
                     and (not window or saved.size != tuple(window[2:]) or saved.size != raw.size
-                         or not _checked_tail(raw, paper_end, info, trial=trial))):
+                         or not _checked_tail(shown, paper_end, info, trial=trial))):
                 raise CaptureError(f"{page.name} includes rows beyond paper end without confirmed backing. "
                                    "Keep both originals for inspection.")
     except strict_jpeg.Unavailable as error:
@@ -1204,7 +1205,8 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict,
                          == list(epson_trial.EARLY_CODES))
             _check_pair(folder / name, folder / jpeg, info, dpi, pilot=bool(pilot), trial=trial,
                         window=driver.get("verified_window_px") if private else None,
-                        detail=private and card_driver.Options.from_request(driver).detail)
+                        detail=private and card_driver.Options.from_request(driver).detail,
+                        look=card_tone.used(driver) if private else None)
         elif info.get("transfer") == "JPEG":
             raise CaptureError(f"Missing the original JPEG for {name}.")
     return dpi, private, verified
