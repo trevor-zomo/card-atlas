@@ -255,7 +255,7 @@ python scripts/check.py tests/test_prices.py
 swift test --package-path apple --filter PhotoCaptureTests   # on macOS
 ```
 
-[GitHub Actions CI](.github/workflows/ci.yml) runs `quick`, full Python + Chromium layout checks (`checks`), PyTorch `vision` tests, macOS build + Swift contract/unit tests (`apple`), and unsigned `ios` compilation in parallel. See [Development, Testing & Deployment](docs/development.md) and [AGENTS.md](AGENTS.md#verification--quality-bar) for full verification details.
+[GitHub Actions CI](.github/workflows/ci.yml) runs `quick`, the full Python suite in eight groups (`python-tests`), Chromium layout checks (`layouts`), PyTorch `vision` tests, macOS build + Swift contract/unit tests (`apple`), and unsigned `ios` compilation in parallel. See [Development, Testing & Deployment](docs/development.md) and [AGENTS.md](AGENTS.md#verification--quality-bar) for full verification details.
 
 ---
 

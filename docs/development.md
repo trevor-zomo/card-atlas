@@ -294,12 +294,20 @@ The multisource builder records that its faces are cropped (`"already_cropped": 
 
 ### GitHub Actions CI (`.github/workflows/ci.yml`)
 
-Pushes to `main`, pull requests, and manual **Actions → CI → Run workflow** runs execute five parallel jobs:
+Pushes to `main`, pull requests, and manual **Actions → CI → Run workflow** runs start these jobs in parallel. `checks` waits for the Python groups and the layouts:
 
 | Job | Runner | What it verifies |
 | --- | --- | --- |
 | **`quick`** | `ubuntu-latest` | `scripts/check.py` (Ruff + Node browser harness + core workflows) and `bash -n` syntax check on all `.sh` scripts |
-| **`checks`** | `ubuntu-latest` | Full `pytest` suite (`[scan,dev]`) and Chromium phone/desktop UI checks (`pretend_server.py --demo --check-ui`) |
+| **`python-tests`** | 8 × `ubuntu-latest` | Full `pytest` suite (`[scan,dev]`), split by test file into eight groups |
+| **`layouts`** | `ubuntu-latest` | Chromium phone/desktop UI checks (`pretend_server.py --demo --check-ui`) |
+| **`checks`** | `ubuntu-latest` | Passes only when all eight Python groups and `layouts` passed. Pull requests into `main` require this job |
 | **`vision`** | `ubuntu-latest` | CPU PyTorch + Transformers tests for v7 dataset/loaders, multiview & ConvNeXt DDP resume, CV features/fusion, and VLM distillation |
 | **`apple`** | `macos-latest` | `swift build --build-tests`, strict Swift–Python contract check (`CardGradingSelfTest --strict`), and full `swift test` suite |
 | **`ios`** | `macos-latest` | Unsigned `xcodebuild` compile check of the `CardGrading-iOS` scheme (iPhone views and camera integration) |
+
+[`scripts/ci_shard.py`](../scripts/ci_shard.py) assigns every test file to one group, new files included. [`scripts/ci_timings.json`](../scripts/ci_timings.json) only balances the groups, so refresh it when one takes much longer than the others. To repeat group 1 locally:
+
+```bash
+CI_SHARD_INDEX=0 CI_SHARD_TOTAL=8 python -m pytest -p scripts.ci_shard
+```
