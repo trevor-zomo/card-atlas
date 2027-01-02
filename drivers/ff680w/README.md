@@ -4,7 +4,7 @@
 
 This directory builds a private local SANE `epsonds` module (`src/card_grading/_epsonds_card_v1.so`) for **Scanner calibration** and the [supervised FF-680W pilot](../../docs/controlled-intake.md). Standard intake uses the regular SANE path.
 
-**Check scanner** contacts hardware and can issue read-only maintenance queries. It requires separate approval and an empty feeder. The scanner can decline front, back and origin readings while still reporting transfer formats, JPEG quality limits and double-feed options. Review saved readings first.
+**Check scanner** contacts hardware and can issue read-only maintenance queries. It requires separate approval and an empty feeder. It reads the advertised capabilities, the firmware version, the counters and the front, back and origin adjustments. It sends no scan parameters or feed command. The scanner can decline maintenance readings while still reporting transfer formats, JPEG quality limits and double-feed options. [What a scanner check saves](#what-a-scanner-check-saves) lists the rest. Review saved readings first.
 
 Calibration requests one or ten duplex pairs. Pilot loads are restricted to one, three, four, five or ten cards. Pilot second looks take one. Use only inexpensive, flat, undamaged, loose cards of plain, uncoated paper. Keep all plastic, sleeves, holders, thick or coated stock and unsuitable cards out of the rollers. Use [photos or saved files](../../docs/scanning-and-hardware.md#before-any-feeder-pass) instead. Require fresh confirmation for each exact load, supervise throughout and stop at any sign of resistance, bending, jamming, double feeding, damage or missing cards. Check the count and both faces after each pass.
 
@@ -82,9 +82,26 @@ The report shows how much of the card has at least one color at 0 or 255 in the 
 
 The pilot always uses the standard curve.
 
+### What a scanner check saves
+
+Each check is a JSON file in `calibration/hardware/`. The scanner is asked for its information, options, settings and status, then once more for the first three in its maintenance mode. [Epson's own driver also asks for the status right after it connects](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/Controller/Src/Controller.cpp#L143-L146).
+
+| Key | Content |
+| --- | --- |
+| `firmware` | The version as the scanner reports it |
+| `glass`, `cleaning` | Whether the scanner sees dirt on its glass or is due for cleaning |
+| `paper_protection` | Off, Low, Medium or High |
+| `counters` | Scans, paper jams, double feeds, protection stops, cleaning warnings and roller use |
+| `life_limits` | The rated life of a part, if the scanner reports one |
+| `replies` | Every reply word for word, including the full list of options. The serial number is blanked. |
+
+The labels follow [the names in Epson's source](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Defs.h#L281-L298). A counter that the scanner does not report is left out and never shown as zero. The page hides counters at zero, except jams and double feeds, and shows the change since the previous check of the same scanner. Run a check before and after a stack to see whether the scanner counted a jam or a double feed.
+
+**A full check has not run on the physical FF-680W yet.** The tests use a simulated Epson. Epson's source has separate counters for card scans, and which one a trading card raises is still unknown.
+
 ### Reply log and damaged images
 
-Each calibration pass writes `replies.jsonl` next to its images, with one scanner reply per line. A line holds the time in milliseconds since the scan request, the reply header as received, the data of a status or settings reply and the driver's result if the call failed. Identical empty replies share one line. Pixels and the reply with the serial number are never logged. The file is written once the scanner is free. It is also there when the scanner refused a setting and fed nothing. A pilot load keeps the log only if it stops with pages or fragments on disk. The log is then part of the saved originals and must not be changed. A complete pilot load needs none.
+Each calibration pass writes `replies.jsonl` next to its images, with one scanner reply per line. A line holds the time in milliseconds since the scan request, the reply header as received, the data of a status or settings reply and the driver's result if the call failed. Identical empty replies share one line. Pixels are never logged and the serial number is blanked. The file is written once the scanner is free. It is also there when the scanner refused a setting and fed nothing. A pilot load keeps the log only if it stops with pages or fragments on disk. The log is then part of the saved originals and must not be changed. A complete pilot load needs none.
 
 The scanner can mark a face complete and still send a JPEG that stops short. In a calibration stack, the driver notes the damaged face and reads the rest of the load, as Epson's own driver does. The stack does not stop halfway, and a jam or double feed that is reported after the damaged image appears in the same error. The pass still fails, intact pages stay on disk and nothing is fed again. A pilot load stops at the damaged face. Its finished pairs can only be recovered if nothing was saved after the gap.
 
@@ -98,7 +115,7 @@ Install Xcode Command Line Tools and Homebrew dependencies (`pkgconf`, `jpeg-tur
 
 ```bash
 .venv/bin/python drivers/ff680w/build.py
-.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_card_replies.py tests/test_card_tone.py tests/test_calibration.py tests/test_recover_rows.py
+.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_card_replies.py tests/test_card_report.py tests/test_card_tone.py tests/test_calibration.py tests/test_recover_rows.py
 ```
 
 ## Standalone 600 dpi start-position experiment
@@ -162,13 +179,14 @@ Flat or repeated rows, a wider patch, mixed faces, insufficient leading clearanc
 | [`card-img.h`](card-img.h) | Per-reply duplex side, row metadata and page-end validation |
 | [`card-scan.h`](card-scan.h) | Private scan configuration, confirmed window and duplex data interface |
 | [`card-tone.h`](card-tone.h) | Linear tone and the stock curve and matrix it replaces |
-| [`card-log.h`](card-log.h) | Scanner replies of one pass, without pixels or the serial number |
+| [`card-log.h`](card-log.h) | Scanner replies of a pass or a check, without pixels or the serial number |
+| [`card_report.py`](../../src/card_grading/card_report.py) | Firmware, counters and warnings from the replies of a check |
 | [`recover_rows.py`](recover_rows.py) | Offline repair of pages that an earlier version cut off at the far edge |
 | [`lead-trial.h`](lead-trial.h) | Fixed two-channel adjustment and restoration, compiled only with `--lead-trial` |
 | [`lead_trial.py`](lead_trial.py) | Offline plan and analysis, supervised single-card pass and recovery |
 | [`epson_trial.py`](../../src/card_grading/epson_trial.py) | Validate a saved duplex pair, check the paper-end crossing and stage new derivatives |
 
-Rebuild the normal module after updating the driver. The same filename can hide an older binary lacking the verified pilot entry points. If the requested capability is unavailable, stop and verify the library server’s build. Avoid switching to **Card native** to bypass a failed check. Linear tone and the reply log need a module built from this version. **Check scanner** is a separate live inspection requiring approval and an empty feeder. To uninstall the private module, close the application after all jobs finish and remove `src/card_grading/_epsonds_card_v1.so` from that installation.
+Rebuild the normal module after updating the driver. The same filename can hide an older binary lacking the verified pilot entry points. If the requested capability is unavailable, stop and verify the library server’s build. Avoid switching to **Card native** to bypass a failed check. Linear tone, the reply log and the full scanner check need a module built from this version. **Check scanner** is a separate live inspection requiring approval and an empty feeder. To uninstall the private module, close the application after all jobs finish and remove `src/card_grading/_epsonds_card_v1.so` from that installation.
 
 ## License
 

@@ -416,6 +416,10 @@ def _cmd_inspect(device: str) -> int:
         lib = _normal_card_driver()
         if not hasattr(lib, "sane_epsonds_card_inspect_v1"):
             raise RuntimeError("Rebuild the card driver to enable hardware inspection")
+        replies = None
+        if hasattr(lib, "sane_epsonds_card_listen_v1"):  # An older build still reports features and positions.
+            replies = card_replies.Replies(lib)
+            lib.sane_epsonds_card_listen_v1()
         version, handle = ctypes.c_int(), ctypes.c_void_p()
         rc = lib.sane_init(ctypes.byref(version), None)
         if rc:
@@ -425,7 +429,7 @@ def _cmd_inspect(device: str) -> int:
             if rc:
                 raise RuntimeError(f"Cannot open scanner. {_strstatus(lib, rc)}")
             try:
-                report = card_driver.inspect_device(lib, handle)
+                report = card_driver.inspect_device(lib, handle, replies)
             finally:
                 lib.sane_close(handle)
         finally:

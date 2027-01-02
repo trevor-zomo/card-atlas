@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Included at the top of epsonds-cmd.c. Keep what the scanner answers during
- * a card pass: every 64-byte reply header and the short data of STAT and
- * RESA. Pixels are never copied. INFO, with the serial number, is excluded.
- * Static, because CAN and FIN are only answered while sane_close is freeing
- * the handle. One process holds one scanner. */
+ * a card pass or a full check: every 64-byte reply header and the data of
+ * status, settings and capability replies. Pixels are never copied and the
+ * serial number is blanked. Static, because CAN and FIN are only answered
+ * while sane_close is freeing the handle. One process holds one scanner. */
 static struct {
-	unsigned char data[16384];
+	unsigned char data[65536];
 	int used;
-	SANE_Bool lost;
+	SANE_Bool lost, listen;
 } card_replies;
 
 /* A record is its kind (H header, D data), a two-byte size and the bytes. */
@@ -15,17 +15,34 @@ static void
 card_record(const epsonds_scanner *s, char kind, const void *bytes, unsigned int size)
 {
 	unsigned char *out = card_replies.data + card_replies.used;
-	if (!s->card_mode)
+	SANE_Bool serial = SANE_FALSE;
+	if (!s->card_mode && !card_replies.listen)
 		return;
-	if (size > 4096 || card_replies.used + 3 + size > sizeof(card_replies.data)) {
+	if (card_replies.used + 3 + size > sizeof(card_replies.data)) {
 		card_replies.lost = SANE_TRUE;
 		return;
 	}
 	out[0] = kind;
 	out[1] = size >> 8;
 	out[2] = size & 0xff;
-	memcpy(out + 3, bytes, size);
+	out += 3;
+	memcpy(out, bytes, size);
+	/* Keep the field's name so that the rest of INFO stays readable. */
+	for (unsigned int i = 0; i < size; ++i) {
+		if (out[i] == '#') {
+			serial = size - i >= 4 && !memcmp(out + i, "#S/N", 4);
+			i += serial ? 3 : 0;
+		} else if (serial)
+			out[i] = '*';
+	}
 	card_replies.used += 3 + size;
+}
+
+/* Also keep the replies outside a pass. Call before sane_open for a check. */
+void
+sane_epsonds_card_listen_v1(void)
+{
+	card_replies.listen = SANE_TRUE;
 }
 
 /* Hand over the records since the last call and forget them. No I/O. A final

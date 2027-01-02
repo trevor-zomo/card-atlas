@@ -9,15 +9,15 @@ import time
 from pathlib import Path
 
 FILE = "replies.jsonl"
-ROOM = 16 * 1024 + 3  # The driver's buffer and its note about a reply that did not fit.
+ROOM = 64 * 1024 + 3  # The driver's buffer and its note about a reply that did not fit.
 KEEP = 1000  # Replies kept at each end of an unusually long log.
 
 
 class Replies:
     """Reply headers and active settings, word for word and in order.
 
-    The driver never logs pixels or the reply with the serial number. A driver
-    from before this log has nothing to hand over, and the pass runs as usual.
+    The driver never logs pixels and blanks the serial number. A driver from
+    before this log has nothing to hand over, and the pass runs as usual.
     """
 
     def __init__(self, lib):

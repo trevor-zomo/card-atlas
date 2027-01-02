@@ -704,7 +704,7 @@ class PipelineMixin:
 
         @capture.scanner_session()
         def work(job: Job) -> str:
-            job.say("Reading scanner capabilities and start positions. No card is needed.")
+            job.say("Reading the scanner's features, counters and start positions. No card is needed.")
             report = calibration.inspect_hardware(self.library, self._calibration_device(selected))
             if report["warning"]:
                 job.went_wrong(report["warning"])

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from PIL import Image, ImageStat, JpegImagePlugin
 
-from card_grading import strict_jpeg
+from card_grading import card_report, strict_jpeg
 
 PLUGIN = Path(__file__).with_name("_epsonds_card_v1.so")
 # Low three bits of sane_epsonds_card_flags_v1. OVTN is its own option,
@@ -238,8 +238,11 @@ def _formats(lib, handle) -> dict:
             "double_feed": [name for name, bit in DOUBLE_FEED.items() if flags & bit]}
 
 
-def inspect_device(lib, handle) -> dict:
-    """Read only the selected device. A failed maintenance query leaves scan flags intact."""
+def inspect_device(lib, handle, replies=None) -> dict:
+    """Read only the selected device. A failed maintenance query leaves scan flags intact.
+
+    With the replies kept since the device was opened, the report also covers all they say.
+    """
     features = _formats(lib, handle)
     flags = getattr(lib, "sane_epsonds_card_flags_v1", None)
     if flags is not None:
@@ -261,6 +264,10 @@ def inspect_device(lib, handle) -> dict:
     positions = {key: _position(getattr(data.ranges, key) if data.stage >= 4 else b"",
                                 getattr(data.current, key) if data.stage == 5 else b"")
                  for key, _ in _Positions._fields_}
+    details = {}
+    if replies is not None:
+        replies.collect()
+        details = card_report.read(replies.entries, data.serial.decode("latin-1"))
     return {
         "model": "FF-680W", "backend": "epsonds-card-v1", **features,
         "scanner_id": hashlib.sha256(data.serial).hexdigest()[:16] if data.serial.strip() else None,
@@ -269,7 +276,7 @@ def inspect_device(lib, handle) -> dict:
                              if min(data.size_x, data.size_y) >= 0 else None),
         "speeds": [name for name in SPEEDS if getattr(data, name)],
         "positions": positions, "position_units": "device codes",
-        "warning": problems.get(data.stage, "Maintenance data unavailable.") if rc else "",
+        "warning": problems.get(data.stage, "Maintenance data unavailable.") if rc else "", **details,
     }
 
 

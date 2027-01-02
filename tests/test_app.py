@@ -1994,6 +1994,44 @@ def test_check_button_only_posts_inspection_and_blocks_feeding(js_runtime, serve
     assert inspection["progress"] == "One pass at a time"
 
 
+def test_scanner_check_shows_its_warnings_and_what_changed(js_runtime, server, library, tmp_path, monkeypatch):
+    from card_grading import calibration
+
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
+    card_driver.PLUGIN.touch()
+    device = "epsonds:net:127.0.0.1"
+    older = {"model": "FF-680W", "scanner_id": "unit1", "speeds": [], "overscan": True, "crop_overscan": False,
+             "positions": {key: card_driver._position(b"d-20d030", b"d000") for key in ("front", "back", "origin")},
+             "warning": ""}
+    facts = {"firmware": "AB1.23", "glass": "No dirt reported", "cleaning": "", "paper_protection": None,
+             "life_limits": {"Roller kit": 900}, "replies": {"normal": {}, "maintenance": {}},
+             "counters": {"Duplex scans": 100, "One-sided scans": 0, "Paper jams": 2, "Double feeds": 0,
+                          "Roller kit": 890}}
+    later = {"glass": "Dirt reported", "cleaning": "The scanner sees dirt on its glass.",
+             "counters": facts["counters"] | {"Duplex scans": 110, "Paper jams": 3, "Roller kit": 10,
+                                              "Cleaning warnings": 1}}
+
+    def shown(report):
+        monkeypatch.setattr(capture, "inspect_scanner", lambda _: dict(report))
+        calibration.inspect_hardware(library, device)
+        history = tmp_path / "history.json"
+        history.write_text(json.dumps(call(server + "/api/calibration")[1]))
+        page = _load_page(js_runtime, server, tmp_path, "--inspection", str(history))
+        assert not page["errors"]
+        return " ".join(page["inspection"]["readings"].split())
+
+    text = shown(older)
+    assert "Rebuild the card driver and check the scanner again" in text and "Counter" not in text
+    text = shown(older | facts)
+    assert "Firmware · AB1.23 Glass · No dirt reported Paper protection · Not reported" in text
+    assert "Counter Total Duplex scans 100 Paper jams 2 Double feeds 0 Roller kit 890 of 900" in text
+    assert "Change" not in text and "Rebuild" not in text and "Front start 0 -20 to 30" in text
+    text = shown(older | facts | later)
+    assert "Glass · Dirt reported" in text and "The scanner sees dirt on its glass." in text
+    assert ("Counter Total Change Duplex scans 110 +10 Paper jams 3 +1 Double feeds 0 0 Roller kit 10 of 900 Reset "
+            "Cleaning warnings 1 — Change since the check on") in text
+
+
 def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(
         js_runtime, server, library, tmp_path, monkeypatch):
     from card_grading import calibration

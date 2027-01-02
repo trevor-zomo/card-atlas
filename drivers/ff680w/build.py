@@ -59,7 +59,8 @@ def build(work: Path, archive: Path | None, *, lead_trial: bool = False) -> None
                  "sane_epsonds_card_flags_v1", "sane_epsonds_card_prepare_v2", "sane_epsonds_card_window_v1",
                  "sane_epsonds_card_formats_v1", "sane_epsonds_card_options_v1", "sane_epsonds_card_read_v2",
                  "sane_epsonds_card_pilot_v1", "sane_epsonds_card_applied_v1",
-                 "sane_epsonds_card_replies_v1", "sane_epsonds_card_tone_v1", "sane_epsonds_card_look_v1"):
+                 "sane_epsonds_card_replies_v1", "sane_epsonds_card_listen_v1",
+                 "sane_epsonds_card_tone_v1", "sane_epsonds_card_look_v1"):
         getattr(plugin, name)
     # Publish only after the patch, build, dynamic dependencies and ABI have all checked out.
     if hasattr(plugin, "sane_epsonds_trial_move_v1"):

@@ -61,9 +61,9 @@ def _frames(raw, pairs, quality=90):
 def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False, speed=b"",
               maintenance=True, limits=b"", current=b"", pairs=1, ack=b"#parOK  ", readback=None,
               readback_header=b"", frames=None, idle=b"", quality=90, status=b"", transfer=b"",
-              positions=None, serial=b"TESTONLY", area_width=b"d850", tone=None):
+              positions=None, serial=b"TESTONLY", area_width=b"d850", tone=None, life=b"", status_code=b"STAT"):
     info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREA" + area_width + b"i0001550#ADFPREF"
-            b"#ADFOVSNd010d020#S/Nh008" + serial + b"#PRDh007" + model + b"#---")
+            b"#ADFOVSNd010d020#VERh006AB1.23#S/Nh008" + serial + b"#PRDh007" + model + b"#---")
     capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + speed + (b"#ADFOVSN" if overscan else b"")
             + b"#COLLISTC024#FMTLIST" + (b"RAW " if raw else b"JPG ") + b"#RSMLISTd300d600#---")
     images = _frames(raw, pairs, quality) if frames is None else iter(frames)
@@ -119,7 +119,7 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
                 # Curves and the color matrix are binary and can contain any byte.
                 curves = request[area:]
             if checking:
-                pending = {b"INFO": b"#---", b"CAPA": limits + b"#---",
+                pending = {b"INFO": life + b"#---", b"CAPA": limits + b"#---",
                            b"RESA": current + b"#---", b"FIN ": b""}[cmd]
             elif cmd == b"INFO":
                 pending = info
@@ -135,7 +135,7 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
             elif request == RESULT:
                 pending = idle
             elif cmd == b"STAT":
-                pending = status
+                cmd, pending = status_code, status
             elif cmd == b"TRDT":
                 tokens = transfer
             if cmd == b"IMG ":
@@ -191,7 +191,7 @@ def test_inspection_only_reads_the_selected_device(loopback):
     run, commands = loopback
     report = run(speed=b"#ADFFAST", limits=b"#ADFTOPFi-000100i0000200#ADFTOPBd-20d010#ADFORGMd000d250",
                  current=b"#ADFTOPFi-000005#ADFTOPBd000#ADFORGMd020")
-    assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000", b"\x1cZ",
+    assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"STATx0000000", b"FIN x0000000", b"\x1cZ",
                         b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000"]
     assert report["duplex"] and report["overscan"] and report["auto_prefeed"]
     assert report["crop_overscan"] is False and report["paper_end"] is False
@@ -209,7 +209,38 @@ def test_denied_inspection_does_not_retry_or_write(loopback):
     report = run(maintenance=False, overscan=False)
     assert report["warning"] and not report["overscan"]
     assert all(p["current"] is None and p["range"] is None for p in report["positions"].values())
-    assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000", b"\x1cZ"]
+    assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"STATx0000000", b"FIN x0000000", b"\x1cZ"]
+    assert report["firmware"] == "AB1.23" and report["counters"] == {}
+
+
+def test_full_check_keeps_every_reply_except_the_serial_number(loopback):
+    run, _ = loopback
+    # Longer than any reply seen so far. A gamma table in the active settings can hold any byte.
+    flags = CAPTURE_FLAGS + b"#XYZLIST" + b"ABCD" * 5000
+    report = run(speed=flags, idle=b"#GMTREDh100" + bytes(range(256)) + IDLE, status=b"#ERRADF PE  #GLSDIRT#---",
+                 life=b"#ADFRKITi0200000#S/Nh008TESTONLY", limits=POSITION_LIMITS + b"#ADFJAM RANGd000i0999999",
+                 current=POSITION_VALUES % (0, 0) + b"#ADFDCNTx00004d2#ADFJAM x0000003#ADFDFUSx0000001"
+                 b"#ADFRKITx0000320#ADFPRTFLOW #GLSNORM")
+    assert report["firmware"] == "AB1.23" and report["glass"] == "Dirt reported" and "Clean it" in report["cleaning"]
+    assert report["counters"] == {"Duplex scans": 1234, "Paper jams": 3, "Double feeds": 1,
+                                  "Roller kit": 800}
+    assert report["life_limits"] == {"Roller kit": 200000} and report["paper_protection"] == "Low"
+    assert not report["warning"] and report["positions"]["front"]["status"] == "reported"  # An open feeder is no fault.
+    normal, maintenance = report["replies"]["normal"], report["replies"]["maintenance"]
+    assert flags.decode() in normal["CAPA"] and IDLE.decode() in normal["RESA"]
+    assert bytes(range(256)).decode("latin-1") in normal["RESA"]
+    assert "#ADFJAM RANGd000i0999999" in maintenance["CAPA"]
+    # Only the characters of the number are blanked, in both places that report it.
+    assert "#S/N************#PRDh007FF-680W" in normal["INFO"] and "#S/N************#---" in maintenance["INFO"]
+    assert "TESTONLY" not in json.dumps(report) and "missing" not in report["replies"]
+
+
+@pytest.mark.parametrize("code", [b"UNKN", b"INVD"])
+def test_refused_status_request_leaves_the_rest_of_a_check(loopback, code):
+    run, _ = loopback
+    report = run(status_code=code, limits=POSITION_LIMITS, current=POSITION_VALUES % (0, 0) + b"#ADFJAM x0000003")
+    assert not report["warning"] and report["positions"]["front"]["status"] == "reported"
+    assert report["counters"] == {"Paper jams": 3} and report["glass"] is None
 
 
 def test_maintenance_error_records_do_not_hide_positions(loopback):

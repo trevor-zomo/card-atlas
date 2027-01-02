@@ -75,6 +75,27 @@ function nextCalibrationSlot() {
     calSupports(calProfile(key.split("/")[0]).card_mode)) || "";
 }
 
+const calTable = (ariaLabel, heads, rows) => h("table", { ariaLabel },
+  h("thead", {}, h("tr", {}, ...heads.map(text => h("th", { scope: "col" }, text)))),
+  h("tbody", {}, ...rows.map(([name, ...cells]) =>
+    h("tr", {}, h("th", { scope: "row" }, name), ...cells.map(cell => h("td", {}, cell))))));
+
+// Totals over the scanner's life. A part's count starts again when someone resets it after a replacement.
+function calCounters({ latest, previous }) {
+  const change = (now, before) => before == null ? "—" : now < before ? "Reset" :
+    (now > before ? "+" : "") + (now - before).toLocaleString();
+  const shown = Object.entries(latest.counters || {})
+    .filter(([name, now]) => now || ["Paper jams", "Double feeds"].includes(name));
+  if (!shown.length) return [];
+  const rows = shown.map(([name, now]) => {
+    const limit = latest.life_limits[name];
+    const total = now.toLocaleString() + (limit ? " of " + limit.toLocaleString() : "");
+    return previous ? [name, total, change(now, previous.counters[name])] : [name, total];
+  });
+  return [calTable("Scanner counters", ["Counter", "Total"].concat(previous ? "Change" : []), rows),
+    previous && h("p", { className: "hint" }, "Change since the check on " + calDate(previous.checked_at) + ".")];
+}
+
 function renderScannerCheck() {
   const data = calibrationData, device = $("cal-device").value;
   const saved = Object.values(data.inspections);
@@ -100,19 +121,22 @@ function renderScannerCheck() {
   }
   if (latest.overscan && latest.overscan_size_mm) box.append(h("p", {},
     "Nominal overscan · " + latest.overscan_size_mm.join(" × ") + " mm"));
-  if (latest.crop_overscan == null && data.card_driver) box.append(h("p", { className: "hint" },
-    "Check the scanner again with the updated driver to look for more overscan options."));
+  if (latest.replies) {
+    box.append(h("p", {}, "Firmware · " + (latest.firmware || "Not reported"), h("br"),
+      "Glass · " + (latest.glass || "Not reported"), h("br"),
+      "Paper protection · " + (latest.paper_protection || "Not reported")));
+    if (latest.cleaning) box.append(h("div", { className: "notice warn" }, latest.cleaning));
+  }
+  if (!latest.replies && data.card_driver) box.append(h("p", { className: "hint" },
+    "Rebuild the card driver and check the scanner again to see its firmware, counters and every overscan option."));
   else if (!latest.overscan && !latest.crop_overscan) box.append(h("p", {}, "The scanner did not advertise overscan."));
   if (latest.warning) box.append(h("div", { className: "notice warn" }, latest.warning));
-  const body = h("tbody");
-  for (const [key, label] of [["front", "Front start"], ["back", "Back start"], ["origin", "Origin"]]) {
+  box.append(...calCounters(check).filter(Boolean));
+  const positions = [["front", "Front start"], ["back", "Back start"], ["origin", "Origin"]].map(([key, label]) => {
     const pos = latest.positions[key];
-    const value = pos.status === "invalid" ? "Invalid" : pos.current ?? "—";
-    body.append(h("tr", {}, h("th", { scope: "row" }, label), h("td", {}, value),
-      h("td", {}, pos.range ? pos.range.join(" to ") : "—")));
-  }
-  box.append(h("table", { ariaLabel: "Scanner position codes" }, h("thead", {}, h("tr", {},
-    ...["Position", "Reading", "Range"].map(t => h("th", { scope: "col" }, t)))), body),
+    return [label, pos.status === "invalid" ? "Invalid" : pos.current ?? "—", pos.range ? pos.range.join(" to ") : "—"];
+  });
+  box.append(calTable("Scanner position codes", ["Position", "Reading", "Range"], positions),
     h("p", { className: "hint" }, "Positions are scanner codes. A dash means unavailable. The physical trigger time is unknown."));
   if (baseline && baseline.id !== latest.id) box.append(h("p", { className: "hint" },
     "First complete check · " + calDate(baseline.checked_at) + " · Front " + baseline.positions.front.current +

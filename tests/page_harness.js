@@ -141,6 +141,8 @@ process.on("unhandledRejection", error => errors.push("unhandled: " + (error && 
 
 const shown = () => views.filter(view => !view.hidden).map(view => view.id.replace("view-", ""));
 const words = node => typeof node === "object" ? node.children.map(words).join(" ") : String(node);
+const content = node => typeof node === "object" ?
+  [node.textContent, ...node.children.map(content)].join(" ") : String(node);
 // The VM has no decoder. Deliver the exact browser events, including missing
 // files, and exercise the same controls with real images in browser_changes.js.
 function finishComparison(host, failed = -1) {
@@ -3945,7 +3947,6 @@ function checkGuideTitles(run) {
     dialog.close = () => { dialog.open = false; };
     const result = report.center = {}, ordinaryFetch = page.fetch;
     const card = state.cards[0], cardID = card.card_id;
-    const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
     page.fetch = async (url, options) => {
       if (url.endsWith("/boundary?side=front")) {
         result.measurements = (result.measurements ?? 0) + 1;
@@ -4365,7 +4366,8 @@ function checkGuideTitles(run) {
     await button.onclick();
     await button.onclick();
     report.inspection = { offline, choices, posts, blocked: getElementById("cal-start").disabled,
-      progress: getElementById("cal-progress").textContent, choice: getElementById("cal-choice").textContent };
+      progress: getElementById("cal-progress").textContent, choice: getElementById("cal-choice").textContent,
+      readings: content(getElementById("cal-readings")) };
   }
   if (flags.includes("--borders") && !errors.length) {
     const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--borders") + 1], "utf8"));
@@ -4388,7 +4390,6 @@ function checkGuideTitles(run) {
     const select = label => getElementById("cal-grid").children.find(b =>
       b.tagName === "BUTTON" && b.ariaLabel.startsWith("300 dpi · " + label + ", edge A"));
     const first = picker.value, check = data.inspections[first].latest;
-    const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
     const result = report.borders = { posts, summary: content(getElementById("cal-report")),
       firstEnd: !!select("Overscan + paper end"), firstBorder: !!select("Extra border") };
     const quality = getElementById("cal-quality"), dfd = getElementById("cal-double-feed");
@@ -4442,7 +4443,6 @@ function checkGuideTitles(run) {
     await discoverFixture([{ device: data.sessions[0].device, preferred: true, label: "Pretend Epson" }]);
     await vm.runInContext('showTab("scan"); chooseSource("feeder"); $("calibration").open = true; loadCalibration()', page);
     const tone = getElementById("cal-tone");
-    const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
     const view = run => {
       page.tonePass = run.id;
       vm.runInContext("calShown = tonePass; renderCalibration()", page);

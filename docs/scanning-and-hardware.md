@@ -128,9 +128,11 @@ The pilot needs a current server, a selected compatible Epson, the rebuilt norma
 
 ### Inspecting Hardware Settings Without Feeding
 
-Review saved hardware readings under `<library>/calibration/hardware/` first. **Download readings** includes the latest check and, where available, the earliest complete baseline for the same scanner. Signed device codes include genuine zeros. A dash means unavailable. Nominal overscan is independent of the actual visible gap.
+Review saved hardware readings under `<library>/calibration/hardware/` first. Each check is a JSON file with [every option the scanner lists](../drivers/ff680w/README.md#what-a-scanner-check-saves). **Download readings** includes the latest check, the counters of the check before it and, where available, the earliest complete baseline for the same scanner. Signed device codes include genuine zeros. A dash means unavailable. Nominal overscan is independent of the actual visible gap.
 
-**Refresh** contacts devices. **Check scanner** is a live, read-only hardware query that can include maintenance readings of front and back start positions, origin and ranges. It requires separate permission and an empty feeder. The device may decline a query. A previous test grants no permission to inspect or adjust the scanner, change firmware, reconnect Wi-Fi or run maintenance.
+**Refresh** contacts devices. **Check scanner** is a live, read-only hardware query that can include the firmware version, the counters and maintenance readings of front and back start positions, origin and ranges. It requires separate permission and an empty feeder. The device may decline a query. A previous test grants no permission to inspect or adjust the scanner, change firmware, reconnect Wi-Fi or run maintenance.
+
+The counters include scans, paper jams, double feeds and roller use. From the second check on, **Change** shows what was added since the check before. Clean the glass if the scanner reports dirt on it. Dirt can leave bright lines in a scan and cut off the far edge of a page.
 
 ### Testing one card
 
@@ -170,7 +172,7 @@ Building the normal local module requires Xcode Command Line Tools plus Homebrew
 
 ```bash
 .venv/bin/python drivers/ff680w/build.py
-.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_card_replies.py tests/test_card_tone.py tests/test_calibration.py
+.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_card_replies.py tests/test_card_report.py tests/test_card_tone.py tests/test_calibration.py tests/test_recover_rows.py
 ```
 
 - [`drivers/ff680w/build.py`](../drivers/ff680w/build.py) downloads and SHA-256 verifies the SANE 1.4.0 source tarball, applies the [private driver patch and headers](../drivers/ff680w/README.md) to the GPL-2.0-only `epsonds` backend, and compiles only the local binary `src/card_grading/_epsonds_card_v1.so`.

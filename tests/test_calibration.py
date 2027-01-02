@@ -406,7 +406,8 @@ def test_hardware_history_keeps_original_positions_by_device_identity(tmp_path, 
     assert calibration.history(tmp_path)["inspections"][DEVICE]["baseline"] is None
     original = calibration.inspect_hardware(tmp_path, DEVICE)
     latest = calibration.inspect_hardware(tmp_path, network)
-    assert calibration.history(tmp_path)["inspections"][network] == {"baseline": original, "latest": latest}
+    assert calibration.history(tmp_path)["inspections"][network] == {
+        "baseline": original, "latest": latest, "previous": None}
     replacement = calibration.inspect_hardware(tmp_path, DEVICE)
     assert calibration.history(tmp_path)["inspections"][DEVICE]["baseline"] == replacement
     calibration.inspect_hardware(tmp_path, network)
@@ -418,6 +419,26 @@ def test_hardware_history_keeps_original_positions_by_device_identity(tmp_path, 
     assert data["inspections"][network]["baseline"] is None and not data["runs"] and not data["sessions"]
     assert json.loads((folder / (original["id"] + ".json")).read_text()) == original
     assert not (tmp_path / "cards.csv").exists()
+
+
+def test_counters_are_compared_with_the_last_check_of_the_same_scanner(tmp_path, monkeypatch):
+    network = "epsonds:net:127.0.0.1"
+    monkeypatch.setattr(capture, "inspect_scanner", lambda device: next(replies))
+    replies = iter([_check(), _check() | {"counters": {"Paper jams": 2}},
+                    _check() | {"counters": {}},  # The scanner declined maintenance this time.
+                    _check("other") | {"counters": {"Paper jams": 40}},
+                    _check(None) | {"counters": {"Paper jams": 50}},
+                    _check() | {"counters": {"Paper jams": 3}}])
+
+    def check(device):
+        report = calibration.inspect_hardware(tmp_path, device)
+        return report, calibration.history(tmp_path)["inspections"][device]["previous"]
+
+    assert check(DEVICE)[1] is None
+    first, previous = check(DEVICE)
+    assert previous is None
+    assert [check(device)[1] for device in (DEVICE, DEVICE, network)] == [None] * 3
+    assert check(network)[1] == {"checked_at": first["checked_at"], "counters": {"Paper jams": 2}}
 
 
 def test_calibration_speeds_require_matching_check_and_separate_results(tmp_path, monkeypatch):

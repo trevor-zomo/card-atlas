@@ -482,7 +482,7 @@ def inspect_hardware(library: Path, device: str) -> dict:
 
 
 def _inspections(library: Path) -> dict:
-    """The last check per connection and first complete start readings per physical scanner."""
+    """The last check per connection, and what the same physical scanner reported before it."""
     folder = _root(library) / "hardware"
     reports = []
     if folder.is_symlink():
@@ -501,14 +501,19 @@ def _inspections(library: Path) -> dict:
                 reports.append(r)
         except (OSError, ValueError, TypeError, KeyError):
             continue
-    latest, baseline = {}, {}
+    latest, baseline, counted, previous = {}, {}, {}, {}
     for report in sorted(reports, key=lambda r: r["checked_at"]):
         latest[report["device"]] = report
         # An address can be reused. Link separate reads only by the serial digest.
-        if report["scanner_id"] and all(report["positions"][s].get("status") == "reported" for s in ("front", "back")):
-            baseline.setdefault(report["scanner_id"], report)
+        unit = report["scanner_id"]
+        if unit and all(report["positions"][s].get("status") == "reported" for s in ("front", "back")):
+            baseline.setdefault(unit, report)
+        if unit and report.get("counters"):
+            previous[report["id"]] = counted.get(unit)
+            counted[unit] = {key: report[key] for key in ("checked_at", "counters")}
     return {device: {"latest": {**r, "card_modes": card_driver.supported_modes(r)},
-                     "baseline": baseline.get(r["scanner_id"])} for device, r in latest.items()}
+                     "baseline": baseline.get(r["scanner_id"]), "previous": previous.get(r["id"])}
+            for device, r in latest.items()}
 
 
 def artifact(library: Path, session: str, run: str, name: str) -> Path | None:
