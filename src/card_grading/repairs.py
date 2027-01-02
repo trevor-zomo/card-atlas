@@ -841,8 +841,8 @@ def _refresh(library, row, proposal, issues):
         row.update(dict.fromkeys([*identify.IDENTITY_COLUMNS, identify.ALERT_COLUMN], ""))
         if row.get("price_product") != prices.BY_HAND:
             prices.forget_prices(row)
-    row.update(dict.fromkeys(["read_front", "read_back", "read_warning", "read_number", "read_source", "read_size"],
-                             ""))
+    row.update(dict.fromkeys(["read_front", "read_back", "read_warning", "read_number", "read_source", "read_size",
+                              "read_listed"], ""))
     if row.get("read_media_sha256"):
         row["read_media_sha256"] = ""
     grader.clear_grade_from_row(row)
