@@ -565,10 +565,11 @@ def test_saved_second_look_checks_the_original_target_before_adding(tmp_path, mo
     def feed(folder, *args, **kwargs):
         copy = next(stack)
         for i, path in enumerate(pages(folder)):
-            with Image.open(path) as page:
-                art = Image.frombytes("RGB", (14, 18), random.Random(10 * copy + i).randbytes(14 * 18 * 3))
-                page.paste(art.resize((550, 820), Image.Resampling.NEAREST), (100, 110))
-                page.save(path, dpi=(300, 300))
+            with Image.open(path) as saved:
+                page = saved.copy()   # Pillow 13.1 reads the tags of an open TIFF late: never save over it
+            art = Image.frombytes("RGB", (14, 18), random.Random(10 * copy + i).randbytes(14 * 18 * 3))
+            page.paste(art.resize((550, 820), Image.Resampling.NEAREST), (100, 110))
+            page.save(path, dpi=(300, 300))
         return sorted(folder.glob("*.tif"))
 
     def stop(*args):
