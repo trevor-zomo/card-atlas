@@ -878,7 +878,7 @@ def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: b
                                                 or raw.quantization != card_driver._jpeg_tables(100)))):
                 raise CaptureError(f"{page.name} disagrees with the Epson image, DPI or transfer receipt.")
             if pilot or (window and detail):
-                strict_jpeg.verify(data, raw.size, required=pilot)
+                strict_jpeg.verify(data, raw.size, required=pilot, rows=saved.height)
             if ImageChops.difference(raw.crop((0, 0, *saved.size)), saved).getbbox() is not None:
                 raise CaptureError(f"{page.name} is not the original JPEG's decoded first rows. Check the pairing.")
             # A pilot never uses a start-position trial or a repaired TIFF. Check this

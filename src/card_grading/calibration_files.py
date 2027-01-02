@@ -186,7 +186,7 @@ def _jpeg_issue(page: Path, jpeg: Path, stamps: tuple, receipt: str, dpi: int, w
         if trial:
             return ""  # Never ranked. Compact repairs have their own two-TIFF check.
         try:
-            strict_jpeg.verify(data, raw.size, required=True)
+            strict_jpeg.verify(data, raw.size, required=True, rows=saved.height)
         except RuntimeError as error:
             return f"{jpeg.name} is for inspection only. {error}"
         if end < saved.height and (saved.size != window[2:] or saved.size != raw.size

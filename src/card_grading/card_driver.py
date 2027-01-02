@@ -540,7 +540,7 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
             if (image.mode != "RGB" or not width <= image.width <= min(MAX_EDGE, width + JPEG_BLOCK_SLACK)
                     or not height <= image.height <= MAX_EDGE):
                 raise RuntimeError("FF-680W JPEG and page-end dimensions disagree")
-            strict_jpeg.verify(data, image.size, required=pilot)
+            whole = strict_jpeg.verify(data, image.size, required=pilot, rows=height)
             if measurements is not None:
                 measurements["jpeg_lines"] = image.height
                 # JPEG has no quality field. Record exact table matches only, never
@@ -549,7 +549,9 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
                     (q for q in (90, 100) if image.quantization == _jpeg_tables(q)), None)
                 measurements["jpeg_sampling"] = {0: "4:4:4", 1: "4:2:2", 2: "4:2:0"}.get(
                     JpegImagePlugin.get_sampling(image))
-            if image.size == paper_window and image.width == width and _backing_after_end(image, height):
+            # A decoder fills rows that were never sent with even grey. They are not backing.
+            if (whole and image.size == paper_window and image.width == width
+                    and _backing_after_end(image, height)):
                 height = image.height
             return image.crop((0, 0, width, height))
     except (OSError, Image.DecompressionBombError) as error:
