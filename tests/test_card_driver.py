@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops
 
 from card_grading import capture, card_driver, sane_client, scanner_evidence
 
@@ -469,7 +469,14 @@ def test_border_modes_read_back_the_window_before_one_feed(loopback, tmp_path, m
     assert len(pages) == 2 and [p["received_lines"] for p in report["pages"]] == [782, 775]
 
 
-def _paper_end_jpeg(width, rows, end, tail="backing"):
+def _shade(page, left, top, right, rows):
+    """A card's shadow on the backing. It is darkest along the card and still visible in its last row."""
+    fade = Image.linear_gradient("L").transpose(Image.Transpose.FLIP_TOP_BOTTOM).resize((right - left, rows))
+    fade = Image.merge("RGB", [fade.point(lambda level: 45 + level // 3)] * 3)
+    page.paste(ImageChops.subtract(page.crop((left, top, right, top + rows)), fade), (left, top))
+
+
+def _paper_end_jpeg(width, rows, end, tail="backing", *, shadow=0, quality=100):
     """The FF-680W can encode the full requested window while reporting an earlier paper end."""
     page = Image.new("RGB", (width, rows), (198, 207, 215))
     noise = random.Random(17).randbytes(width * (rows - end + 16))
@@ -483,8 +490,10 @@ def _paper_end_jpeg(width, rows, end, tail="backing"):
         page.paste((172, 181, 193), (0, 0, width // 50, end - 16))
     elif tail != "backing":
         page.paste(tail, (0, end, width, rows))
+    if shadow:
+        _shade(page, width // 4, end, width * 3 // 4, shadow)
     stream = io.BytesIO()
-    page.save(stream, format="JPEG", quality=100, subsampling=1)
+    page.save(stream, format="JPEG", quality=quality, subsampling=1)
     return stream.getvalue()
 
 
@@ -494,8 +503,8 @@ def test_only_verified_paper_end_preserves_extra_backing_per_face(loopback, tmp_
     run, commands = loopback
     width, rows = round(110 * dpi / 25.4) & ~7, round(100 * dpi / 25.4)
     frames, originals = [], []
-    for face, tail in [(b"A", "backing"), (b"B", "white")]:
-        data = _paper_end_jpeg(width, rows, end, tail)
+    for face, tail in [(b"A", "backing"), (b"B", "white")]:  # The front also has a shadow past the marker.
+        data = _paper_end_jpeg(width, rows, end, tail, shadow=20 if tail == "backing" else 0)
         originals.append(data)
         for offset in range(0, len(data), 65536):
             piece = data[offset:offset + 65536]
@@ -507,6 +516,7 @@ def test_only_verified_paper_end_preserves_extra_backing_per_face(loopback, tmp_
     assert [p["jpeg_lines"] for p in pages] == [rows, rows]
     assert [p["expected_lines"] for p in pages] == [end, end]
     assert [p["received_lines"] for p in pages] == [rows if mode == "overscan-end" else end, end]
+    assert [p.get("backing_checked_from") for p in pages] == [end + 20 if mode == "overscan-end" else None, None]
     for path, original, p in zip(paths, originals, pages, strict=True):
         assert path.with_suffix(".jpg").read_bytes() == original
         with Image.open(path) as saved, Image.open(io.BytesIO(original)) as source:
@@ -514,10 +524,48 @@ def test_only_verified_paper_end_preserves_extra_backing_per_face(loopback, tmp_
             assert saved.tobytes() == source.crop((0, 0, width, saved.height)).tobytes()
 
 
+@pytest.mark.parametrize("shadow", [0, 20])
 @pytest.mark.parametrize("tail", ["white", (198, 207, 215), "repeat", "sheet", "rails"])
-def test_uncertain_jpeg_tail_keeps_the_reported_end(tail):
-    data = _paper_end_jpeg(512, 480, 416, tail)
+def test_uncertain_jpeg_tail_keeps_the_reported_end(tail, shadow):
+    data = _paper_end_jpeg(512, 480, 416, tail, shadow=shadow)
     assert card_driver._decode(data, 512, 416, True, 0, paper_window=(512, 480)).height == 416
+
+
+@pytest.mark.parametrize("quality", [100, 90])
+@pytest.mark.parametrize("shadow,kept", [(1, True), (62, True), (108, True), (109, False)])
+def test_shadow_past_the_paper_end_needs_as_much_clean_backing_behind_it(shadow, kept, quality):
+    data = _paper_end_jpeg(2592, 2362, 2146, shadow=shadow, quality=quality)
+    details = {}
+    image = card_driver._decode(data, 2592, 2146, True, 0, measurements=details, paper_window=(2592, 2362))
+    assert image.height == (2362 if kept else 2146)
+    assert details.get("backing_checked_from") == (2146 + shadow if kept else None)
+    assert "card_crosses_paper_end" not in details
+    with Image.open(io.BytesIO(data)) as original:
+        assert image.tobytes() == original.crop((0, 0, *image.size)).tobytes()
+
+
+@pytest.mark.parametrize("mark,kept", [
+    (((40, 40, 45), (1500, 2154, 1540, 2156)), True),  # a hair just past the marker
+    (((40, 40, 45), (1500, 2300, 1540, 2302)), False),  # the same hair close to the end
+    (((252, 252, 250), (1500, 2154, 1503, 2157)), False),  # Bright marks can be the start of fill or paper.
+    (((198, 207, 215), (0, 2200, 2592, 2362)), False),  # fill that only starts behind the shadow
+    (((245, 245, 238), (546, 2230, 2046, 2362)), False),  # the next card, with a light or a dark border
+    (((40, 45, 60), (546, 2230, 2046, 2362)), False),
+])
+def test_only_dark_marks_near_the_marker_are_kept(mark, kept):
+    with Image.open(io.BytesIO(_paper_end_jpeg(2592, 2362, 2146, shadow=30))) as page:
+        page.paste(*mark)
+        assert card_driver.clear_from(page, 2146) == (2176 if kept else None)
+        assert not card_driver._backing_after_end(page, 2146)
+
+
+@pytest.mark.parametrize("levels,real", [(3, True), (2, False)])
+def test_smooth_backing_at_the_usual_jpeg_quality_is_not_called_fill(levels, real):
+    with Image.open(io.BytesIO(_paper_end_jpeg(2592, 2362, 2146))) as page:
+        square = Image.new("L", (12, 12), 205)
+        square.paste(205 + levels, (4, 4, 8, 8))
+        page.paste(square.convert("RGB"), (320, 2240))
+        assert card_driver.clear_from(page, 2146) == (2146 if real else None)
 
 
 def test_extra_rows_require_an_exact_window_and_more_than_block_rounding():
@@ -1035,8 +1083,8 @@ def test_pilot_full_resolution_prefix_and_archive(loopback, tmp_path):
     folder = tmp_path / "transfer"
     folder.mkdir()
     frames = []
-    for face, tail in ((b"A", "backing"), (b"B", "white")):
-        data = _paper_end_jpeg(2592, 2362, 2146, tail)
+    for face, tail, shadow in ((b"A", "backing", 62), (b"B", "white", 0)):
+        data = _paper_end_jpeg(2592, 2362, 2146, tail, shadow=shadow)
         for offset in range(0, len(data), 65536):
             piece = data[offset:offset + 65536]
             marker = b"#peni0002592i0002146" if offset + len(piece) == len(data) else b""
@@ -1045,6 +1093,8 @@ def test_pilot_full_resolution_prefix_and_archive(loopback, tmp_path):
     assert commands.count(b"TRDTx0000000") == 1
     transfer = scanner_evidence.archive(folder, tmp_path / "catalogue", {"dpi": 600, "pilot_cards": 1})
     assert transfer.private and transfer.verified_transfer and transfer.dpi == 600
+    receipts = json.loads((folder / "sane.json").read_text())["pages"]
+    assert [p.get("backing_checked_from") for p in receipts] == [2208, None]
     for path, height in zip(transfer.pages, (2362, 2146), strict=True):
         with Image.open(path) as page, Image.open(path.with_suffix(".jpg")) as raw:
             assert page.size == (2592, height) and raw.size == (2592, 2362)
@@ -1079,10 +1129,11 @@ def test_invalid_pilot_never_looks_for_a_feeder(tmp_path, monkeypatch, options):
         capture.scan_pages(tmp_path, **(params | options))
 
 
+@pytest.mark.parametrize("shadow", [0, 62])
 @pytest.mark.parametrize("tail", ["repeat", "flat_patch", "mirror_patch", "backing"])
-def test_obscured_parts_of_a_full_size_captured_tail_are_a_veto_only(tail):
+def test_obscured_parts_of_a_full_size_captured_tail_are_a_veto_only(tail, shadow):
     width, height, end = 2592, 2362, 2146
-    encoded = _paper_end_jpeg(width, height, end, "repeat" if tail == "repeat" else "backing")
+    encoded = _paper_end_jpeg(width, height, end, "repeat" if tail == "repeat" else "backing", shadow=shadow)
     with Image.open(io.BytesIO(encoded)) as frame:
         if tail == "flat_patch":
             frame.paste((205, 205, 205), (320, end + 25, 332, end + 37))

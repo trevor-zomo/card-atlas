@@ -25,6 +25,21 @@ The driver rechecks the live `CAPA` flags on every open. It requires a positive 
 
 With **Overscan + paper end**, the FF-680W can return the full requested JPEG with textured backing beyond the paper-end marker. A 600 dpi test returned 2,362 rows and marked the end at 2,146. CardAtlas keeps the extra rows only when the JPEG exactly matches the confirmed window and the extra strip passes independent backing checks against both sides of that face. Block rounding, repeated rows, white filler and ambiguous content leave the TIFF at the reported end. No rows are synthesized. The leading edge and corner checks still apply.
 
+The shadow behind a card's far edge, a hair or dust can reach past the marker. Those rows are kept if they are only darker than the backing and at least the second half of the extra rows is clean. `backing_checked_from` in `sane.json` then holds the first clean row. The longest saved shadow reached 62 of 205 extra rows. A bright line from dirt on the glass runs through all of them and still leaves the TIFF at the marker. Clean the glass in that case.
+
+### Repair passes from an earlier version
+
+Earlier versions cut the last 9 mm off a page when a shadow or a hair crossed the marker. This happened to 6 of 39 saved pages. The original JPEG still has every row, so they can be repaired without the scanner. The first command only lists them.
+
+```bash
+.venv/bin/python drivers/ff680w/recover_rows.py --library "$HOME/Pictures/Card Grading Tests"
+.venv/bin/python drivers/ff680w/recover_rows.py --library "$HOME/Pictures/Card Grading Tests" --write
+```
+
+A repaired pass is measured again and keeps its short TIFF, `sane.json` and `report.json` as `*.original`. The calibration page checks the short TIFF and the old `sane.json` each time it opens the pass. An earlier-start trial goes through `analyse` instead, described below. If a file does not match its JPEG or the new measurements do not confirm the pass, it stays as it was.
+
+Newer passes carry checksums of their files (`evidence` in `report.json`) and are never rewritten. Scan those cards again instead.
+
 ### Image detail and double feeds
 
 The two controls are independent. Existing passes retain the original JPEG 90 or native RGB path. A detail pass requires JPEG 100 in the current device's advertised range. The idle `RESA` can say RAW on a unit whose `CAPA` lists only JPEG. CardAtlas uses the advertised formats, keeps the original transfer and records the actual JPEG chroma sampling and exact matches to reference quality 90 or 100 quantization tables. A missing match means unknown. Quality 100 still uses JPEG.
@@ -83,7 +98,7 @@ Install Xcode Command Line Tools and Homebrew dependencies (`pkgconf`, `jpeg-tur
 
 ```bash
 .venv/bin/python drivers/ff680w/build.py
-.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_card_replies.py tests/test_card_tone.py tests/test_calibration.py
+.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_card_replies.py tests/test_card_tone.py tests/test_calibration.py tests/test_recover_rows.py
 ```
 
 ## Standalone 600 dpi start-position experiment
@@ -120,7 +135,7 @@ After verified restoration, review a private copy of the run offline. Set `run_i
 
 On the tested card, the −50 pass left **16 leading rows on the front and 37 on the back**, up from 0 and 5 at zero. All eight corners were visible after rechecking the back. The front had only four rows to spare. At 600 dpi a 2½-inch card tilted by 1° can put one corner about 13 rows closer to the start than the midpoint of that edge. Check both tips on each new capture.
 
-The back transfer contained 2,362 rows. Epson still reported paper end at row 2,146, partway through the card. For this −50 trial only, the analyser checks for one standard card continuing across that marker and ending within the next 30 rows. The rest of the window must match the textured backing on both sides. The TIFF can then use the complete original JPEG. The receipt keeps the marker in `expected_lines`, the initial TIFF height in `initial_lines` and the updated height in `received_lines`. The original JPEGs are never overwritten. The regular driver's paper-end checks stay in place.
+The back transfer contained 2,362 rows. Epson still reported paper end at row 2,146, partway through the card. For this −50 trial only, the analyser checks for one standard card continuing across that marker and ending within the next 30 rows. The rest of the window must match the textured backing on both sides. The TIFF can then use the complete original JPEG. The receipt keeps the marker in `expected_lines`, the initial TIFF height in `initial_lines` and the updated height in `received_lines`. The original JPEGs are never overwritten. A page that only a shadow cut short is completed by the regular paper-end check.
 
 ### Review both complete frames without another feed
 
@@ -148,6 +163,7 @@ Flat or repeated rows, a wider patch, mixed faces, insufficient leading clearanc
 | [`card-scan.h`](card-scan.h) | Private scan configuration, confirmed window and duplex data interface |
 | [`card-tone.h`](card-tone.h) | Linear tone and the stock curve and matrix it replaces |
 | [`card-log.h`](card-log.h) | Scanner replies of one pass, without pixels or the serial number |
+| [`recover_rows.py`](recover_rows.py) | Offline repair of pages that an earlier version cut off at the far edge |
 | [`lead-trial.h`](lead-trial.h) | Fixed two-channel adjustment and restoration, compiled only with `--lead-trial` |
 | [`lead_trial.py`](lead_trial.py) | Offline plan and analysis, supervised single-card pass and recovery |
 | [`epson_trial.py`](../../src/card_grading/epson_trial.py) | Validate a saved duplex pair, check the paper-end crossing and stage new derivatives |

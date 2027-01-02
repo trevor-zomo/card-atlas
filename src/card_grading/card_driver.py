@@ -38,6 +38,10 @@ MAX_EDGE = 4096
 MAX_BYTES = 64 * 1024 * 1024
 MAX_CHUNK = 4 * 1024 * 1024
 JPEG_BLOCK_SLACK = 15
+# Levels between the darkest and brightest pixel of a 0.5 mm square at 600 dpi. Fill has none before
+# the JPEG, and at most 2 in a scan at quality 100. In real backing the flattest square had at least 4
+# on 30 saved faces at quality 100, and at least 3 on 44 of 45 at quality 90.
+MIN_GRAIN = 3
 
 
 @dataclass(frozen=True)
@@ -447,7 +451,7 @@ def _suspect_join(image: Image.Image, end: int) -> bool:
     tail = pixels[rows:]
     width = image.width - block + 1
     ranges = cv2.morphologyEx(tail, cv2.MORPH_GRADIENT, np.ones((block, block), np.uint8), anchor=(0, 0))
-    if cv2.minMaxLoc(ranges[:len(tail) - block + 1, :width])[0] < 4:
+    if cv2.minMaxLoc(ranges[:len(tail) - block + 1, :width])[0] < MIN_GRAIN:
         return True
     # Compare the luminance within every complete 12-column interval. A mirrored
     # or lightly re-encoded duplicate may differ by a fraction of a grey level.
@@ -469,32 +473,45 @@ def _suspect_join(image: Image.Image, end: int) -> bool:
     return False
 
 
-def _backing_after_end(image: Image.Image, end: int) -> bool:
-    """Only keep a continuous strip of textured feeder backing beyond Epson's paper end.
+def clear_from(image: Image.Image, end: int) -> int | None:
+    """First row past Epson's paper end with only textured feeder backing behind it, if any.
+
+    Usually the marker itself. The card's shadow, a hair or dust can reach past it. Those rows are
+    as real as the backing behind them, so allow darker pixels in the first half of the tail.
+    Reject fill, a repeated strip or another sheet, leaving the complete JPEG for manual review.
 
     Compare with the two side rails *before* the marker. The extra rows cannot
-    establish their own reference colour. Reject fill, a repeated strip or
-    another sheet, leaving the complete JPEG available for manual review.
+    establish their own reference colour.
     """
-    if image.width < 50 or image.height - end <= JPEG_BLOCK_SLACK or end < image.height // 2:
-        return False
+    import numpy as np
+
     width = image.width
+    if width < 50 or image.height - end <= JPEG_BLOCK_SLACK or end < image.height // 2:
+        return None
     strip = width // 50
-    left, right = (ImageStat.Stat(image.crop((x, 0, x + strip, end))).median for x in (0, width - strip))
-    if any(abs(a - b) > 8 for a, b in zip(left, right, strict=True)):
-        return False
+    rails = np.array([ImageStat.Stat(image.crop((x, 0, x + strip, end))).median for x in (0, width - strip)])
+    if (rails.min() < 100 or rails.max() >= 240 or np.ptp(rails, axis=0).max() > 8
+            or np.ptp(rails, axis=1).max() > 28):
+        return None
     # Use the feeder cropper's 35-level contrast limit against both sides.
     # A saturated patch may be the start of white padding, even on a light bed.
-    tail = image.crop((0, end, width, image.height))
-    extrema = tail.getextrema()
-    for rail in (left, right):
-        if min(rail) < 100 or max(rail) >= 240 or max(rail) - min(rail) > 28:
-            return False
-        if any(lo < ref - 35 or hi > ref + 35 or hi >= 250 for (lo, hi), ref in zip(extrema, rail, strict=True)):
-            return False
+    tail = np.asarray(image.crop((0, end, width, image.height)))
+    if (tail > np.minimum(rails.min(axis=0) + 35, 249)).any():
+        return None
+    dark = np.flatnonzero((tail < rails.max(axis=0) - 35).any(axis=(1, 2)))
+    start = end + int(dark[-1]) + 1 if len(dark) else end
+    if start - end > len(tail) // 2:
+        return None
     # A flat or repeated last JPEG block can have the right colour. Require
     # variation across each row and distinct rows, including at the join.
-    return textured_rows(image.crop((0, end - 1, width, image.height))) and not _suspect_join(image, end)
+    if not textured_rows(image.crop((0, end - 1, width, image.height))):
+        return None
+    return None if any(_suspect_join(image, row) for row in {end, start}) else start
+
+
+def _backing_after_end(image: Image.Image, end: int) -> bool:
+    """Whether every row past this one is clean backing. A shadow is not enough."""
+    return clear_from(image, end) == end
 
 
 def check_jpeg_stream(data: bytes | bytearray) -> None:
@@ -579,9 +596,12 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
             if look:  # The backing checks below know the usual look.
                 image = look.apply(image)
             # A decoder fills rows that were never sent with even grey. They are not backing.
-            if (whole and image.size == paper_window and image.width == width
-                    and _backing_after_end(image, height)):
-                height = image.height
+            if whole and image.size == paper_window and image.width == width and height < image.height:
+                clear = clear_from(image, height)
+                if clear is not None:
+                    if measurements is not None and clear > height:
+                        measurements["backing_checked_from"] = clear
+                    height = image.height
             return image.crop((0, 0, width, height))
     except (OSError, Image.DecompressionBombError) as error:
         raise RuntimeError("Unreadable FF-680W JPEG data") from error

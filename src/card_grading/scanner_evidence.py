@@ -843,9 +843,13 @@ def _pages(folder: Path) -> tuple[list[str], list[str]]:
 
 
 def _checked_tail(raw: Image.Image, end: int, info: dict, *, trial: bool) -> bool:
-    """Reproduce the original, stricter crossing test only for recorded early-start trials."""
+    """Repeat the check that kept the extra rows. The recorded start of clean backing must still hold.
+
+    Reproduce the original, stricter crossing test only for recorded early-start trials.
+    """
     if info.get("card_crosses_paper_end") is not True:
-        return card_driver._backing_after_end(raw, end)
+        clear = card_driver.clear_from(raw, end)
+        return clear is not None and info.get("backing_checked_from", end) == clear
     from card_grading import epson_trial
 
     return (trial and info.get("initial_lines") == end
@@ -884,12 +888,13 @@ def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: b
                 raise CaptureError(f"{page.name} is not the original JPEG's decoded first rows. Check the pairing.")
             # A pilot never uses a start-position trial or a repaired TIFF. Check this
             # even for a prefix, where no retained tail would trigger the pixel check.
+            tail = bool(paper_end and paper_end < saved.height)
             if pilot and (info.get("card_crosses_paper_end", False) is not False
-                          or any(k in info for k in ("initial_lines", "initial_tiff_sha256", "backing_checked_from"))):
+                          or any(k in info for k in ("initial_lines", "initial_tiff_sha256"))
+                          or ("backing_checked_from" in info and not tail)):
                 raise CaptureError(f"{page.name} has a trial receipt on an ordinary pilot. Keep both originals.")
-            if (paper_end and paper_end < saved.height
-                    and (not window or saved.size != tuple(window[2:]) or saved.size != raw.size
-                         or not _checked_tail(shown, paper_end, info, trial=trial))):
+            if tail and (not window or saved.size != tuple(window[2:]) or saved.size != raw.size
+                         or not _checked_tail(shown, paper_end, info, trial=trial)):
                 raise CaptureError(f"{page.name} includes rows beyond paper end without confirmed backing. "
                                    "Keep both originals for inspection.")
     except strict_jpeg.Unavailable as error:

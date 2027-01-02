@@ -1177,7 +1177,7 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
         raise capture.CaptureError("Calibration stopped")
     expected = [folder / f"page_{n:04d}.tif" for n in range(1, 2 * count + 1)]
     if (pages != expected or sorted(folder.glob("page_*.tif")) != expected
-            or scanner_evidence.page_inventory(folder) != (len(expected), 0, 0)
+            or calibration_files.inventory(folder) != (len(expected), 0, 0)
             or any(p.is_symlink() or not p.is_file() or not p.stat().st_size for p in expected)):
         label = "one card" if count == 1 else "ten cards"
         raise capture.CaptureError(f"Expected both sides of {label}. Partial scans were kept. "
@@ -1238,7 +1238,7 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
     report.update(pages=faces, usable=not issues, issues=issues, summary=_summary(faces),
                   channels=feeder_diagnostics.channels(faces, capture.EXTRACT_SURROUND_MM))
     report["tone"] = _tone(folder, report, previous)
-    if scanner_evidence.page_inventory(folder) != (len(expected), 0, 0):
+    if calibration_files.inventory(folder) != (len(expected), 0, 0):
         raise capture.CaptureError("The saved calibration pages changed. Check the originals before another pass.")
     calibration_files.record(folder, report, before, rendered)
     if stop_event and stop_event.is_set():

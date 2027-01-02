@@ -219,11 +219,13 @@ def _transfers_match(folder: Path, report: dict, stamps: dict, coverage_issues: 
         side = "front" if n % 2 else "back"
         if (info.get("page", n) != n or info.get("side", side) != side
                 or any(type(info[key]) is not int or info[key] <= 0
-                       for key in ("page", "width", "bytes", "expected_lines", "received_lines", "jpeg_lines")
-                       if key in info)):
+                       for key in ("page", "width", "bytes", "expected_lines", "received_lines", "jpeg_lines",
+                                   "initial_lines", "backing_checked_from") if key in info)):
             return False
-        if not trial and (info.get("card_crosses_paper_end", False) is not False
-                          or info.keys() & {"initial_lines", "initial_tiff_sha256", "backing_checked_from"}):
+        kept = f"{page.name}.original" in preserved
+        if not trial and (info.get("card_crosses_paper_end", False) is not False or "initial_tiff_sha256" in info
+                          or ("initial_lines" in info) is not kept
+                          or ("backing_checked_from" in info and info["received_lines"] <= info["expected_lines"])):
             return False
         if info.get("transfer") != "JPEG":
             if jpeg.name in stamps or info.keys() & {"jpeg_sha256", "jpeg_lines", "jpeg_table_match"}:
@@ -233,7 +235,7 @@ def _transfers_match(folder: Path, report: dict, stamps: dict, coverage_issues: 
                 or any(key in info and not scanner_evidence.matches(jpeg, info[key])
                        for key in ("sha256", "jpeg_sha256"))):
             return False
-        if f"{page.name}.original" in preserved:
+        if trial and kept:
             continue  # The compact trial was checked against both TIFFs by _same_transfer.
         issue = _jpeg_issue(page, jpeg, (stamps[page.name], stamps[jpeg.name]), json.dumps(info, sort_keys=True),
                             report["dpi"], tuple(driver.get("verified_window_px", ())), trial, look)
@@ -314,19 +316,39 @@ def _same_transfer(jpeg: Path, full: Path, initial: Path, info: dict) -> bool:
                 and ImageChops.difference(old, raw.crop((0, 0, *old.size))).getbbox() is None)
 
 
+def _same_start(short: Path, page: Path, info: dict) -> bool:
+    """The page that recover_rows.py replaced is the exact start of the whole one."""
+    stamp = scanner_evidence.file_stamp(short)
+    if not stamp or stamp[2] > card_driver.MAX_BYTES:
+        return False
+    with Image.open(short, formats=["TIFF"]) as old, Image.open(page, formats=["TIFF"]) as whole:
+        return (old.mode == whole.mode == "RGB" and old.n_frames == 1
+                and old.size == (info["width"], info["initial_lines"])
+                and ImageChops.difference(old, whole.crop((0, 0, *old.size))).getbbox() is None)
+
+
 def _preserved_pages(folder: Path, report: dict, driver: dict) -> frozenset[str]:
     """Retained pre-repair TIFFs are historical evidence, never additional feeder pages."""
     previous = [dict(page) for page in driver.get("pages", [])]
     kept = set()
     for i, info in enumerate(previous, 1):
         if not info.keys() & {"initial_tiff_sha256", "initial_lines"}:
-            if (driver.get("compact_window") is not True
-                    and (info.get("card_crosses_paper_end") or "backing_checked_from" in info)):
+            if driver.get("compact_window") is not True and info.get("card_crosses_paper_end"):
                 raise capture.CaptureError(CHANGED)
             continue
         codes = report.get("trial_top_codes")
         stem = folder / f"page_{i:04d}"
         short = stem.with_suffix(".tif.original")
+        if "trial_top_codes" not in report:
+            # A repaired ordinary page. _jpeg_issue checks its extra rows like those of any other page.
+            if (info["initial_lines"] != info["expected_lines"] or info["initial_lines"] >= info["received_lines"]
+                    or info.keys() & {"card_crosses_paper_end", "initial_tiff_sha256"}
+                    or not _same_start(short, stem.with_suffix(".tif"), info)):
+                raise capture.CaptureError(CHANGED)
+            kept.add(short.name)
+            del info["backing_checked_from"]
+            info["received_lines"] = info.pop("initial_lines")
+            continue
         if (report.get("dpi") != 600
                 or not isinstance(codes, list) or len(codes) != 2 or any(type(v) is not int for v in codes)
                 or not -118 <= codes[0] < 0 or codes[0] != codes[1] or info.get("transfer") != "JPEG"

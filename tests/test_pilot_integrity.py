@@ -128,7 +128,7 @@ def test_the_scanners_own_endings_are_complete_but_any_loss_still_counts(tmp_pat
 
 def test_rows_that_the_scanner_never_sent_cannot_become_backing(monkeypatch):
     """A decoder fills missing rows with even grey. Do not even ask whether they look like the feeder."""
-    monkeypatch.setattr(card_driver, "_backing_after_end", lambda *args: True)
+    monkeypatch.setattr(card_driver, "clear_from", lambda image, end: end)
     whole = _jpeg((64, 64))
     short = _announce(_jpeg((64, 48)), 64)
     for frame, height in ((whole, 64), (short, 45)):
