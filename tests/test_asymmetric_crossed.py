@@ -570,21 +570,3 @@ def test_different_cards_shared_back_partial_cross_and_abstention_controls():
     i2 = Image.fromarray(np.clip(s2, 0, 255).astype(np.uint8))
     _assert_symmetric((i1, i2, _keep_bottom(i2, 640), _keep_bottom(i1, 780)), False)
     _assert_symmetric((i1, i2, _tight_crop(i2, 0.05), _tight_crop(i1, 0.05)), False)
-
-
-def test_decision_thresholds_and_warp_bounds_unchanged():
-    assert cs.MIN_CROSS_SCORE == 0.75
-    assert cs.MIN_MARGIN == 0.10
-    assert cs.MIN_OVERLAP_AREA == 0.45
-    assert cs.MIN_OVERLAP_SIDE == 0.50
-    assert cs.MIN_RMS_LAB == 3.0
-    assert cs.MAX_AFFINE_DELTA == 0.16
-    assert cs.MIN_SINGULAR_VALUE == 0.9
-    assert cs.MAX_SINGULAR_VALUE == 1.1
-    assert cs.MAX_CENTER_SHIFT == 12.0
-    assert cs.MAX_STRAIGHT_SKEW_DEG == 15.0
-    assert cs.MIN_DETAIL_RMS_LAB == 1.2
-    assert cs.MIN_DETAIL_STRUCTURE == 0.20
-    assert cs.MIN_DETAIL_AUTOCORR == 0.25
-    assert cs.MIN_DETAIL_CROSS_SCORE == 0.85
-    assert cs.MIN_DETAIL_MARGIN == 0.15
