@@ -530,10 +530,12 @@ def _linked_shared_detail(rows: list[dict], cid: str, conflicts: list[set[tuple[
 
 
 def review_notices(library: Path, rows: list[dict], *,
-                   direct: dict[str, activity.SharedIssue] | None = None) -> dict[str, ReviewNotice]:
+                   direct: dict[str, activity.SharedIssue] | None = None,
+                   disputed: set[str] | None = None) -> dict[str, ReviewNotice]:
     """Use the full copy graph for display and deferrals. Editing still checks actual file owners."""
     direct = activity.shared_issues(library, rows) if direct is None else direct
-    disputed = identify_media.disputed_pages(library, rows)
+    if disputed is None:
+        disputed = identify_media.disputed_pages(library, rows)
     if not direct and not disputed:
         return {}
     page_key = _page_hold_key(library, disputed) if disputed else ""
@@ -570,6 +572,17 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: s
     checklist = None
     graph = (catalogue_rows if catalogue_rows is not None
              else _catalogue_for_links(library, rows, shared or set()))
+    # Version each item against its connected component. Rebuilding the entire
+    # ownership graph per card made a queue of independent cards quadratic.
+    components = duplicates.copy_groups(graph)
+    peers: dict[str, list[dict]] = {}
+    for member in graph:
+        cid = member["card_id"]
+        if cid in components:
+            # copy_groups shares one set across each connected component.
+            anchor = next(iter(components[cid]))
+            peers[cid] = peers.setdefault(anchor, [])
+            peers[cid].append(member)
     for row, view in zip(rows, views, strict=True):
         # A later checklist can reveal a rival series even after a successful price lookup.
         if checklist is None and row.get("inherited_set") and row.get("card_code"):
@@ -582,7 +595,7 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: s
             continue
         cid = row["card_id"]
         record = identity_drafts.current(library, row, saved)
-        item = _item(library, row, record, rows=graph)
+        item = _item(library, row, record, rows=peers.get(cid, [row]))
         if notices is None:
             notices = review_notices(library, graph)
         if cid in notices:

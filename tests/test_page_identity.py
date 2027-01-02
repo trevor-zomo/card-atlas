@@ -37,6 +37,9 @@ def test_raster_key_uses_every_sample_even_on_uniform_borders(tmp_path, turn):
     image.save(src)
     image.rotate(turn * 90, expand=True).save(copy)
     key = page_identity.pixels(src)
+    # The original NumPy quarter-turn algorithm selected the minimum of all
+    # tied full-image hashes. Existing catalogue vetoes depend on the exact key.
+    assert key == "186x237:24cd854f293d5699f1e857bee5b003854480b3978986ba79a26fdc913ce349a2"
     assert key and page_identity.pixels(copy) == key
     image.putpixel((71, 19), (70, 71, 74))
     image.rotate(turn * 90, expand=True).save(copy)

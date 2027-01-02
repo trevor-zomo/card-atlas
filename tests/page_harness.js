@@ -104,7 +104,7 @@ const answers = pathname => pathname === "/api/state" ? state
   : pathname === "/api/grader" ? state.grader || {}
   : {};
 const page = {
-  console,
+  console, Blob,
   crypto:require("node:crypto").webcrypto,
   document: {
     getElementById, body: element("body", { tagName: "BODY" }), activeElement: element("", { tagName: "BODY" }),
@@ -202,6 +202,7 @@ function acknowledgeFeed() {
 
 // These requests are made by image elements and download links, outside api().
 async function checkReaderAssets({run,$}, key) {
+  await run('ensureFeature("calibration")');
   const pin = key ? "mac_reader_only=1&library_key=" + encodeURIComponent(key) : "";
   const card = {card_id:"asset 1", front_file:"images/A & #.jpg", image_revision:"r?5&"};
   const crop = "/image/images/A%20%26%20%23.jpg?";
@@ -251,6 +252,26 @@ async function checkReaderAssets({run,$}, key) {
   return report;
 }
 
+// Exercise the actual on-demand script URLs in the VM. Secondary test tabs
+// start cold too and load only a tool they actually open.
+function installFeatures(tab, onRequest = () => true) {
+  const urls = vm.runInContext("featureFiles", tab);
+  tab.document.head = {append(script) {
+    const name = Object.keys(urls).find(key => urls[key] === script.src);
+    if (!name || name === "guide-worker") throw new Error("Unrecognized tool " + script.src);
+    const file = name + ".js";
+    const bytes = require("node:zlib").gunzipSync(fs.readFileSync(path.join(staticDir, "compiled", file + ".gz")));
+    const hash = require("node:crypto").createHash("sha256").update(bytes).digest("hex").slice(0,16);
+    assert.equal(script.src, "/static/" + name + "." + hash + ".js");
+    const accept = onRequest(name);
+    queueMicrotask(() => {
+      if (!accept) return script.onerror();
+      vm.runInContext(bytes.toString(), tab, {filename:file});
+      script.onload();
+    });
+  }};
+}
+
 // Reuse one address for several listeners. No route in this test leaves the stand-in.
 async function checkMacSession(initial, external) {
   const bundle = require("node:zlib").gunzipSync(fs.readFileSync(path.join(staticDir,"compiled/app.js.gz"))).toString("utf8");
@@ -265,6 +286,7 @@ async function checkMacSession(initial, external) {
     vm.createContext(tab);
     const run = script => vm.runInContext(script,tab);
     run(bundle);
+    installFeatures(tab);
     return {run,$};
   }
   const original = copy(initial), key = original.home.source.key;
@@ -448,6 +470,7 @@ async function reloadWithFeedReminder(wrongLibrary = false) {
   vm.createContext(tab);
   const packed = fs.readFileSync(path.join(staticDir, "compiled/app.js.gz"));
   vm.runInContext(require("node:zlib").gunzipSync(packed).toString("utf8"), tab);
+  installFeatures(tab);
   await settled();
   assert.equal(vm.runInContext("feedRecovery.request_id", tab), feedRequests.at(-1).body.request_id);
   assert.ok(!$("feed-recovery").hidden && $("scan").disabled && $("cal-start").disabled && $("feed-ack").hidden);
@@ -2045,6 +2068,12 @@ async function verifyCalibrationCorners() {
     assert.match(render(), /Both leading gaps are short/);
     assert.match(render(), /9 px · Short/);
     assert.match(render(), /244 px · Texture/);
+    saved.pages[1].tight_mm = {leading:0};
+    assert.match(render(), /Smallest leading gap · 0\.00 mm on page 2/);
+    saved.pages[1].tight_mm = {leading:null};
+    assert.match(render(), /Leading gap unavailable/);
+    assert.doesNotMatch(render(), /Smallest leading gap|NaN/);
+    saved.pages[1].tight_mm = face.tight_mm;
     saved.pages[1].reasons = {bl:"outside"};
     surround.edges.leading = "textured";
     assert.match(render(), /Corner count incomplete/);
@@ -2987,6 +3016,79 @@ function checkGuideTitles(run) {
     }
   }
   await settled();
+  if (!errors.length) {
+    assert.equal(vm.runInContext("loadedFeatures.size", page), 0, "Boot should not request tools");
+    const requests = [];
+    installFeatures(page, name => requests.push(name) !== 1);
+    await assert.rejects(vm.runInContext('ensureFeature("inspection")',page), /Couldn’t open/);
+    const ensure = vm.runInContext("ensureFeature",page);
+    const first = ensure("inspection");
+    assert.equal(ensure("inspection"), first);
+    await first;
+    assert.deepEqual(requests, ["inspection", "inspection"]);
+    const previousHash = page.location.hash;
+    let opened = false;
+    const enter = vm.runInContext("enterFeature",page);
+    const opening = enter("repair", () => { opened = true; });
+    page.location.hash = "#another-view";
+    await opening;
+    assert.equal(opened,false,"Changing tabs cancels a delayed tool opening");
+    page.location.hash = previousHash;
+    // Direct low-level assertions below need all tool implementations.
+    const names = Object.keys(vm.runInContext("featureFiles",page)).filter(n => n !== "guide-worker");
+    for (const name of names) await ensure(name);
+    assert.equal(requests.length, names.length + 1);
+    vm.runInContext("gateCalibration()", page);
+  }
+  if (sample && !errors.length) {
+    const compiled = name => fs.readFileSync(path.join(staticDir, "compiled", name));
+    const manifest = JSON.parse(compiled("manifest.json"));
+    for (const name of Object.keys(manifest.assets)) {
+      const zlib = require("node:zlib");
+      assert.ok(zlib.brotliDecompressSync(compiled(name + ".br")).equals(zlib.gunzipSync(compiled(name + ".gz"))));
+    }
+    const workerOutput = [];
+    const worker = vm.createContext({postMessage:message => workerOutput.push(message)});
+    const workerScript = require("node:zlib").gunzipSync(compiled("guide-worker.js.gz")).toString();
+    vm.runInContext(workerScript, worker);
+    const guideBlob = new Blob([JSON.stringify({sets:[{year:"1980",brand:"TOPPS",
+      cards:Array.from({length:90},(_,n)=>({number:String(n+1),player:"TEST ATHLETE",ungraded:"1.20"}))}]})]);
+    const client = new (vm.runInContext("GuideClient",page))(guideBlob);
+    let id=0;
+    for (const [query, selected, offset] of [["",null,0],["athlete",null,0],["athlete",null,80],["#80",0,0]]) {
+      const payload = {query,selected,offset,id:++id};
+      await worker.onmessage({data:id === 1 ? {...payload,data:guideBlob} : payload});
+      const actual = workerOutput.shift();
+      assert.equal(actual.id, id);
+      assert.equal(JSON.stringify(actual.page), JSON.stringify(await client.page(payload)));
+      assert.equal(actual.page.rows.length, [1,80,10,1][id-1]);
+      if (!actual.page.index) assert.equal("cards" in actual.page.rows[0].set, false);
+    }
+    client.close();
+    await assert.rejects(client.page({query:"",selected:null,offset:0}));
+    await worker.onmessage({data:{id:5,data:new Blob(["{"]),query:"",selected:null,offset:0}});
+    assert.equal(workerOutput.shift().error, "Could not read the checklists.");
+    // Server responses can race optimistic edits, removals and a library change.
+    const expand = vm.runInContext("expandCards",page);
+    const first = {library:"A",home:{source:{key:"one"}},cards_token:"v1-"+"a".repeat(64),
+      cards:[{card_id:"a",detail:{name:"original"}},{card_id:"b"},{card_id:"gone"}]};
+    const baseline = expand(first,null);
+    first.cards[0].detail.name = "pending";
+    const delta = {library:first.library,home:first.home,cards_token:"v1-"+"b".repeat(64),
+      cards_delta:{base:first.cards_token,order:["b","a","new"],changed:[{card_id:"new"},{card_id:"b",note:"now"}]}};
+    const next = {...delta};
+    assert.equal(expand(next,baseline).rows.size,3);
+    assert.equal(JSON.stringify(next.cards),JSON.stringify([{card_id:"b",note:"now"},
+      {card_id:"a",detail:{name:"original"}},{card_id:"new"}]));
+    for (const fields of [{base:"wrong"}, {order:["a","a"]}, {order:["missing"]}, {order:["a"]},
+                          {changed:[{card_id:"a"},{card_id:"a"}]}]) {
+      assert.throws(()=>expand({...delta,cards_delta:{...delta.cards_delta,...fields}},baseline));
+    }
+    assert.throws(()=>expand({...delta,library:"B"},baseline));
+    assert.throws(()=>expand({...delta,home:{source:{key:"two"}}},baseline));
+    assert.equal(expand({cards:[]},baseline),null);
+    for (const cards of [undefined, null, {}]) assert.throws(() => expand({cards},baseline), /incomplete/);
+  }
   const report = { scripts, shown: shown(), toast: getElementById("toast").textContent, cards: null };
   if (flags.includes("--progress") && !errors.length) {
     report.progress = vm.runInContext("state.progressSamples.map(job => [stepLine(job), progressOf(job)])", page);
@@ -3194,7 +3296,7 @@ function checkGuideTitles(run) {
           sent = opts.headers["If-None-Match"] || "";
           if (sent === tag) return {status:304, ok:false};
           return {status:200, ok:true, headers:{get:() => tag},
-            json:async () => ({sets:Array(count).fill({year:"1980", brand:"Topps", cards:[]})})};
+            blob:async () => new Blob([JSON.stringify({sets:Array(count).fill({year:"1980", brand:"Topps", cards:[]})})])};
         };
         $("guide").open = true;
         await openGuide();
@@ -3527,6 +3629,7 @@ function checkGuideTitles(run) {
       front_file:"current.jpg",back_file:"new-back.jpg",image_revision:"v2"};
     result.currentFaces = run('repairImages(' + JSON.stringify(entry) + ').back_file === "new-back.jpg"');
     const neighbor = {...entry,card_id:second,version:"w",place:2};
+    let previewCards = [entry];
     page.fetch = async (url, options) => {
       const body = options?.body && JSON.parse(options.body);
       if (url.startsWith("/api/repairs?")) return reply({card:entry,neighbors:[neighbor],issues:[issue],can_dismiss:true});
@@ -3536,7 +3639,7 @@ function checkGuideTitles(run) {
       }
       if (url === "/api/repairs/preview") {
         result.preview = body.version === "v" && body.other_version === "w" && body.side === "back";
-        return reply({preview:"verified-preview", checks:[entry,neighbor].map(c => ({...c,issues:[]}))});
+        return reply({preview:"verified-preview", checks:previewCards.map(c => ({...c,issues:[]}))});
       }
       if (url === "/api/repairs/apply") {
         result.manualCheck &&= body.verified && body.preview === "verified-preview";
@@ -3557,6 +3660,11 @@ function checkGuideTitles(run) {
       return standard(url,options);
     };
     await run("openRepairs(state.cards[0].card_id)");
+    await control("repair-body","Exchange backs").onclick();
+    assert.match(words(getElementById("repair-body")), /scan check is missing/);
+    assert.equal(all(getElementById("repair-body")).some(n => n.type === "checkbox"), false);
+    previewCards = [entry, neighbor];
+    await control("repair-body","Back to scans").onclick();
     await control("repair-body","Exchange backs").onclick();
     const button = control("repair-body","Exchange backs");
     result.manualCheck = button.disabled;
@@ -3867,6 +3975,17 @@ function checkGuideTitles(run) {
     result.cleared = words(getElementById("findings-panel"));
     run('resetCardReview()');
     result.closed = getElementById("findings-panel").hidden && run('activeEvidence === null');
+    // A newer scan can have the same dimensions. Stop before decoding a changed image or the wrong face.
+    let inspected = 0, decoded = 0;
+    getElementById("wb-canvas").getContext = () => ({});
+    page.Image = class { async decode() { decoded++; } };
+    for (const changed of [{...scan,side:"back"}, {...scan,image_sha256:"a".repeat(64)}]) {
+      page.fetch = async () => { inspected++; return {ok:true, json:async () => changed}; };
+      await run("showWorkbench")(run("current()"),run('boundaryCacheKey(current(),"front")'),scan,true);
+      assert.equal(getElementById("open-workbench").disabled, false);
+      assert.equal(!!getElementById("boundary-workbench").open, false);
+    }
+    assert.deepEqual([inspected, decoded], [2, 0]);
     page.fetch = previousFetch;
     page.Image = previousImage;
   }
@@ -4899,11 +5018,14 @@ function checkGuideTitles(run) {
     const proposal = {fee:2500,target:5000,items:[item],plan:{ids:[],proposed:[id],shipping:0,insurance:0,total:0,
       can_queue:false,blocked:[],changed:[]}};
     const draft = {...proposal,plan:{...proposal.plan,ids:[id],can_queue:true,total:2500,gain:11500}};
-    const showPlan = (data, card) => {
-      page.testPlan = data;
+    const showPlan = async (data, card) => {
       page.planCard = {...currentReceipt(card),...card,
         grade_review:{...currentReceipt(card).grade_review, ...card.grade_review}};
-      run('state.cards=[planCard]; Object.assign(grading,{data:testPlan,page:"plan",library:state.home.source.key}); drawGrading()');
+      run('state.cards=[planCard]; Object.assign(grading,{page:"plan",library:state.home.source.key})');
+      // The plan arrives as the server's reply, which the page also indexes by card.
+      const offline = page.fetch;
+      page.fetch = async () => ({ok:true, json:async () => data});
+      try { await run('gradingRequest("open")'); } finally { page.fetch = offline; }
       return words($("grading-actions"));
     };
     try {
@@ -4911,19 +5033,19 @@ function checkGuideTitles(run) {
         sent.push([url,JSON.parse(options.body)]);
         throw new Error("Offline test");
       };
-      assert.match(showPlan(proposal,estimate),/Use 1 card/);
+      assert.match(await showPlan(proposal,estimate),/Use 1 card/);
       for (const c of [incomplete,manualConflict,{...estimate,price_ungraded:"148"},{...estimate,grading_status:"submitted"}]) {
-        assert.doesNotMatch(showPlan(proposal,c),/Use 1 card/);
+        assert.doesNotMatch(await showPlan(proposal,c),/Use 1 card/);
         await run('gradingRequest("propose",{card_ids:grading.data.plan.proposed})');
-        showPlan(draft,c);
+        await showPlan(draft,c);
         assert.doesNotMatch(words($("grading-body")), /Est. vs. raw \+\$115|Gain \$115/);
         assert.ok($("grading-actions").children.at(-1).disabled);
       }
-      showPlan(draft,{...estimate,price_ungraded:"148"});
+      await showPlan(draft,{...estimate,price_ungraded:"148"});
       run('gradeGo("card",planCard.card_id)');
       assert.match(words($("grading-body")), /Prices or fees changed/);
       assert.doesNotMatch(words($("grading-body")), /\$115/);
-      showPlan(draft,estimate);
+      await showPlan(draft,estimate);
       assert.ok(!$("grading-actions").children.at(-1).disabled);
       $("grading-actions").children.at(-1).onclick();
       page.planCard = incomplete;
@@ -4931,9 +5053,9 @@ function checkGuideTitles(run) {
       await $("grading-actions").children.at(-1).onclick();
       assert.deepEqual(sent,[]);
       assert.match($("grading-note").textContent,/Reload to check/);
-      showPlan(proposal,estimate);
+      await showPlan(proposal,estimate);
       await $("grading-actions").children.at(-1).onclick();
-      showPlan(draft,estimate);
+      await showPlan(draft,estimate);
       $("grading-actions").children.at(-1).onclick();
       await $("grading-actions").children.at(-1).onclick();
       assert.deepEqual(sent.map(([url,b]) => [url,b.action,b.card_ids,b.confirmed]), [

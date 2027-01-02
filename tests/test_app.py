@@ -1,4 +1,5 @@
 import base64
+import copy
 import gzip
 import hashlib
 import io
@@ -1523,7 +1524,10 @@ def test_static_assets_and_traversal_guard(server):
 def test_web_assets_revalidate_and_negotiate_compression(server):
     with urllib.request.urlopen(server + "/") as response:
         paths = re.findall(r'(?:src|href)="(/static/[^"]+)"', response.read().decode())
-    for path in ["/", *paths]:
+    with urllib.request.urlopen(server + next(p for p in paths if p.endswith(".js"))) as response:
+        lazy = re.findall(r"/static/[a-z-]+\.[a-f0-9]{16}\.js", response.read().decode())
+        assert any(path.startswith("/static/guide-worker.") for path in lazy)
+    for path in ["/", *paths, *lazy]:
         url = server + path
         immutable = path.endswith((".js", ".css"))
         cache = "public, max-age=31536000, immutable" if immutable else "no-cache"
@@ -1533,7 +1537,7 @@ def test_web_assets_revalidate_and_negotiate_compression(server):
             assert tag == f'W/"{hashlib.sha256(body).hexdigest()}"'
             assert plain.headers["Cache-Control"] == cache
             assert "Content-Encoding" not in plain.headers
-        headers = {"Accept-Encoding": "br, GZip; q=0.8"}
+        headers = {"Accept-Encoding": "br;q=0.4, GZip; q=0.8"}
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as encoded:
             packed = encoded.read()
             assert int(encoded.headers["Content-Length"]) == len(packed)
@@ -1544,6 +1548,14 @@ def test_web_assets_revalidate_and_negotiate_compression(server):
                 assert encoded.headers["Content-Encoding"] == "gzip"
                 assert encoded.headers["Vary"] == "Accept-Encoding"
                 assert gzip.decompress(packed) == body and len(packed) < len(body)
+        if not path.endswith(".svg"):
+            filename = re.sub(r"\.[a-f0-9]{16}\.", ".", Path(path).name) if immutable else "index.html"
+            for offered in ("br", "gzip, br", "Br;q=1, gzip;q=0.2"):
+                req = urllib.request.Request(url, headers={"Accept-Encoding": offered})
+                with urllib.request.urlopen(req) as encoded:
+                    assert encoded.headers["Content-Encoding"] == "br" and encoded.headers["ETag"] == tag
+                    assert encoded.headers["Vary"] == "Accept-Encoding"
+                    assert encoded.read() == (app.STATIC_DIR / "compiled" / (filename + ".br")).read_bytes()
         headers["If-None-Match"] = f'"old", {tag.removeprefix("W/")}'
         with pytest.raises(urllib.error.HTTPError) as unchanged:
             urllib.request.urlopen(urllib.request.Request(url, headers=headers))
@@ -4036,3 +4048,234 @@ def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_ou
     assert call(base + "page_0021.tif")[0] == 404
     assert before == (app.read_catalogue(library), app.load_settings(library))
     assert call(server + "/api/jobs")[1]["work"] is None
+
+
+def test_card_changes_only_send_changed_views_and_recover_from_old_tabs(server):
+    def read(tag):
+        with urllib.request.urlopen(urllib.request.Request(
+                server + "/api/state", headers={"X-CardAtlas-Cards": tag})) as result:
+            assert "no-store" in result.headers["Cache-Control"] and "X-CardAtlas-Cards" in result.headers["Vary"]
+            return json.load(result)
+
+    # The first manual edit installs new catalogue columns on every card.
+    assert call(server + "/api/card/box01-0001", {"note": "before"})[0] == 200
+    base = read("v1")
+    token = base["cards_token"]
+    ids = [card["card_id"] for card in base["cards"]]
+    same = read(token)
+    assert "cards" not in same and same["cards_delta"] == {"base": token, "order": ids, "changed": []}
+    assert call(server + "/api/card/" + ids[0], {"note": "on the shelf"})[0] == 200
+    update = read(token)
+    assert update["cards_token"] != token and update["cards_delta"]["order"] == ids
+    changed, = update["cards_delta"]["changed"]
+    assert changed["note"] == "on the shelf" and changed["card_id"] == ids[0]
+    plain = call(server + "/api/state")[1]
+    assert "cards_delta" not in plain and "cards_token" not in plain
+    assert read(token)["cards"] == plain["cards"]
+
+
+def test_display_reuse_isolated_from_clients_and_invalidated_by_media(library, monkeypatch):
+    from card_grading import page_identity
+
+    api = app.CardApp(library)
+    api.guide()
+    api.state()
+    calls = []
+    review = page_identity.review
+    monkeypatch.setattr(page_identity, "review", lambda *a, **kw: calls.append(1) or review(*a, **kw))
+    try:
+        previous = api.state()
+        original = copy.deepcopy(previous["cards"][0])
+        previous["cards"][0]["player"] = "stale"
+        previous["cards"][0]["location"].clear()
+        previous["identity_queue"]["items"].clear()
+        calls.clear()
+        same = api.state()
+        assert same["cards"][0] == original and same["identity_queue"]["items"] and not calls
+        front = library / original["front_file"]
+        saved = front.read_bytes()
+        stat = front.stat()
+        front.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+        os.utime(front, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        api.state()
+        assert len(calls) == 1
+        front.write_bytes(saved)
+        assert api.state()["cards"][0] == original and len(calls) == 2
+        monkeypatch.setattr(capture, "scanner_installed", lambda: True)
+        assert api.state()["scanner"] and len(calls) == 2
+        api.update_card(original["card_id"], {"note": "updated"})
+        assert api.state()["cards"][0]["note"] == "updated"
+    finally:
+        api.close()
+
+
+def test_annotation_refresh_matches_a_fresh_review_and_rejects_changed_evidence(library, monkeypatch):
+    from card_grading import catalogue, library_state, page_identity
+
+    api = app.CardApp(library)
+    api.guide()
+    cid = "box01-0001"
+    try:
+        api.update_card(cid, {"note": "first"})
+        changes = library_state.CardChanges()
+        initial = api.state(changes=changes, base="v1")
+        original = initial["cards"][0]
+        calls = []
+        review = page_identity.review
+        monkeypatch.setattr(page_identity, "review", lambda *a, **kw: calls.append(1) or review(*a, **kw))
+        reply = api.update_card(cid, {"note": "moved to the shelf", "_version": original["edit_version"]})
+        reply.pop("activity_id")
+        with monkeypatch.context() as patch:
+            patch.setattr(api, "waiting", lambda *a, **kw: pytest.fail("Reviewed media again after a note edit"))
+            assert api.job_progress()["queue"] == initial["queue"]
+        fast = api.state()
+        assert not calls
+        assert reply == fast["cards"][0] and reply["edit_version"] != original["edit_version"]
+        # Incremental transport must agree with hashing the entire detached snapshot.
+        delta = api.state(changes=changes, base=initial["cards_token"])
+        assert delta["cards_delta"]["changed"] == [reply]
+        assert delta["cards_token"] == library_state.CardChanges().encode(fast, "v1")["cards_token"]
+        api._display = library_state.DisplayCache()
+        cold = api.state()
+        assert calls
+        for key in ("cards", "home", "identity_queue", "rescan_center", "scan_repairs", "queue", "totals",
+                    "submission", "sets", "stale_measurements", "stale_by_batch"):
+            assert fast[key] == cold[key], key
+
+        calls.clear()
+        catalogue.commit_review(library, lambda db: db.execute("INSERT INTO meta VALUES ('extra', '1')"))
+        api.update_card(cid, {"note": "a new revision"})
+        assert calls
+        api.state()
+        calls.clear()
+        other = library / cold["cards"][1]["front_file"]
+        other.write_bytes(other.read_bytes() + b"changed")
+        api.update_card(cid, {"note": "another card was changed"})
+        assert calls
+        api.state()
+        calls.clear()
+        api.update_card(cid, {"note": capture.MISSING_PAGE})
+        assert calls and api.state()["cards"][0]["note"] == capture.MISSING_PAGE
+    finally:
+        api.close()
+
+
+def test_display_tracks_attempted_work_and_price_retries_without_a_catalogue_change(library, monkeypatch):
+    columns, rows = app.read_catalogue(library)
+    rows[0]["card_code"] = "1975 TOPPS 42"
+    app.write_catalogue(library, columns, rows)
+    api = app.CardApp(library)
+    try:
+        api.guide()
+        api.state()  # The first read can finish importing the edited catalogue.
+        first = api.state()
+        first["totals"]["cards"] = -1
+        first["submission"].clear()
+        monkeypatch.setattr(api, "_display_cards", lambda *args: pytest.fail("Unexpected catalogue change"))
+        cid = api.waiting(rows)[app.STEP_MEASURE][0]["card_id"]
+        api._gave_up[app.STEP_MEASURE].add(cid)
+        api._price_retry.touch()
+        current = api.state()
+        assert current["totals"]["cards"] == len(rows) and "cards" in current["submission"]
+        assert current["queue"]["waiting"][app.STEP_PRICE] == 1
+        assert current["queue"]["waiting"][app.STEP_MEASURE] == first["queue"]["waiting"][app.STEP_MEASURE] - 1
+        assert current["queue"] == api.queue_state()
+        with monkeypatch.context() as patch:
+            patch.setattr(api, "waiting", lambda *a, **kw: pytest.fail("Repeated evidence review during a poll"))
+            assert api.job_progress()["queue"] == current["queue"]
+            api._price_retry.unlink()
+            api._gave_up[app.STEP_MEASURE].clear()
+            assert api.job_progress()["queue"] == first["queue"]
+        assert api.state()["queue"] == first["queue"] == api.queue_state()
+    finally:
+        api.close()
+
+
+def test_progress_before_opening_the_library_checks_media_and_coalesces_pollers(library, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    api = app.CardApp(library)
+    try:
+        api.guide()
+        _, rows = app.read_catalogue(library)
+        expected = api.queue_state()
+        calls, waiting = [], api.waiting
+        monkeypatch.setattr(api, "waiting", lambda *a, **kw: calls.append(1) or waiting(*a, **kw))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = [future.result(timeout=10) for future in [pool.submit(api.job_progress) for _ in range(3)]]
+        assert all(result["queue"] == expected for result in results) and len(calls) == 1
+        # A byte change can preserve both file length and mtime.
+        page = library / rows[0]["front_file"]
+        raw, old = page.read_bytes(), page.stat()
+        page.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        os.utime(page, ns=(old.st_atime_ns, old.st_mtime_ns))
+        changed = api.job_progress()
+        assert len(calls) == 2 and changed["queue"] == api.queue_state()
+        page.write_bytes(raw)
+        assert api.job_progress()["queue"] == expected
+        # Queue display data cannot select work for an actual worker.
+        calls.clear()
+        api.queue_state()
+        assert calls
+    finally:
+        api.close()
+
+
+def test_progress_does_not_reuse_a_review_if_the_media_tree_changed_during_it(library, monkeypatch):
+    api = app.CardApp(library)
+    try:
+        api.guide()
+        app.read_catalogue(library)
+        calls, waiting = [], api.waiting
+
+        def review(*args, **kwargs):
+            result = waiting(*args, **kwargs)
+            if not calls:
+                (library / "images" / "companion.jpg").write_bytes(b"new companion")
+            calls.append(1)
+            return result
+
+        monkeypatch.setattr(api, "waiting", review)
+        for _ in range(3):
+            api.job_progress()
+        assert len(calls) == 2  # the third request can reuse the stable second result
+    finally:
+        api.close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin bulk directory metadata")
+def test_mac_snapshot_covers_new_files_and_cannot_reuse_links_or_archives(tmp_path, monkeypatch):
+    from card_grading import evidence_checks, library_state, mac_media
+
+    (tmp_path / "originals").mkdir()
+    folder = tmp_path / "images" / "Boîte 1"
+    folder.mkdir(parents=True)
+    paths = [folder / f"{n:04d}.jpg" for n in range(256)]
+    for path in paths:
+        path.write_bytes(b"a")
+    archives = []
+    monkeypatch.setattr(evidence_checks, "_media_paths", lambda *_: (paths, archives))
+
+    def snapshot():
+        return library_state.media_snapshot(tmp_path, "same revision")
+
+    before = snapshot()
+    assert before[1] and before == snapshot() and mac_media.tree(tmp_path, 128) is None
+    saved = paths[-1].stat()
+    paths[-1].write_bytes(b"b")
+    os.utime(paths[-1], ns=(saved.st_atime_ns, saved.st_mtime_ns))
+    changed = snapshot()
+    assert before[0] != changed[0] and before[1] != changed[1]
+    extra = tmp_path / "originals" / "added.jpg"
+    extra.write_bytes(b"new")
+    assert snapshot() != changed
+    extra.unlink()
+    extra.hardlink_to(paths[0])
+    assert snapshot()[1] is None
+    extra.unlink()
+    extra.symlink_to(folder)
+    assert snapshot()[1] is None
+    extra.unlink()
+    assert snapshot()[1]
+    archives.append(tmp_path / "manifest.json")
+    assert snapshot()[1] is None

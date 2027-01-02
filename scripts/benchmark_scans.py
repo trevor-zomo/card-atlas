@@ -17,7 +17,7 @@ from PIL import Image
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from card_grading import app_cards, capture, grader, scan_backing, scans  # noqa: E402
+from card_grading import app_cards, capture, grader, rgb, scan_backing, scans  # noqa: E402
 
 
 def _file_hash(path: Path) -> str:
@@ -55,7 +55,23 @@ def _pages(folder: Path) -> tuple[list[Path], int]:
     return pages, resolutions.pop()
 
 
-def _run(pages: list[Path], dpi: int, library: Path) -> tuple[dict, dict]:
+def _comparable(library: Path, row: dict, measured: dict) -> dict:
+    """Verify the real receipts, then normalize the load ID and its dependent page checksums in a copy."""
+    current = row | measured
+    normalized = current | {"load_id": ""}
+    for side in ("front", "back"):
+        key = side + "_backing_sha256"
+        if current.get(side + "_backing") or current.get(key):
+            if not current.get(side + "_backing") or current.get(key) != scan_backing.page_checksum(current, side):
+                raise ValueError("A backing receipt does not match the imported page")
+            normalized[key] = scan_backing.page_checksum(normalized, side)
+    receipt = measured.get(scan_backing.MEASURE_MEDIA)
+    if not receipt or receipt != grader.measurement_key(library, current):
+        raise ValueError("A measurement receipt does not match the imported pair")
+    return measured | {scan_backing.MEASURE_MEDIA: grader.measurement_key(library, normalized)}
+
+
+def _run(pages: list[Path], dpi: int, library: Path, *, serial=False) -> tuple[dict, dict]:
     start = perf_counter()
     rows = capture.import_cards(capture.pair_scans(pages), library, "replay", dpi=dpi)
     times = {"import": perf_counter() - start}
@@ -67,21 +83,12 @@ def _run(pages: list[Path], dpi: int, library: Path) -> tuple[dict, dict]:
     hashes = {"crops": _digest(crops)}
 
     start = perf_counter()
-    measurements = [app_cards.measured_row(library, row) for row in rows]
+    workers = 1 if serial else app_cards.measurement_workers(library, rows)
+    measurements = list(rgb.ordered_cards(rows, lambda row: app_cards.measured_row(library, row), workers))
     times["assess"] = perf_counter() - start
     if not all(measurements):
         raise ValueError("An imported scan could not be measured")
-    # Check each real receipt before comparing repeats. Only the temporary
-    # library's random load identifier changes between otherwise identical runs.
-    comparable = []
-    for row, measured in zip(rows, measurements, strict=True):
-        current = row | measured
-        receipt = measured.get(scan_backing.MEASURE_MEDIA)
-        if not receipt or receipt != grader.measurement_key(library, current):
-            raise ValueError("A measurement receipt does not match the imported pair")
-        stable = grader.measurement_key(library, current | {"load_id": ""})
-        comparable.append(measured | {scan_backing.MEASURE_MEDIA: stable})
-    hashes["assess"] = _digest(comparable)
+    hashes["assess"] = _digest(_comparable(library, r, m) for r, m in zip(rows, measurements, strict=True))
 
     # The benchmark measures in memory. Apply the same eligibility test to
     # those results that the queue applies after measurements have been saved.
@@ -101,7 +108,7 @@ def _run(pages: list[Path], dpi: int, library: Path) -> tuple[dict, dict]:
     return {"pairs": len(rows), "prepared_pairs": len(pairs), "sha256": hashes}, times
 
 
-def benchmark(folder: Path, repeats: int = 3) -> dict:
+def benchmark(folder: Path, repeats: int = 3, *, serial=False) -> dict:
     if repeats < 1:
         raise ValueError("Choose at least one repeat")
     pages, dpi = _pages(folder)
@@ -109,7 +116,7 @@ def benchmark(folder: Path, repeats: int = 3) -> dict:
     reference, samples = None, []
     for _ in range(repeats):
         with TemporaryDirectory(prefix="cardatlas_replay_") as temporary:
-            result, times = _run(pages, dpi, Path(temporary))
+            result, times = _run(pages, dpi, Path(temporary), serial=serial)
         if reference is not None and result != reference:
             raise ValueError("The same pages produced different results across repeats")
         reference = result
@@ -124,9 +131,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="saved Epson run starting at page_0001.tif")
     parser.add_argument("--repeats", type=int, default=3, help="fresh temporary libraries per run (default 3)")
+    parser.add_argument("--serial", action="store_true", help="measure one card at a time as a parity check")
     args = parser.parse_args()
     try:
-        print(json.dumps(benchmark(args.folder, args.repeats), indent=2))
+        print(json.dumps(benchmark(args.folder, args.repeats, serial=args.serial), indent=2))
     except (OSError, ValueError, Image.DecompressionBombError, capture.CaptureError, grader.GraderError) as error:
         parser.error(str(error))
 

@@ -271,13 +271,35 @@ def _is_dark_border(border: np.ndarray) -> bool:
     return float(border.max()) <= DARK_BORDER_MAX and float(border.max() - border.min()) <= DARK_BORDER_SPREAD
 
 
-def _light_and_cool(face: BorderAnalysis) -> tuple[np.ndarray, np.ndarray]:
+def _colour_planes(face: BorderAnalysis):
+    """Return brightness, spread and both positive halves of the signed blue cast."""
+    if face.pixels.dtype != np.uint8 or not face.pixels.size:
+        return face.brightest, face.spread, face.blue, -face.blue
+    red, green, blue = cv2.split(face.pixels)
+    bright = cv2.max(red, green)
+    cv2.max(bright, blue, dst=bright)
+    spread = cv2.min(red, green)
+    cv2.min(spread, blue, dst=spread)
+    cv2.subtract(bright, spread, dst=spread)
+    # Unsigned OpenCV subtraction saturates. Positive casts matter to the
+    # backing threshold, negative casts to the coolness ramp. Neither wraps.
+    return bright, spread, cv2.subtract(blue, red), cv2.subtract(red, blue)
+
+
+def _levels(values: np.ndarray, transform) -> np.ndarray:
+    """Apply the same float32 curve to 256 levels instead of every RGB pixel."""
+    if values.dtype == np.uint8 and values.size:
+        return cv2.LUT(values, transform(np.arange(256, dtype=np.float32)))
+    return transform(values.astype(np.float32))
+
+
+def _light_and_cool(bright: np.ndarray, warmth: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Scale the two backing cues separately. A black frame and a coloured one combine them differently."""
     low, high = DARK_CARD
-    light = (face.brightest.astype(np.float32) - low) / (high - low)
     warm_stock = 2.0 * BACKING_BLUE
-    cool = (warm_stock + face.blue.astype(np.float32)) / warm_stock
-    return np.clip(light, 0, 1, out=light), np.clip(cool, 0, 1, out=cool)
+    light = _levels(bright, lambda x: np.clip((x - low) / (high - low), 0, 1))
+    cool = _levels(warmth, lambda x: np.clip((warm_stock - x) / warm_stock, 0, 1))
+    return light, cool
 
 
 def _dark_border_fields(face: BorderAnalysis, border: np.ndarray,
@@ -292,11 +314,17 @@ def _dark_border_fields(face: BorderAnalysis, border: np.ndarray,
     backing = _backing_colour(face.pixels, border, dpi, dark=True)
     if backing is None or np.abs(backing - border).max() < 2 * TOLERANCE:
         return None
-    light, cool = _light_and_cool(face)
-    uncoloured = np.clip((2.0 * COLOUR_MIN - face.spread.astype(np.float32)) / COLOUR_MIN, 0.0, 1.0)
-    field = 2.0 * TOLERANCE * light * cool * uncoloured
-    mark_floor = max(float(border.max()) + TOLERANCE, 60.0)
-    marked = (face.brightest >= mark_floor).astype(np.float32) * (2.0 * TOLERANCE)
+    return _dark_ink_fields(face, max(float(border.max()) + TOLERANCE, 60.0))
+
+
+def _dark_ink_fields(face: BorderAnalysis, mark_floor: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Map a verified dark border to stock and mark fields. The backing gate stays with the caller."""
+    bright, spread, _, warmth = _colour_planes(face)
+    field, cool = _light_and_cool(bright, warmth)
+    field *= 2.0 * TOLERANCE
+    field *= cool
+    field *= _levels(spread, lambda x: np.clip((2.0 * COLOUR_MIN - x) / COLOUR_MIN, 0, 1))
+    marked = _levels(bright, lambda x: (x >= mark_floor).astype(np.float32) * (2.0 * TOLERANCE))
     return field, marked, field
 
 
@@ -308,13 +336,16 @@ def _colour_fields(face: BorderAnalysis) -> tuple[np.ndarray, np.ndarray, np.nda
     card), how unlike the border (a mark is card without colour), and the same field with only the
     backing and what lies beyond the scan as surround, which is what the marks are counted on.
     """
-    fill = face.brightest < FILL_DARK
-    light, cool = _light_and_cool(face)
-    uncoloured = np.clip(1 - face.spread.astype(np.float32) / (2 * COLOUR_MIN), 0, 1)
-    field = 2 * TOLERANCE * np.minimum(uncoloured, light * cool)
+    bright, spread, blue, warmth = _colour_planes(face)
+    field, cool = _light_and_cool(bright, warmth)
+    uncoloured = _levels(spread, lambda x: np.clip(1 - x / (2 * COLOUR_MIN), 0, 1))
+    field *= cool
+    np.minimum(uncoloured, field, out=field)
+    field *= 2 * TOLERANCE
+    fill = bright < FILL_DARK
     field[fill] = 255.0
-    neutral = (face.spread < COLOUR_MIN) & (face.brightest >= DARK_CARD[1])
-    backing = neutral & (face.blue > BACKING_BLUE)
+    neutral = (spread < COLOUR_MIN) & (bright >= DARK_CARD[1])
+    backing = neutral & (blue > BACKING_BLUE)
     marked = (neutral & ~backing).astype(np.float32) * (2 * TOLERANCE)
     return field, marked, (backing | fill).astype(np.float32) * 255.0
 

@@ -30,7 +30,7 @@ This guide covers CardAtlas's codebase architecture, fast local verification, br
 CardAtlas is a **single-server, multi-client** local-first architecture:
 
 - **One source of truth per library:** The Python HTTP server (`card-grading-app`) owns all condition calculations, pricing math, duplicate/rescan linking, background jobs, and SQLite persistence.
-- **Thin web UI & rich native clients:** Both the vanilla-JS browser SPA and the SwiftUI Mac/iOS apps render server state (`GET /api/state`), while the Apple apps add Bonjour discovery, guided camera capture, offline capture queues, and on-device Apple Vision Card Show Mode (`GET /api/guide`).
+- **Thin web UI & rich native clients:** The TypeScript and JavaScript browser app and the SwiftUI Mac/iOS apps render server state (`GET /api/state`), while the Apple apps add Bonjour discovery, guided camera capture, offline capture queues, and on-device Apple Vision Card Show Mode (`GET /api/guide`).
 - **Decoupled AI services:** Vision identification (`reader_url`) and AI ordinal grading (`grader_url`) are optional external HTTP services; CardAtlas remains fully functional offline without them.
 
 ### Python Backend (`src/card_grading/`)
@@ -46,18 +46,22 @@ CardAtlas is a **single-server, multi-client** local-first architecture:
 
 ### Web Frontend (`src/card_grading/app_static/`)
 
-The web app uses JavaScript, TypeScript and CSS. The Python package ships the HTML template, icon, compiled script, stylesheet and a manifest. The same package runs on desktops and in the NAS image without a JavaScript runtime.
+The web app uses JavaScript, TypeScript and CSS. The Python package ships the HTML template, icon, compiled scripts, stylesheet and a manifest. The same package runs on desktops and in the NAS image without a JavaScript runtime.
 
 Install the Python development dependencies below and Bun 1.5. The build uses Bun's built-in tools and has no third-party JavaScript dependencies. From the repository root, run `bun run dev` and open `http://127.0.0.1:8770`. Choose another port with `bun run dev --port 8771`.
 
 The development command starts a loopback-only copy of the pretend server with fictional cards, simulated scanner and models, and automatic jobs off. Set `PYTHON` to select a different interpreter from the repository's virtual environment. CSS edits keep the current page and form inputs. Script, template and icon changes reload the page. A failed build prints diagnostics and keeps the last working build. Ctrl+C removes the temporary library and build files.
 
-1. Edit the sources in `src/card_grading/app_static/`. Keep the neutral surfaces and indigo accent defined in `styles.css`. List each new script or stylesheet once in `frontend/entries.json`. Scripts share a browser scope and run in the listed order. The first typed helpers in `js/progress.ts` consume scan and work progress from Python.
-2. Run `bun run typecheck` for a quick TypeScript check. Run `bun run build` to type-check, minify and precompress both assets. The development server builds in a temporary folder, so this step is needed to update the shipped files.
+1. Edit the sources in `src/card_grading/app_static/`. Keep the neutral surfaces and indigo accent defined in `styles.css`. List each page script or stylesheet once in `frontend/entries.json`. Page scripts share a browser scope and run in the listed order. A worker runs in its own scope and can include shared pure functions. `frontend/library.d.ts` describes the shared server responses. `frontend/browser.d.ts` describes the globals still supplied by JavaScript. Remove a declaration there when its implementation moves to TypeScript.
+2. Run `bun run typecheck` to check TypeScript with strict settings and then check the JavaScript implementations with their TypeScript callers. The mixed check allows inferred and unspecified JS parameters. Run `bun run build` to repeat both checks, minify and precompress the assets. The development server builds in a temporary folder, so this step is needed to update the shipped files.
 3. Run `bun run test` to reproduce the build in memory, compare the outputs and load the compiled page against the demo. Run `bun run test:node` for the independent Node check. The Python browser tests exercise both runtimes when available.
-4. Include the two `.gz` files and `manifest.json` in `app_static/compiled/` with any source changes that affect them. The Node harness checks the source fingerprint in CI. Restart an ordinary Python server to pick up a new build.
+4. Include the generated `.gz`, `.br` and `manifest.json` files in `app_static/compiled/` with source changes that affect them. Use literal double-quoted IDs in the HTML and include `frontend/controls.d.ts` when the build updates it. The Node harness checks those declarations, the source fingerprint and compression parity in CI. Restart an ordinary Python server to pick up a new build.
 
-The server validates the files before serving the page. Script and stylesheet URLs include content hashes and can be cached for a year. The HTML and icon revalidate on visits. Gzip-capable clients receive compressed HTML, JavaScript and CSS. The Python server can also send the original bytes.
+The server validates the files before serving the page. Script and stylesheet URLs include content hashes and can be cached for a year. The HTML and icon revalidate on visits. The server negotiates Brotli or gzip for the built files and retains the original bytes for clients that decline compression.
+
+The guide makes the authenticated request on the page and passes the response blob to a dedicated worker. The worker parses the lists, searches them and returns up to 80 matching cards at a time. A browser that cannot start a worker uses the same search implementation on the page. Reopening revalidates the guide before reuse. Closing it schedules release of both the decoded guide and its worker after one minute.
+
+Calibration, scan repairs, comparisons, detailed inspection and collection management load when opened. Each entry is compiled separately. The main script pins their content hashes so an older tab cannot mix builds. Keep scanner interlocks, interrupted-pass recovery and review prompts on the initial page. Only a view may open after a deferred script arrives. The loader never replays a write or scan.
 
 The precision, recovery and severity report exporters also embed their own scripts and styles into standalone HTML. Keep those files in the Python package. The web server exposes only the compiled bundles, icon and page.
 
@@ -117,17 +121,36 @@ Run this on one finished calibration folder containing consecutive duplex pages 
 
 ```bash
 python scripts/benchmark_scans.py "/path/to/saved/run" --repeats 3
+python scripts/benchmark_scans.py "/path/to/saved/run" --repeats 3 --serial
 ```
 
-Each repeat imports the TIFFs into a new temporary library and removes it on exit. The command never starts a scanner or contacts a model. It checks the source files before and after the run and fails on missing pages, mixed resolutions or different output between repeats.
+Each repeat imports the TIFFs into a new temporary library and removes it on exit. The command never starts a scanner or contacts a model. It checks the source files before and after the run and fails on missing pages, mixed resolutions or different output between repeats. The second command measures cards one at a time with the same import settings. Compare both reports to check the ordering and measurements of parallel assessments.
 
 The JSON reports median milliseconds per batch. Compare `source_sha256`, pair counts and the four output fingerprints before comparing speed. Hashing and the initial file checks are outside the timings.
 
 - `import` includes pairing, crop selection, JPEG encoding and catalogue writes. The `crops` fingerprint covers both saved images and capture flags.
-- `assess` measures the saved pairs. Its fingerprint covers the centering, wear, coverage and edge-confidence columns.
+- `assess` measures the saved pairs. Its fingerprint covers centering, wear, coverage and edge confidence. Replay verifies the real page and measurement receipts first, then normalizes the random load ID and its dependent page checksums on a comparison copy.
 - `standard` and `v7` render alternative requests for the same eligible pairs. The v7 renderer takes native front corners before resizing. Add just the renderer advertised by the grader when estimating local processing time. Network transfer, inference, identification and pricing are separate.
 
 Replay uses the automatic flags produced by a fresh import. It cannot recover a manual review decision from a different library. A matching fingerprint confirms repeatability of the inputs to grading. It does not verify the model's accuracy.
+
+### Optional Apple and Bun comparisons
+
+Run the Apple checks on macOS with Xcode command-line tools and a Metal device. Keep saved pages, guide exports, image pairs and model inputs private. Nothing in the packaged app loads the experimental library or the compiled Bun tools.
+
+```bash
+python scripts/benchmark_apple.py "/path/to/saved/run" --repeats 3
+swift build --package-path apple --build-tests
+python scripts/benchmark_coreml.py "/path/to/private/pairs.json"
+python -m card_grading.offline --library /path/to/library-copy --output /tmp/guide.json
+bun frontend/benchmark-guide.mjs /tmp/guide.json 9
+```
+
+The pixel benchmark builds a temporary native library. It compares RGB conversion, grayscale, backing distances and the stock and mark fields used by corner assessment. Metal timings include copies and synchronization. The replay substitutes faster, matching kernels for the complete import and measurement run and checks the original output hashes. Check the call counts. A field that never runs in a batch has no effect on that timing. The command fails on any mismatch.
+
+The Core ML check additionally needs `coremltools` in an isolated Python environment. Give it a JSON array with one object per distinct physical card, for example `{"gallery":"a/front.jpg","probe":"a/rescan.jpg"}`. Use at least two cards, with a separately captured image for each probe. Paths must stay inside the sample folder. The tool compares a Core ML nearest-neighbor model against the app's Vision feature prints. It also compares the nine-logit ordinal decoder with the training code. Supply frozen predictions with `--logits predictions.npy --temperature 1.0` (a finite N × 9 array) or use the default test vectors. This measures retrieval and probability decoding. Image-grader accuracy requires the separate trained checkpoint and a labeled test set. Allowing all compute units does not identify which one handled a prediction.
+
+The Bun comparison runs the browser's checklist lookup as a standalone command. It checks complete result pages across source, compiled bytecode and experimental ahead-of-time builds. It rotates process order and reports median startup-inclusive time and executable sizes after warm-up. Browser worker timings must be measured separately.
 
 ### Timing the library and checklist
 
@@ -136,15 +159,29 @@ Run the first command for a self-contained smoke test. Use the second on the sam
 ```bash
 python scripts/pretend_server.py --benchmark
 python scripts/pretend_server.py --benchmark --library ./my_cards
+python scripts/pretend_server.py --benchmark --benchmark-edit --library ./my_cards
 ```
 
 The benchmark copies the library into a temporary directory, stubs the scanner and model services, and exits without starting an HTTP server. Allow space for a copy on filesystems without cloning. The JSON includes counts and a guide version so you can check that two runs used the same data.
 
-- `first_state` measures the first call to `CardApp.state()` in a new app instance. It includes any pending CSV synchronization and the offline guide export. The OS file cache may already be warm.
-- `repeat_state` and the three searches report median milliseconds over seven calls. Searches use a loaded index. The queries exercise an exact number, a maker and a single letter.
+- `first_state` measures the first call to `CardApp.state()` in a new app instance. A large guide can still be loading when the app opens. `initial_guide_ready` reports whether that response included a version. `guide_ready` measures total time since the same start until the guide is available. A later state must confirm its version when the first one was empty.
+- `repeat_state`, `repeat_jobs` and the three searches report median milliseconds over seven calls. `repeat_jobs` includes the work queue returned by `/api/jobs`. Earlier measurements timed only the job lanes. These timings exclude HTTP transport and browser rendering.
+- `index` measures the first explicit index lookup, which can already be warm. Searches use a loaded index and exercise an exact number, a maker and a single letter.
+- A fresh app opens the same copy for the `reopened_guide` measurement. Its version and payload length must match the first app. Temporary copies use their own disposable cache.
+- The optional edit test needs at least two cards, including one unannotated card. It writes a warmup note on the copy, then measures seven saves and the following incremental refreshes separately. Each response must reconstruct the same card list as a complete read. The report includes uncompressed byte counts and excludes the verification reads from the timings.
 - Copying the library, encoding the state for HTTP and drawing the UI are outside the timings. Compare several fresh runs on the same machine. Keep machine-specific time thresholds out of unit tests.
 
 When changing these paths, verify that checklist ranking and price selection agree with the saved scans. The database counts use a committed revision, so write price changes through `pricedb._price_transaction`. Build a new `prices.GradingOutlook` for every edited card or fee change. The collection ladder can show a lower quoted grade while the exact-grade comparison leaves a missing price blank.
+
+For a large database, the export process sends the server the compact guide JSON and its version. The server checks their combined digest before serving or caching the response. An incomplete transfer triggers a local rebuild. The initial build still reads the entire price database, so measure it separately from reopening an unchanged library.
+
+Large price databases can reuse a private guide and normalized checklist across launches. CardAtlas stores one replaceable pair per library under `~/Library/Caches/CardAtlas/guides` on macOS or `$XDG_CACHE_HOME/CardAtlas/guides` on other systems. Set `CARD_ATLAS_CACHE` to choose the parent of `guides`, including an empty temporary directory for a cold benchmark. You can delete these derived files while the app is closed. Missing, corrupt, incompatible or unwritable entries fall back to the source data. Increment `guide_cache.SCHEMA` when changing search normalization, price selection or the index format.
+
+During Home assembly the server can reuse one SQLite connection for consecutive review queries on the same request thread. Each query completes independently. A changed database or an active write-ahead log releases the connection, and the scope ends with the response.
+
+The server reuses a display snapshot only while its catalogue, settings, guide and media stamps agree. Progress polls can reuse the list of eligible card IDs after the same checks, including the database, its write-ahead log and any `cards.csv`. Job status, service availability, retries and step progress stay live. Workers select their own candidates and mutations still check original records.
+
+A browser can opt into incremental card lists by sending `X-CardAtlas-Cards: v1` on `GET /api/state`, then echoing the last `cards_token`. A delta contains the base token, complete ordered IDs and changed cards. A missing or outdated baseline gets a full list. Clients without this header keep the full response format.
 
 ---
 

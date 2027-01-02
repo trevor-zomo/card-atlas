@@ -38,6 +38,7 @@ from card_grading import (
     identify,
     identity_review,
     inbox,
+    library_state,
     local_reader,
     measurement_review,
     quick_review,
@@ -75,13 +76,13 @@ _PROTECTED_POSTS = {"/api/upload/v1", "/api/upload/scans/v1", "/api/import/v1"}
 _SAVED_POSTS = {"/api/failed_scans/retry/v1", "/api/failed_scans/delete/v1"}
 
 
-def _accepts_gzip(header: str) -> bool:
-    """Use gzip only when the client explicitly accepts it with a positive weight."""
+def _encoding_quality(header: str, encoding: str) -> float:
+    """Use only an explicitly accepted encoding with a valid positive weight."""
     for item in header.split(","):
-        match = re.fullmatch(r"gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?", item.strip(), re.I)
+        match = re.fullmatch(encoding + r"(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?", item.strip(), re.I)
         if match:
-            return float(match[1] or "1") > 0
-    return False
+            return float(match[1] or "1")
+    return 0.0
 
 
 def make_handler(app: CardApp, check_host: bool = True,
@@ -129,6 +130,7 @@ def make_handler(app: CardApp, check_host: bool = True,
              "/api/process": app.process, "/api/settings": app.change_settings}
     expected_token = (token or "").strip() or None
 
+    card_changes = library_state.CardChanges()
     session_key = secrets.token_bytes(32)
     session_seconds = 8 * 60 * 60
 
@@ -184,14 +186,19 @@ def make_handler(app: CardApp, check_host: bool = True,
             if self._unchanged(f'"{asset.digest}"', headers):
                 return
             body = asset.body
-            if asset.compressed is not None and _accepts_gzip(",".join(self.headers.get_all("Accept-Encoding", []))):
+            encodings = ",".join(self.headers.get_all("Accept-Encoding", []))
+            br, gz = _encoding_quality(encodings, "br"), _encoding_quality(encodings, "gzip")
+            if asset.brotli is not None and br > 0 and br >= gz:
+                body = asset.brotli
+                headers["Content-Encoding"] = "br"
+            elif asset.compressed is not None and gz > 0:
                 body = asset.compressed
                 headers["Content-Encoding"] = "gzip"
             self._send(body, asset.mime, headers=headers)
 
         def _snapshot(self, *, guide: bool) -> None:
             """Compress large library responses for the phone without caching mutable card state."""
-            compressed = _accepts_gzip(",".join(self.headers.get_all("Accept-Encoding", [])))
+            compressed = _encoding_quality(",".join(self.headers.get_all("Accept-Encoding", [])), "gzip") > 0
             headers = {"Vary": "Accept-Encoding", "Cache-Control": "private, no-cache"}
             if guide:
                 body, version = app.guide(compressed=compressed)
@@ -199,7 +206,12 @@ def make_handler(app: CardApp, check_host: bool = True,
                 if self._unchanged(f'"guide-{version}"', headers):
                     return
             else:
-                body = json.dumps(app.state(), separators=(",", ":")).encode()
+                if base := self.headers.get("X-CardAtlas-Cards"):
+                    state = app.state(changes=card_changes, base=base)
+                    headers.update({"Vary": "Accept-Encoding, X-CardAtlas-Cards", "Cache-Control": "private, no-store"})
+                else:
+                    state = app.state()
+                body = json.dumps(state, separators=(",", ":")).encode()
                 if compressed:
                     body = gzip.compress(body, compresslevel=1, mtime=0)
             if compressed:
@@ -363,7 +375,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.job.as_dict() if app.job else None)
                 elif url.path == "/api/jobs":
                     # the job of each lane, and how the cards that wait stand
-                    jobs = app.jobs_view() | {"queue": app.queue_state()}
+                    jobs = app.job_progress()
                     if app.mac_reader_only:
                         jobs.update(mac_reader_only=True, library_key=dashboard.source(app.library)["key"],
                                     library=str(app.library.resolve()))

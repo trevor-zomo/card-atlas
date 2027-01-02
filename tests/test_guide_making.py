@@ -1,5 +1,6 @@
 """The library opens without waiting for its complete set lists and prices, and tells of them when they are there."""
 
+import json
 import subprocess
 import threading
 
@@ -200,6 +201,20 @@ def test_large_lists_are_made_by_a_process_of_their_own_and_without_it_here(libr
         patch.setattr(offline, "_export", lambda _: pytest.fail("made in the app's own process"))
         apart = offline.guide_export(folder)
     assert len(results) == 1 and apart | {"made_at": ""} == expected | {"made_at": ""}
+    with monkeypatch.context() as patch:
+        # The HTTP response can reuse the worker's compact JSON. A truncated
+        # transfer must fall back to a local export before the cache sees it.
+        patch.setattr(offline, "_export", lambda _: pytest.fail("decoded in the app's own process"))
+        data, version = offline.guide_export(folder, encoded=True)
+        assert version == expected["version"]
+        decoded = json.loads(data)
+        assert decoded | {"made_at": ""} == expected | {"made_at": ""}
+        assert data == json.dumps(decoded, separators=(",", ":")).encode()
+    with monkeypatch.context() as patch:
+        cut = subprocess.CompletedProcess([], 0, stdout=results[-1].stdout[:-1])
+        patch.setattr(offline.subprocess, "run", lambda *a, **kw: cut)
+        data, version = offline.guide_export(folder, encoded=True)
+        assert version == expected["version"] and json.loads(data)["sets"] == expected["sets"]
     # no other process can be started, or it fails
     for program in ("/nowhere/python", "/usr/bin/false"):
         monkeypatch.setattr(offline.sys, "executable", program)
@@ -208,3 +223,53 @@ def test_large_lists_are_made_by_a_process_of_their_own_and_without_it_here(libr
     monkeypatch.setattr(offline, "APART_BYTES", 10**9)
     monkeypatch.setattr(offline.subprocess, "run", lambda *a, **kw: pytest.fail("a process for two cards"))
     assert offline.guide_export(folder)["version"] == expected["version"]
+
+
+def test_repeated_printing_labels_keep_the_full_qualification_and_do_not_share_mutable_names():
+    entry = {"player": "José Pérez #88 [Blue /25]", "card_number": "88"}
+    words, qualification = pricedb.guide_label(entry)
+    assert (words, qualification) == (["JOSE", "PEREZ"], "(BLUE /25)")
+    words.clear()
+    assert pricedb.guide_label(entry) == (["JOSE", "PEREZ"], "(BLUE /25)")
+    assert pricedb.printing_label("José Pérez [Blue /50]") == (["JOSE", "PEREZ"], "(BLUE /50)")
+
+
+def test_large_guide_cache_survives_restart_but_never_masks_source_edits(library, monkeypatch, tmp_path):
+    from card_grading import checklist_search, guide_cache
+
+    root = tmp_path / "cache"
+    monkeypatch.setenv("CARD_ATLAS_CACHE", str(root))
+    monkeypatch.setattr(guide_cache, "MIN_BYTES", 1)
+    folder = library.library
+    data, version = library.guide()
+    assert isinstance(data, guide_cache.Guide)
+    index = checklist_search.Index(data)
+    expected = checklist_search.candidates(index, {}, {}, {}, "", "#320")
+    assert expected[0]["ungraded"] == "2.50"
+    with monkeypatch.context() as patch:
+        patch.setattr(offline, "guide_export", lambda *a, **kw: pytest.fail("re-exported a current guide"))
+        patch.setattr(checklist_search, "_normalize", lambda *a: pytest.fail("renormalized a current index"))
+        restored, same = app.CardApp(folder).guide()
+        assert (restored, same) == (data, version)
+        rebuilt = checklist_search.Index(restored)
+        assert rebuilt.by_key == index.by_key and rebuilt.by_name == index.by_name
+        assert checklist_search.candidates(rebuilt, {}, {}, {}, "", "#320") == expected
+    # A truncated index and damaged guide are both disposable.
+    data.index_path.write_bytes(b"broken")
+    assert checklist_search.Index(data).by_key == index.by_key
+    path = data.index_path.with_suffix(".guide")
+    path.write_bytes(path.read_bytes()[:-1] + b"!")
+    recovered, same = app.CardApp(folder).guide()
+    assert same == version and recovered.endswith(b"}")
+    sets.add_set(folder, "1976", "Topps", ["Hank Aaron #1|9.00|12|13"], "test")
+    changed, new_version = app.CardApp(folder).guide()
+    assert new_version != version
+    choices = checklist_search.candidates(checklist_search.Index(changed), {}, {}, {}, "", "1976 #1")
+    assert choices[0]["ungraded"] == "9.00"
+    # A file in place of the cache directory must not make the app unusable.
+    blocked = root / "not-a-directory"
+    blocked.write_text("keep")
+    monkeypatch.setenv("CARD_ATLAS_CACHE", str(blocked))
+    uncached, same = app.CardApp(folder).guide()
+    assert same == new_version and checklist_search.Index(uncached).by_key == checklist_search.Index(changed).by_key
+    assert blocked.read_text() == "keep"

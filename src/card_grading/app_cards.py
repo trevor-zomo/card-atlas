@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from http import HTTPStatus
 from itertools import combinations
 from pathlib import Path
@@ -32,6 +32,7 @@ from card_grading import (
     protection,
     reader_images,
     rescan_print,
+    rgb,
     scan_backing,
     scanner_evidence,
     scans,
@@ -1118,6 +1119,15 @@ def measurement_groups(rows: list[dict]) -> dict[str, list[dict]]:
     return same_card([r for r in rows if not protection.held(r) and not capture.pair_flagged(r)])
 
 
+def measurement_workers(library: Path, rows: list[dict]) -> int:
+    """Reserve full-page scans and unknown sizes for serial assessment."""
+    if len(rows) < 3 or capture.CROP_WORKERS < 2:
+        return 1
+    paths = (_library_file(library, row[field]) for row in rows
+             for field in ("front_file", "back_file") if row.get(field))
+    return min(len(rows), capture.CROP_WORKERS) if rgb.fits_batch(paths) else 1
+
+
 def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | None = None,
                       stop=None, on_progress=None, *, shared: set[str] | None = None,
                       protected: set[str] | None = None) -> int:
@@ -1131,17 +1141,13 @@ def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | N
     groups = measurement_groups([r for r in catalogue if r["card_id"] not in protected]) if catalogue else {}
     shared = activity.shared_images(library, source_rows) if shared is None else shared
     together: dict[tuple, dict] = {}   # what the scans of a card show together is the same for each of them
-    measured = 0
-    total = len(rows)
-    for index, row in enumerate(rows, start=1):
-        if stop is not None and stop():
-            break
+    def evaluate(original):
+        row = original.copy()
         if any(s["card_id"] in shared or match_evidence.pair_hold(s) for s in groups.get(row["card_id"], (row,))):
-            if on_progress is not None:
-                on_progress(index, total)
-            continue
+            return {}, False
         grader.bind_legacy_estimate(row)
         row.update(dict.fromkeys(MEASURE_COLUMNS, ""))
+        centered = False
         if (row.get("front_file") and not protection.held(row) and row["card_id"] not in protected
                 and not capture.pair_flagged(row)):
             others = tuple(other for other in groups.get(row["card_id"], []) if other["card_id"] != row["card_id"])
@@ -1159,9 +1165,24 @@ def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | N
             else:
                 row.update(fn(library, row))
             row[prices.SCAN_GRADE_COLUMN] = str(prices.scan_grade(row) or "")
-            measured += bool(row["centering_worst"])
-        if on_progress is not None:
-            on_progress(index, total)
+            centered = bool(row["centering_worst"])
+        return {k: v for k, v in row.items() if original.get(k) != v}, centered
+
+    # Linked readings reuse the first assessment of their group. Keep these
+    # serial, along with ambiguous, held and duplicate catalogue records.
+    ids = {row["card_id"] for row in rows}
+    independent = (len(ids) == len(rows) and ids.isdisjoint(groups) and ids.isdisjoint(shared)
+                   and ids.isdisjoint(protected)
+                   and all(not (protection.held(r) or capture.pair_flagged(r) or match_evidence.pair_hold(r))
+                           for r in rows))
+    workers = measurement_workers(library, rows) if independent else 1
+    measured = 0
+    with closing(rgb.ordered_cards(rows, evaluate, workers, stop)) as readings:
+        for index, (updates, centered) in enumerate(readings, start=1):
+            rows[index - 1].update(updates)
+            measured += centered
+            if on_progress is not None:
+                on_progress(index, len(rows))
     return measured
 
 

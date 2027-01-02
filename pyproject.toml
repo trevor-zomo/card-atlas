@@ -40,7 +40,8 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 card_grading = [
-    "app_static/index.html", "app_static/cards.svg", "app_static/compiled/*.gz", "app_static/compiled/manifest.json",
+    "app_static/index.html", "app_static/cards.svg", "app_static/compiled/*.gz", "app_static/compiled/*.br",
+    "app_static/compiled/manifest.json",
     # Standalone reports inline these six files and can be opened without the web app.
     "app_static/severity.css", "app_static/js/severity.js",
     "app_static/precision.css", "app_static/js/precision.js",

@@ -7,6 +7,7 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Callable
+from functools import lru_cache
 from http import HTTPStatus
 
 from card_grading import activity, copy_positions, duplicates
@@ -35,8 +36,13 @@ def describe(row: dict) -> dict:
 
 
 def _natural(text):
+    return _sort_key(str(text))
+
+
+@lru_cache(maxsize=4096)
+def _sort_key(text: str):
     return tuple((1, len(t.lstrip("0")), t.lstrip("0")) if t.isdigit() else (0, t.casefold())
-                 for t in re.split(r"(\d+)", str(text)))
+                 for t in re.split(r"(\d+)", text))
 
 
 def _order(card):

@@ -45,18 +45,19 @@ def digest(path: Path) -> str:
         return value.hexdigest()
 
 
-def _map_files(operation, items):
+def _map_files(operation, items, *, minimum=8, workers=4):
     """Run independent I/O in bounded batches. Keep input order and close workers before cleanup."""
-    if len(items) < 8:
+    workers = min(workers, os.cpu_count() or 1)
+    if len(items) < minimum or workers == 1:
         return list(map(operation, items))
-    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as workers:
-        return list(workers.map(operation, items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(operation, items))
 
 
 def file_stamp(path: Path) -> tuple:
     """Identity of the current regular file. Never follow a link at the file name."""
     try:
-        info = path.lstat()
+        info = os.lstat(path)
         if stat.S_ISREG(info.st_mode):
             return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
     except (OSError, ValueError):

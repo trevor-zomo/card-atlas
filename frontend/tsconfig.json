@@ -1,12 +1,13 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["ES2022", "DOM"],
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "moduleDetection": "legacy",
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noEmit": true,
     "types": []
   },
-  "include": ["../src/card_grading/app_static/js/**/*.ts"]
+  "files": ["controls.d.ts"],
+  "include": ["browser.d.ts", "library.d.ts", "selectors.d.ts", "../src/card_grading/app_static/js/**/*.ts"]
 }

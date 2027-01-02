@@ -1,7 +1,25 @@
 {
-  "source": "d192e24f8b6d8347d84d366e6e19e738a24fb05aef77c4a4cf224150f7edc46f",
+  "source": "78032713cdb9b28276308a630526d9d41bcd21d56296ebf7b11295ad425be724",
   "assets": {
-    "app.js": "668e1cb915c0c63165f906f71f1a0883a9698aa1102b47d09ec7c08adaf89952",
+    "calibration.js": "cd8eb7decf9dcbfdd86d12e61f35d26b001ab8a68b5ae16cefdff7ab2073a143",
+    "repair.js": "06aec7026f384a7e53c5c36283c5d50c0fc1be0f0620855544abce6960838bde",
+    "inspection.js": "be6fed3d24fb701ecb8ea5f98c650206981b0d0cd1c53f75743c265c575da15f",
+    "organize.js": "1aa4bc992cd8eafc3ce5935d70dd5f3d5f92cff313fb8970e8dbb4b1acd694a9",
+    "comparison.js": "88676eeb7a83e78a2770fc3a32eefb83d1c278d14c75384ea93468e26a7ac861",
+    "guide-worker.js": "5057f0870d15626a85a528b97bc166c934d2af60a37e2923ee943c37a675aab3",
+    "app.js": "2cb2ce2cea49a5a9ffe8ac8bc4fe0f7ee9451be71fae2f5604153018adf305b2",
     "app.css": "505d22fc48aeee35100dbc5e236e63101770c0fd7b8972c610713600f3c46d7a"
-  }
+  },
+  "brotli": {
+    "calibration.js": "c1b11a58e3af2fdf359949953f6827aa2658b531dc3dc3ccff36c516942570dc",
+    "repair.js": "19e4670713eec65cd0f7c2a6db087ed5d7e3a741a48abd0c3ee75da414003993",
+    "inspection.js": "266824052ab582e469d989ae7c5714d50e6ed5c373b33fcc52058591ddba3855",
+    "organize.js": "0bb0317d9ae20e48910bdcbe04cbae345e5e1d6ce51ba1ce0cde78e87bb0bba7",
+    "comparison.js": "7bb6e8b419070968e5f3d9acc45c3e04d4533f1729d26704ca13e838a5a858b9",
+    "guide-worker.js": "6c0d43ab963905cf9367404e4856850846574326d686abec5ca78aacc7568708",
+    "app.js": "19d10f853af864349d069fcfb3f358639bdf818be3f39544311e4f90e9e9d78d",
+    "app.css": "06158bba53cea03d2a43eaee3885290c36a38529a071c562fa6aaccacf4b34a9",
+    "index.html": "435080a051d802014b79d3c23109058109be8f2685025603751b8f8ade06016b"
+  },
+  "page": "eed647da4170a5a7d90baa258570a9594821ec8357a770433b09eee7dc8487b7"
 }

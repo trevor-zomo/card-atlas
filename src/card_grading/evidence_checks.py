@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import struct
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
@@ -13,6 +14,7 @@ from PIL import Image
 
 from card_grading import (
     capture,
+    card_store,
     catalogue,
     duplicates,
     edge_review,
@@ -248,9 +250,20 @@ def reused_photos(library: Path, rows: list[dict]) -> set[tuple[str, str]]:
     return copied | historical_copies(library, pending, existing=True)
 
 
+def review_pages(library: Path, rows: list[dict]) -> tuple[set[str], dict[str, str]]:
+    """One read of the current pages for the two projections of the same catalogue snapshot."""
+    from card_grading import identify_media
+
+    disputed, shared = page_identity.review(library, rows)
+    copied = disputed | {cid for cid, _ in reused_photos(library, rows)}
+    copied.update(identify_media.repeated_pages(library, rows))
+    return copied, shared
+
+
 def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grading: bool = False,
           identity_only: bool = False,
-          shared_images: set[str] | None = None, retained: set[str] | None = None) -> dict[str, str]:
+          shared_images: set[str] | None = None, retained: set[str] | None = None,
+          pages: tuple[set[str], dict[str, str]] | None = None) -> dict[str, str]:
     """A disputed member cannot keep supplying grade evidence to another capture of the same card.
 
     The returned map is for this operation only. In particular, do not write its projection back
@@ -262,7 +275,6 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         confidence,
         copy_positions,
         grader,
-        identify_media,
         identity_review,
         specimens,
     )
@@ -272,11 +284,9 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
     unresolved = [r["card_id"] for r in rows if not r.get("card_code")
                   and (roots is None or originals[r["card_id"]]["card_id"] in roots)]
     records = identity_drafts.records(library, ids=unresolved)
-    copied = {cid for cid, _ in reused_photos(library, rows)}
+    disputed, shared = pages if pages is not None else review_pages(library, rows)
+    copied = disputed.copy()
     copied.update(activity.shared_images(library, rows) if shared_images is None else shared_images)
-    disputed_pages, shared = page_identity.review(library, rows)
-    copied.update(disputed_pages)
-    copied.update(identify_media.repeated_pages(library, rows))
     # Suspending a link pauses the transfer. It cannot resolve which
     # physical copy owns a disputed page, even in a single-card query.
     copied = duplicates.linked_owners(rows, copied)
@@ -518,30 +528,45 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
                  "ON c.capture_id=s.capture_id WHERE s.voided_at IS NULL"))
     query = "SELECT data_json FROM cards"
     for (data,) in catalogue.review_data(library, query):
-        row = json.loads(data)
+        row = card_store.parse(data)
         recorded = (row["card_id"], row.get("scanned_at") or "") in submitted
-        if (not row.get("source_digest") and not row.get("read_media_sha256") and not capture.keeps_uploads(row)
-                and row.get("capture_source") == "photo" and not recorded):
-            continue
-        # The published position still depends on the archive after two retakes.
-        if row.get("recovery_position") and re.fullmatch("[0-9a-f]{32}", row.get("load_id") or ""):
-            archives.add(library / recovery_archive.RECOVERIES / row["load_id"] / "recovery.json")
-        for side in ("front", "back"):
-            crop = Path(row.get(side + "_file") or "")
-            if crop.is_relative_to("images") and ".." not in crop.parts:
-                names.add(library / crop)
-                if row.get("read_media_sha256"):
-                    names.add(library / capture.ORIGINALS_DIR / crop.relative_to("images"))
-            page = Path(row.get(side + "_original") or "")
-            if scanner_evidence.recovered_page(page, row.get("load_id") or ""):
-                archives.add(library / page.parent / "recovery.json")
-            elif scanner_evidence.archived_page(page, row.get("load_id") or ""):
-                archives.add(library / page.parent / "manifest.json")
-                names.add(library / page)
-            elif ((recorded or capture.keeps_uploads(row) or row.get("recovery_position"))
-                  and page.is_relative_to(capture.ORIGINALS_DIR) and ".." not in page.parts):
-                names.add(library / page)
-    return tuple(sorted(names)), tuple(sorted(archives))
+        files, manifests = _card_paths(
+            library, row.get("load_id") or "", bool(row.get("recovery_position")),
+            bool(row.get("read_media_sha256")), capture.keeps_uploads(row), recorded,
+            bool(row.get("source_digest")), row.get("capture_source") == "photo",
+            tuple((row.get(side + "_file") or "", row.get(side + "_original") or "") for side in ("front", "back")))
+        names.update(files)
+        archives.update(manifests)
+    return tuple(sorted(names, key=str)), tuple(sorted(archives, key=str))
+
+
+@lru_cache(maxsize=16384)
+def _card_paths(
+    library: Path, load: str, recovery: bool, read: bool, uploads: bool, recorded: bool,
+    sealed: bool, photo: bool, sides: tuple[tuple[str, str], ...],
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Reuse path construction across revisions. File existence, contents and metadata are always checked live."""
+    if photo and not (sealed or read or uploads or recorded):
+        return (), ()
+    names, archives = [], []
+    if recovery and re.fullmatch("[0-9a-f]{32}", load):
+        archives.append(library / recovery_archive.RECOVERIES / load / "recovery.json")
+    for working, original in sides:
+        crop = Path(working)
+        if crop.is_relative_to("images") and ".." not in crop.parts:
+            names.append(library / crop)
+            if read:
+                names.append(library / capture.ORIGINALS_DIR / crop.relative_to("images"))
+        page = Path(original)
+        if scanner_evidence.recovered_page(page, load):
+            archives.append(library / page.parent / "recovery.json")
+        elif scanner_evidence.archived_page(page, load):
+            archives.append(library / page.parent / "manifest.json")
+            names.append(library / page)
+        elif ((recorded or uploads or recovery) and page.is_relative_to(capture.ORIGINALS_DIR)
+              and ".." not in page.parts):
+            names.append(library / page)
+    return tuple(names), tuple(archives)
 
 
 @lru_cache(maxsize=4096)
@@ -561,6 +586,20 @@ def _companions(manifest: Path, stamp: tuple) -> tuple[Path, ...]:
                  or scanner_evidence.DIAGNOSTIC.fullmatch(name))
 
 
+_STAMP = struct.Struct("<QQQqq")
+
+
+def _stamp_bytes(path: Path) -> bytes:
+    """Retain every timestamp and file identity bit without formatting thousands of tuples per poll."""
+    stamp = scanner_evidence.file_stamp(path)
+    if not stamp:
+        return b"\0"
+    try:
+        return b"\1" + _STAMP.pack(*stamp)
+    except struct.error:  # E.g. a filesystem with wider inode numbers.
+        return b"\2" + repr(stamp).encode()
+
+
 def media_revision(library: Path, revision: str) -> str:
     """A vanished or replaced file must invalidate an open card and submission draft."""
     if not revision:
@@ -568,7 +607,7 @@ def media_revision(library: Path, revision: str) -> str:
     digest = hashlib.sha256()
     paths, manifests = _media_paths(library.resolve(), revision)
     for path in paths:
-        digest.update(repr(scanner_evidence.file_stamp(path)).encode())
+        digest.update(_stamp_bytes(path))
     for manifest in manifests:
         if manifest.name == "recovery.json":
             # Include fragments, request, confirmation and original input bytes.

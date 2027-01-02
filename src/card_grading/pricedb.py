@@ -448,10 +448,17 @@ SUBSET_CAPTIONS = {"(IN ACTION)", "(BOYHOOD PHOTO)", "(ALL TIME ALL STAR)", "(AL
                    "(HIGHLIGHT)", "(TURN BACK THE CLOCK)"}
 
 
+@lru_cache(maxsize=256)
+def _printing_label(text: str) -> tuple[tuple[str, ...], str]:
+    """The name, base-printing and alternate-price checks often read the same title in succession."""
+    name, opening, rest = text.replace("[", "(").replace("]", ")").partition("(")
+    return tuple(_words(name)), " ".join((opening + rest).upper().split())
+
+
 def printing_label(text: str) -> tuple[list[str], str]:
     """Keep the entire qualification, including any serial numbers, apart from the printed name."""
-    name, opening, rest = text.replace("[", "(").replace("]", ")").partition("(")
-    return _words(name), " ".join((opening + rest).upper().split())
+    words, qualification = _printing_label(text)
+    return list(words), qualification
 
 
 def guide_label(line: dict) -> tuple[list[str], str]:
@@ -1154,8 +1161,11 @@ def set_lines(library: Path, sync: bool = True) -> Iterator[tuple[list[dict], li
             chosen = _newest_lines([dict(zip(fields, row, strict=True)) for row in conn.execute(
                 f"""SELECT {_GUIDE_FIELDS}, id, origin, brand_key, number_key
                    FROM guide WHERE year = ? AND brand_key = ? ORDER BY id""", key)])
-            guide = [{name: line[name] for name in GUIDE_COLUMNS} for line in chosen]
-            yield checklist, guide
+            # These dictionaries are local to this set. Drop the four lookup
+            # fields in place instead of copying every price into a second row.
+            for line in chosen:
+                del line["id"], line["origin"], line["brand_key"], line["number_key"]
+            yield checklist, chosen
 
 
 def all_lines(library: Path) -> tuple[list[dict], list[dict]]:

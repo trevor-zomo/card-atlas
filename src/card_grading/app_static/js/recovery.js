@@ -1,5 +1,7 @@
 // Coordinates always refer to the original scan. The inspector and study share the same labels.
-function recoveryPanel(root, report, {pick, photos = {}, dpi, offline = false} = {}) {
+/** @param {{pick?: (key: string) => void, photos?: Record<string, HTMLImageElement | string>, dpi?: number, offline?: boolean}} [options] */
+function recoveryPanel(root, report, options = {}) {
+  const {pick, photos = {}, dpi, offline = false} = options;
   root.replaceChildren();
   root.hidden = !report;
   if (!report) return;
@@ -58,11 +60,12 @@ function recoveryPanel(root, report, {pick, photos = {}, dpi, offline = false} =
       art.replaceChildren(canvas, toggle);
       art.hidden = false;
     };
-    if (crop || typeof photos[side] === "string") {
+    const photo = photos[side];
+    if (crop || typeof photo === "string") {
       const im = new Image();
       im.onload = () => draw(im);
-      im.src = crop ? "data:image/png;base64," + crop.image : photos[side];
-    } else if (photos[side]) draw(photos[side]);
+      im.src = crop ? "data:image/png;base64," + crop.image : String(photo);
+    } else if (photo) draw(photo);
     if (side === "front" && pick) pick(key);
   }
   const grid = h("div", {className: "er-grid"});
@@ -77,7 +80,7 @@ function recoveryPanel(root, report, {pick, photos = {}, dpi, offline = false} =
         h("small", {}, caption + (wear_mm == null ? "" : " · " + wear_mm.toFixed(3) + " mm")));
       if (isEstimate) {
         buttons.push(cell);
-        cell.type = "button";
+        cell.setAttribute("type", "button");
         cell.dataset.state = state;
         cell.setAttribute("aria-pressed", "false");
         cell.setAttribute("aria-label", side + " " + names[key] + " · " + caption);

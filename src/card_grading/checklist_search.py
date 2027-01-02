@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import json
 import threading
@@ -10,7 +11,7 @@ from collections.abc import Iterator
 from functools import lru_cache
 from typing import NamedTuple
 
-from card_grading import identify, miscut, pricedb, sets
+from card_grading import guide_cache, identify, miscut, pricedb, sets
 
 Key = tuple[str, str, str, str]  # normalized year, maker, number, full name
 _MAX_RESULTS = 16
@@ -37,6 +38,49 @@ class _Listing(NamedTuple):
                 "player": self.player, "ungraded": self.ungraded}
 
 
+def _normalize(data: bytes) -> Iterator[tuple]:
+    # Numbers and players recur across sets. Drop the cache when this build finishes.
+    normalize = lru_cache(maxsize=8192)(name_key)
+    for entry in json.loads(data)["sets"]:
+        year, brand = entry["year"], entry["brand"]
+        year_key, maker, _ = pricedb.card_key(entry)
+        label = name_key(f"{year} {brand}")
+        listings = []
+        for card in entry["cards"]:
+            number = card["number"]
+            number_key = pricedb.number_key(year_key, maker, number)
+            printed = normalize(number)
+            names = card["player"].split(sets.NAMES_SEPARATOR)
+            # The export has one amount per number. A shared number needs a fresh, named lookup.
+            raw = (card.get("ungraded") or "") if len(names) == 1 else ""
+            for name in names:
+                player = normalize(name)
+                if not player:
+                    continue
+                listings.append((number, number_key, name, player, raw, f"{player} {label} {printed}"))
+        yield year, brand, year_key, maker, listings
+
+
+def _listings(data: bytes) -> Iterator:
+    """Persist normalized keys per set. Never mix two guides or deserialize executable objects."""
+    if not isinstance(data, guide_cache.Guide):
+        yield from _normalize(data)
+        return
+    key = hashlib.sha256(data).hexdigest()
+    cached = guide_cache.read(data.index_path, key)
+    if cached and cached[1] == str(guide_cache.SCHEMA):
+        # Decode by set to keep the memory overhead bounded on large guides.
+        for group in cached[0].splitlines():
+            yield json.loads(group)
+        return
+    packed = bytearray()
+    for group in _normalize(data):
+        yield group
+        packed.extend(json.dumps(group, separators=(",", ":")).encode())
+        packed.append(10)
+    guide_cache.write(data.index_path, key, str(guide_cache.SCHEMA), packed)
+
+
 class Index:
     """One compact listing per printing. Only materialize card dictionaries for the matches we return."""
 
@@ -45,29 +89,13 @@ class Index:
         self.by_number: dict[str, list[Key]] = defaultdict(list)
         self.by_name: dict[str, list[Key]] = defaultdict(list)
         self.by_last: dict[str, list[Key]] = defaultdict(list)
-        # Numbers and players recur across sets. Drop the cache when this build finishes.
-        normalize = lru_cache(maxsize=8192)(name_key)
-        for entry in json.loads(data)["sets"]:
-            year, brand = entry["year"], entry["brand"]
-            year_key, maker, _ = pricedb.card_key(entry)
-            label = name_key(f"{year} {brand}")
-            for card in entry["cards"]:
-                number = card["number"]
-                number_key = pricedb.number_key(year_key, maker, number)
-                printed = normalize(number)
-                names = card["player"].split(sets.NAMES_SEPARATOR)
-                # The export has one amount per number. A shared number needs a fresh, named lookup.
-                raw = (card.get("ungraded") or "") if len(names) == 1 else ""
-                for name in names:
-                    player = normalize(name)
-                    if not player:
-                        continue
-                    key = (year_key, maker, number_key, player)
-                    text = f"{player} {label} {printed}"
-                    self.by_key[key] = _Listing(year, brand, number, name, raw, text)
-                    self.by_name[player].append(key)
-                    self.by_last[player.rsplit(" ", 1)[-1]].append(key)
-                    self.by_number[number_key].append(key)
+        for year, brand, year_key, maker, listings in _listings(data):
+            for number, number_key, name, player, raw, text in listings:
+                key = (year_key, maker, number_key, player)
+                self.by_key[key] = _Listing(year, brand, number, name, raw, text)
+                self.by_name[player].append(key)
+                self.by_last[player.rsplit(" ", 1)[-1]].append(key)
+                self.by_number[number_key].append(key)
 
         # Sort once in the same order that breaks ties in _ranked. Keep just
         # references to keys and text so searching needn't look up every card.

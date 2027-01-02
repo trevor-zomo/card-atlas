@@ -190,6 +190,18 @@ def test_offline_replay_is_repeatable_and_leaves_only_original_pages(tmp_path, m
     assert sorted(tmp_path.iterdir()) == pages and [p.read_bytes() for p in pages] == before
 
 
+def test_batch_replay_matches_one_at_a_time_including_page_order(tmp_path, replay, monkeypatch):
+    for i in range(1, 9):
+        page(tmp_path / f"page_{i:04d}.tif", seed=i)
+    monkeypatch.setattr(capture, "CROP_WORKERS", 2)
+    parallel = replay.benchmark(tmp_path, repeats=1)
+    monkeypatch.setattr(capture, "CROP_WORKERS", 1)
+    serial = replay.benchmark(tmp_path, repeats=1, serial=True)
+    assert parallel["pairs"] == serial["pairs"] == 4
+    assert parallel["source_sha256"] == serial["source_sha256"]
+    assert parallel["sha256"] == serial["sha256"]
+
+
 @pytest.mark.parametrize("change", [{"measurement_media_sha256": ""}, {"corner_wear": "9.99"}])
 def test_replay_checks_every_receipt_before_comparing_loads(tmp_path, replay, monkeypatch, change):
     for i in (1, 2):
@@ -198,6 +210,26 @@ def test_replay_checks_every_receipt_before_comparing_loads(tmp_path, replay, mo
     monkeypatch.setattr(replay.app_cards, "measured_row", lambda *args: measure(*args) | change)
     with pytest.raises(ValueError, match="measurement receipt"):
         replay.benchmark(tmp_path, repeats=1)
+
+
+def test_replay_checks_backing_before_comparing_across_loads(tmp_path, replay):
+    pages = [page(tmp_path / f"page_{i:04d}.tif", seed=i) for i in (1, 2)]
+    library = tmp_path / "library"
+    row, = capture.import_cards(capture.pair_scans(pages), library, "replay", dpi=300)
+    backing = replay.scan_backing
+    measured = replay.app_cards.measured_row(library, row)
+
+    def compare(load_id, gap, damage=False):
+        source = row | {"load_id": load_id, "front_backing": json.dumps({"clearance": gap})}
+        source["front_backing_sha256"] = "invalid" if damage else backing.page_checksum(source, "front")
+        if source.get("back_backing"):
+            source["back_backing_sha256"] = backing.page_checksum(source, "back")
+        receipt = replay.grader.measurement_key(library, source | measured)
+        return replay._comparable(library, source, measured | {backing.MEASURE_MEDIA: receipt})
+
+    assert compare("a", 20) == compare("b", 20) != compare("b", 19)
+    with pytest.raises(ValueError, match="backing"):
+        compare("c", 20, damage=True)
 
 
 def test_replay_rejects_incomplete_or_mixed_runs_and_unstable_output(tmp_path, replay, monkeypatch):

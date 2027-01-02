@@ -6,7 +6,7 @@ import threading
 import pytest
 from PIL import Image
 
-from card_grading import app, capture, catalogue, condition, grader, scan_backing
+from card_grading import app, app_cards, capture, catalogue, condition, grader, rgb, scan_backing
 from card_grading import measurement_review as review
 from independent_faces import linked_reading
 
@@ -223,6 +223,33 @@ def test_review_transaction_rolls_back_and_rejects_bad_requests(collection, monk
     assert app.read_catalogue(api.library) == original
     assert review.history(api.library, data["id"])["pending"] == 1
     assert json.dumps(data)
+
+
+def test_cancel_publishes_only_the_first_assessment_when_the_second_finishes_early(collection, monkeypatch):
+    _, rows = app.read_catalogue(collection.library)
+    before = [row.copy() for row in rows]
+    stop, second = threading.Event(), threading.Event()
+    completed = []
+
+    def read(library, row):
+        assert row["card_id"] in ("0", "1") and not row["centering_worst"]
+        if row["card_id"] == "1":
+            second.set()
+        else:
+            assert second.wait(5)
+        return measured()
+
+    def progress(index, total):
+        completed.append((index, total))
+        stop.set()
+
+    monkeypatch.setattr(capture, "CROP_WORKERS", 2)
+    monkeypatch.setattr(app, "measured_row", read)
+    assert app_cards.measure_centering(collection.library, rows, stop=stop.is_set, on_progress=progress) == 1
+    assert completed == [(1, 4)]
+    assert rows[0]["centering_worst"] == "53" and rows[1:] == before[1:]
+    monkeypatch.setattr(rgb, "MAX_PARALLEL_PIXELS", 1)
+    assert app_cards.measurement_workers(collection.library, rows) == 1
 
 
 def test_background_measure_does_not_overwrite_a_newer_decision_or_rescan(collection, monkeypatch):

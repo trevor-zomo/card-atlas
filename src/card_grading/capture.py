@@ -2086,6 +2086,12 @@ def _source_stamp(path: Path) -> tuple:
     return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
+def _save_crop_jpeg(card: Image.Image, path: Path, dpi: float | None) -> None:
+    # Preserve our exact feed marker. Never copy a camera comment to the crop.
+    marker = card.info["comment"] if scans.feed_edge(card) else b""
+    card.save(path, quality=95, comment=marker, **({"dpi": (dpi, dpi)} if dpi else {}))
+
+
 def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
                stop_event: threading.Event | None, *, portrait: bool = True, photo: bool = False,
                protected: bool = False, original_digest: str = "", check_page: bool = False,
@@ -2175,7 +2181,10 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
     elif min(card.size) < 170 or all(hi - lo < 4 for lo, hi in thumb.getextrema()):
         warnings.append("blur")
     score, size = picture_score(card), size_of(card, dpi)
-    card.save(kept)   # (as it is: a TIFF without compression loses nothing and is written in no time)
+    if kept.suffix == ".jpg":
+        _save_crop_jpeg(card, kept, dpi)
+    else:
+        card.save(kept)
     return CroppedPage(kept, note, dpi, score, size, scans.feed_edge(card),
                        "" if protected else miscut.edge_band(card, dpi), source, protected, stamp,
                        original_digest, thumb.tobytes(), tuple(warnings), surround, camera=camera,
@@ -2269,16 +2278,15 @@ def _stage_images(ordered: list[list[CroppedPage | None]], turned_sides: tuple[s
         if stop_event is not None and stop_event.is_set():
             raise CaptureError("Import was stopped")
         jpeg = page.path.with_suffix(".jpg")
-        dpi = page.dpi_or_source
-        with Image.open(page.path) as card:
-            if page.feed_edge:
-                scans.mark_edge(card, page.feed_edge)
-            angle = rotations[page.source] if rotations is not None else (180 if side in turned_sides else 0)
-            if angle and page.note in ("", NOTE_CUT_OFF):
-                card = scans.rotated_card(card, angle)
-            card.save(jpeg, quality=95, comment=card.info.get("comment", b""),
-                      **({"dpi": (dpi, dpi)} if dpi else {}))
-        page.path.unlink()  # Release the temporary TIFF as soon as the JPEG is ready.
+        if page.path != jpeg:
+            with Image.open(page.path) as card:
+                if page.feed_edge:
+                    scans.mark_edge(card, page.feed_edge)
+                angle = rotations[page.source] if rotations is not None else (180 if side in turned_sides else 0)
+                if angle and page.note in ("", NOTE_CUT_OFF):
+                    card = scans.rotated_card(card, angle)
+                _save_crop_jpeg(card, jpeg, page.dpi_or_source)
+            page.path.unlink()  # Release the temporary TIFF as soon as the JPEG is ready.
         fingerprint = ""
         if side == "front" or page.surround:
             # Fingerprinting and edge checks must see exactly the bytes going into the library.
@@ -2344,10 +2352,13 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     pages = [(index, side, source) for index, card_scan in enumerate(card_scans)
              for side, source in enumerate((card_scan.front, card_scan.back))]
     loaded: list[list[CroppedPage | None]] = [[None, None] for _ in card_scans]
+    # Only final crops can go straight to JPEG. Keep lossless working pixels
+    # through review, position reconciliation and any side-dependent turns.
+    suffix = "tif" if on_check or recovery is not None or turned_sides else "jpg"
     pool = ThreadPoolExecutor(max_workers=CROP_WORKERS)
     try:
         cropped = pool.map(lambda page: None if page[2] is None else _crop_page(
-            page[2], fallback_dpi, crops / f"card_{page[0]:05d}_{page[1]}.tif", stop_event,
+            page[2], fallback_dpi, crops / f"card_{page[0]:05d}_{page[1]}.{suffix}", stop_event,
             portrait=not preserve_sides, photo=photo or card_scans[page[0]].replacement, protected=protected,
             original_digest=transfer.record["files"][page[2].name] if transfer else "",
             check_page=bool((transfer or recovery) and not on_check),
@@ -2407,9 +2418,12 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         # input hash alone cannot supply a direct recipient's original later.
         if direct:
             direct.update(direct_pairs)
-    for index, sides in enumerate(loaded):
-        if not archived and (folder_upload or index in direct or protected or any(p and p.protected for p in sides)):
-            _stage_sources(sides)
+    if not archived:
+        # Each pair owns its private staging filenames. The review must wait
+        # for all copies and their checksums, even if one worker fails.
+        to_freeze = [sides for index, sides in enumerate(loaded)
+                     if folder_upload or index in direct or protected or any(p and p.protected for p in sides)]
+        scanner_evidence._map_files(_stage_sources, to_freeze, minimum=4, workers=CROP_WORKERS)
     if on_check:
         stamps = {p.path: _source_stamp(p.path) for pair in loaded for p in pair if p and p.path}
         checks = on_check(loaded, swaps, mispaired)

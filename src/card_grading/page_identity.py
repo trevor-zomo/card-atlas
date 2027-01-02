@@ -9,10 +9,11 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import scanner_evidence
+from card_grading import rgb, scanner_evidence
 from card_grading.scanner_guard import CaptureError
 
 SIDES = ("front", "back")
@@ -20,7 +21,7 @@ SIDES = ("front", "back")
 
 def raster(image: Image.Image) -> str:
     """Use all decoded RGB samples without depending on metadata or a quarter-turn."""
-    data = np.asarray(image.convert("RGB"))
+    data = rgb.pixels(image)
     # A sparse orientation key just orders candidates. Hash every pixel in a
     # winning orientation, including every tied candidate on uniform stock.
     choices = []
@@ -30,7 +31,10 @@ def raster(image: Image.Image) -> str:
         sample = view[::max(1, height // 16), ::max(1, width // 16)]
         choices.append((view.shape, sample.tobytes()))
     first = min(choices)
-    result = min(hashlib.sha256(np.ascontiguousarray(np.rot90(data, k))).hexdigest()
+    # OpenCV copies whole RGB triples into contiguous storage for SHA-256.
+    # Keep the sparse selection, including its tie rule, byte-for-byte stable.
+    turns = (None, cv2.ROTATE_90_COUNTERCLOCKWISE, cv2.ROTATE_180, cv2.ROTATE_90_CLOCKWISE)
+    result = min(hashlib.sha256(cv2.rotate(data, turns[k]) if k else data).hexdigest()
                  for k, key in enumerate(choices) if key == first)
     return f"{first[0][0]}x{first[0][1]}:{result}"
 
@@ -463,18 +467,26 @@ def incoming(library: Path, loaded: list, rows: list[dict]) -> set[int]:
     """Use the same evidence at operator review and final publication."""
     pairs, decoded = [], {}
     older = unarchived(rows)
+    pages = []
     for sides in loaded:
         pairs.append(tuple(p.input_sha256 if p else "" for p in sides))
-        for p in sides:
-            if not p or not p.path or not p.source:
-                continue
-            key = pixels(p.source)
-            if not scanner_evidence.matches(p.source, p.input_sha256):
-                raise CaptureError("The staged original changed. Keep all source files and try again.")
-            if key:
-                decoded[p.input_sha256] = key
-                if older and (old := _prior(p.source, scanner_evidence.file_stamp(p.source))):
-                    decoded[old] = key
+        pages.extend(p for p in sides if p and p.path and p.source)
+
+    def identify(page):
+        key = pixels(page.source)
+        if not scanner_evidence.matches(page.source, page.input_sha256):
+            raise CaptureError("The staged original changed. Keep all source files and try again.")
+        old = _prior(page.source, scanner_evidence.file_stamp(page.source)) if key and older else ""
+        return key, old
+
+    # Allow the same pixel budget as two working faces per task for an uncropped page.
+    parallel = len(pages) >= 8 and rgb.fits_batch((p.source for p in pages), 2 * rgb.MAX_PARALLEL_PIXELS)
+    results = scanner_evidence._map_files(identify, pages, workers=4 if parallel else 1)
+    for page, (key, old) in zip(pages, results, strict=True):
+        if key:
+            decoded[page.input_sha256] = key
+            if old:
+                decoded[old] = key
     return conflicts(library, pairs, rows, decoded)
 
 

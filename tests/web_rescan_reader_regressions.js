@@ -5,7 +5,7 @@
 // - Post-failure / post-receipt waitForLocalCards() duplicate-submission fence
 // - Open Identification reload on changed shared_faces / pair_hint (and non-shared pair_hint safety)
 // - Guided completion notice & rotation, including terminal/overtaken receipts and no-match outcomes
-// Executes the current JS/TS source files directly in entries.json order with zero network or scanner calls.
+// Executes the compiled entry and the exact tool requested by the page, with zero network or scanner calls.
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -155,6 +155,15 @@ function createEnv(initialState) {
   };
   page.window = page;
   vm.createContext(page);
+  page.document.head = {append(script) {
+    const [, name, expected] = /^\/static\/([a-z-]+)\.([a-f0-9]{16})\.js$/.exec(script.src);
+    const bytes = zlib.gunzipSync(fs.readFileSync(path.join(STATIC_DIR, "compiled", name + ".js.gz")));
+    assert.equal(require("node:crypto").createHash("sha256").update(bytes).digest("hex").slice(0,16), expected);
+    queueMicrotask(() => {
+      vm.runInContext(bytes.toString(), page, {filename:name + ".js"});
+      script.onload();
+    });
+  }};
   vm.runInContext(APP_SOURCE, page, { filename: "app-source.js" });
 
   const run = code => vm.runInContext(code, page);

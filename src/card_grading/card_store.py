@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
+from functools import lru_cache
 
 from card_grading import card_history
 
@@ -33,7 +34,7 @@ class Snapshot:
         order, cards = {}, {}
         for seq, cid, raw in db.execute("SELECT seq,card_id,data_json FROM cards ORDER BY seq"):
             order[seq] = cid
-            cards[cid] = json.loads(raw)
+            cards[cid] = parse(raw)
         return cls(order, cards)
 
 
@@ -45,9 +46,25 @@ def values(row: dict[str, str]) -> tuple[str, ...]:
     return (*(row.get(key, "") for key in INDEXED), _encode(row))
 
 
+@lru_cache(maxsize=2048)
+def _flat(raw: str) -> dict[str, str] | None:
+    row = json.loads(raw)
+    if type(row) is dict and all(type(value) is str for value in row.values()):
+        return row
+    return None
+
+
+def parse(raw: str) -> dict[str, str]:
+    """Reuse parsing by exact SQLite value only. Every read still observes the current transaction."""
+    if isinstance(raw, str) and len(raw) <= 4096 and (card := _flat(raw)) is not None:
+        return card.copy()
+    # Never retain large fields or share a nested value from a nonstandard catalogue.
+    return json.loads(raw)
+
+
 def decode(raw: str, defaults: dict[str, str]) -> dict[str, str]:
     """Columns added since the last edit read as blank without rewriting the card."""
-    row = json.loads(raw)
+    row = parse(raw)
     return row if len(row) == len(defaults) else defaults | row
 
 

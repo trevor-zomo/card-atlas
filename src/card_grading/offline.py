@@ -38,6 +38,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Literal, overload
 
 from card_grading import pricedb, prices, sets
 
@@ -103,11 +104,49 @@ def _export(library: Path) -> dict:
             "cards": sum(len(of_set["cards"]) for of_set in exported), "sets": exported}
 
 
-def guide_export(library: Path, sync: bool = True) -> dict:
+def _encoded(export: dict) -> tuple[bytes, str]:
+    return json.dumps(export, separators=(",", ":")).encode(), export["version"]
+
+
+def _transfer_digest(version: str, data: bytes) -> str:
+    digest = hashlib.sha256(version.encode("ascii"))
+    digest.update(data)
+    return digest.hexdigest()
+
+
+def _emit_guide(library: Path) -> None:
+    """Send the exact HTTP payload so a large export never has to be rebuilt on the server thread."""
+    data, version = _encoded(_export(library))
+    digest = _transfer_digest(version, data)
+    sys.stdout.buffer.write(f"{version} {digest}\n".encode("ascii"))
+    sys.stdout.buffer.write(data)
+
+
+def _worker_guide(library: Path) -> tuple[bytes, str]:
+    code = ("import pathlib, sys; from card_grading import offline; "
+            "offline._emit_guide(pathlib.Path(sys.argv[1]))")
+    made = subprocess.run([sys.executable, "-c", code, str(library)], capture_output=True, check=True,
+                          timeout=600, env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)})
+    header, _, data = made.stdout.partition(b"\n")
+    version, digest = header.decode("ascii").split(" ")
+    if not re.fullmatch(r"[0-9a-f]{16}", version) or _transfer_digest(version, data) != digest:
+        raise ValueError("Incomplete guide from worker")
+    return data, version
+
+
+@overload
+def guide_export(library: Path, sync: bool = True, *, encoded: Literal[False] = False) -> dict: ...
+
+
+@overload
+def guide_export(library: Path, sync: bool = True, *, encoded: Literal[True]) -> tuple[bytes, str]: ...
+
+
+def guide_export(library: Path, sync: bool = True, *, encoded: bool = False) -> dict | tuple[bytes, str]:
     """``_export``, by a process of its own when the price lists are large.
 
-    Complete lists take ten seconds. Python computes in one thread at a time, so that the app would keep every page
-    and picture waiting meanwhile. Without that process, the export is made here.
+    Large lists can take several seconds. Keep page and picture requests responsive while they are built.
+    With encoded=True return the compact JSON and its version. Other callers get the usual dictionary.
 
     Changed CSV files are taken in first, which needs the library's lock. The rest does without it: a request may hold
     it and wait for the export, and both would wait for ever. The app has taken them in by then (``sync=False``).
@@ -115,13 +154,11 @@ def guide_export(library: Path, sync: bool = True) -> dict:
     if sync:
         pricedb.ensure_synced(library)
     if (db := library / pricedb.DB_FILE).is_file() and db.stat().st_size >= APART_BYTES:
-        code = ("import json, pathlib, sys; from card_grading import offline; "
-                "sys.stdout.write(json.dumps(offline._export(pathlib.Path(sys.argv[1]))))")
         with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-            made = subprocess.run([sys.executable, "-c", code, str(library)], capture_output=True, check=True,
-                                  timeout=600, env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)})
-            return json.loads(made.stdout)
-    return _export(library)
+            data, version = _worker_guide(library)
+            return (data, version) if encoded else json.loads(data)
+    result = _export(library)
+    return _encoded(result) if encoded else result
 
 
 def main(argv: list[str] | None = None) -> None:

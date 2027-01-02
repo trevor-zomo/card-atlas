@@ -2,6 +2,7 @@
 
 import gzip
 import importlib.util
+import json
 import shutil
 import subprocess
 import sys
@@ -29,7 +30,9 @@ def test_wheel_contains_the_app_and_the_standalone_review_assets(tmp_path):
     subprocess.run([sys.executable, "-c", 'import setuptools.build_meta as b; b.build_wheel("dist")'],
                    cwd=tmp_path, capture_output=True, text=True, check=True, timeout=60)
     wheel, = (tmp_path / "dist").glob("*.whl")
-    expected = {"index.html", "cards.svg", "compiled/app.css.gz", "compiled/app.js.gz", "compiled/manifest.json"}
+    expected = {"index.html", "cards.svg", "compiled/manifest.json", "compiled/index.html.br"}
+    for asset in json.loads((STATIC_DIR / "compiled/manifest.json").read_text())["assets"]:
+        expected.update({f"compiled/{asset}.gz", f"compiled/{asset}.br"})
     for kind in ("recovery", "precision", "severity"):
         expected.update({f"{kind}.css", f"js/{kind}.js"})
     with zipfile.ZipFile(wheel) as package:
@@ -45,15 +48,17 @@ def web_copy(tmp_path):
     return shutil.copytree(STATIC_DIR, tmp_path / "src/card_grading/app_static")
 
 
-@pytest.mark.parametrize("damage", ["missing", "truncated", "mismatched", "template"])
+@pytest.mark.parametrize("damage", ["missing", "truncated", "mismatched", "template", "worker", "brotli"])
 def test_incomplete_build_never_publishes_a_broken_page(web_copy, damage):
     script = web_copy / "compiled/app.js.gz"
+    if damage in ("worker", "brotli"):
+        script = web_copy / ("compiled/guide-worker.js.gz" if damage == "worker" else "compiled/app.css.br")
     packed = script.read_bytes()
     page = web_copy / "index.html"
     template = page.read_bytes()
     if damage == "missing":
         script.unlink()
-    elif damage == "truncated":
+    elif damage in ("truncated", "worker", "brotli"):
         script.write_bytes(packed[:10])
     elif damage == "mismatched":
         script.write_bytes(gzip.compress(b"wrong version"))
@@ -95,6 +100,20 @@ def test_bun_rebuild_is_reproducible_and_type_errors_preserve_last_build(tmp_pat
     saved = files()
     result = build("--check")
     assert result.returncode == 0, result.stdout + result.stderr
+    core = web_copy / "js/core.js"
+    original_js = core.read_text()
+    core.write_text(original_js + '\n$("guide-grade").showModal();\n')
+    result = build()
+    assert result.returncode and "TS2339" in result.stdout + result.stderr
+    assert files() == saved
+    core.write_text(original_js)
+    html = web_copy / "index.html"
+    original_html = html.read_text()
+    html.write_text(original_html.replace('<select id="guide-grade"', '<div id="guide-grade"'))
+    result = build()
+    assert result.returncode and "TS2339" in result.stdout + result.stderr
+    assert files() == saved
+    html.write_text(original_html)
     progress = web_copy / "js/progress.ts"
     original = progress.read_text()
     progress.write_text(original + '\nconst invalidCount: number = "one";\n')

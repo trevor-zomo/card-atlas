@@ -1,34 +1,35 @@
 {
   "scripts": [
+    "feature-files.ts",
+    "guide-search.ts",
+    "guide-client.ts",
+    "snapshot.ts",
+    "dom.ts",
     "core.js",
+    "filters.ts",
+    "library-sync.ts",
+    "settings.ts",
     "progress.ts",
-    "home.js",
-    "sets.js",
-    "views.js",
-    "saved-pilot.js",
+    "home.ts",
+    "sets.ts",
+    "views.ts",
+    "saved-pilot.ts",
     "inspection.ts",
     "detail.js",
-    "review.js",
-    "duplex.js",
-    "precision.js",
-    "recovery.js",
-    "severity.js",
-    "defects.js",
-    "workbench.js",
-    "calibration.js",
-    "intake.js",
+    "review.ts",
+    "tools.ts",
+    "intake.ts",
     "copy-review.js",
-    "rescans.js",
-    "workspace.js",
+    "copy-decisions.ts",
+    "rescans.ts",
+    "workspace.ts",
+    "identity-reader.ts",
     "identities.js",
-    "activity.js",
-    "repairs.js",
-    "cleanup.js",
-    "inbox.js",
-    "storage.js",
-    "quick.js",
-    "grading.js",
-    "jobs.js"
+    "identity-review.ts",
+    "activity.ts",
+    "cleanup.ts",
+    "inbox.ts",
+    "jobs.ts"
   ],
   "styles": [
     "styles.css",
@@ -43,5 +44,38 @@
     "organize.css",
     "cover.css",
     "decisions.css"
-  ]
+  ],
+  "workers": {
+    "guide-worker": [
+      "guide-search.ts",
+      "guide-worker.ts"
+    ]
+  },
+  "features": {
+    "calibration": [
+      "calibration.ts"
+    ],
+    "repair": [
+      "repairs.ts"
+    ],
+    "inspection": [
+      "duplex.ts",
+      "precision.js",
+      "recovery.js",
+      "severity.js",
+      "defects.ts",
+      "workbench.ts",
+      "findings.ts"
+    ],
+    "organize": [
+      "storage.ts",
+      "quick.ts",
+      "grading.ts"
+    ],
+    "comparison": [
+      "compare-scans.ts",
+      "compare-load.ts",
+      "measurement-history.ts"
+    ]
+  }
 }

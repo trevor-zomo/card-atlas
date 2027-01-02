@@ -5,6 +5,9 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,13 +48,44 @@ def test_benchmark_uses_a_temporary_library_and_reports_only_measurements(tmp_pa
     result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=40, check=True)
     stats = json.loads(result.stdout)
     assert stats["price_rows"] == 1 and stats["cards"] == 0 and stats["guide_version"]
-    assert {"first_state", "repeat_state", "search #130", "search Topps", "search a"} == stats["milliseconds"].keys()
+    assert {"first_state", "guide_ready", "reopened_guide", "repeat_state", "repeat_jobs", "index",
+            "search #130", "search Topps", "search a"} == stats["milliseconds"].keys()
+    assert stats["milliseconds"]["guide_ready"] >= stats["milliseconds"]["first_state"]
     assert all(ms >= 0 for ms in stats["milliseconds"].values())
     assert not any(value in result.stdout for value in (str(source), "TEST PLAYER", "private note"))
     assert list(source.iterdir()) == [guide] and guide.read_text() == contents
     refused = subprocess.run([*command, "--clone", source], cwd=tmp_path, capture_output=True, text=True, timeout=10)
     assert refused.returncode and "temporary copy" in refused.stderr
     assert list(source.iterdir()) == [guide] and guide.read_text() == contents
+
+
+def test_edit_benchmark_only_runs_on_disposable_data_and_verifies_deltas(tmp_path):
+    command = [sys.executable, ROOT / "scripts/pretend_server.py", "--demo", "--benchmark-edit"]
+    destination = tmp_path / "persistent"
+    refused = subprocess.run([*command, "--clone", destination], capture_output=True, text=True, timeout=10)
+    assert refused.returncode and "temporary copy" in refused.stderr and not destination.exists()
+    run = subprocess.run([*command, "--benchmark"], capture_output=True, text=True, check=True, timeout=60)
+    stats = json.loads(run.stdout)["edit"]
+    assert stats["save_ms"] >= 0 and stats["refresh_ms"] >= 0 and stats["repeats"] == 7
+    assert 0 < stats["delta_bytes"] < stats["full_bytes"] and "Benchmark shelf" not in run.stdout
+
+
+def test_benchmark_waits_for_late_guide_and_rejects_inconsistent_versions(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from scripts import benchmark_library
+
+    def snapshot(version):
+        return {"guide_version": version, "cards": [], "price_db": {"guide_rows": 0, "checklist_rows": 0}}
+
+    for first, ready in (("", "one"), ("wrong", "one"), ("", "wrong"), ("", "")):
+        states = iter([snapshot(first), snapshot(ready), snapshot(ready)])
+        api = SimpleNamespace(state=states.__next__, job_progress=dict, guide=lambda: (b'{"sets":[]}', "one"))
+        if first or ready != "one":
+            with pytest.raises(RuntimeError, match="guide"):
+                benchmark_library.measure_library(api, repeats=1)
+        else:
+            report = benchmark_library.measure_library(api, repeats=1)
+            assert report["guide_version"] == ready and not report["initial_guide_ready"]
 
 
 def test_ui_checks_reject_existing_output_or_network_mode_before_creating_a_library(tmp_path):
@@ -81,8 +115,12 @@ def test_fresh_does_not_remove_unowned_folders_or_source(tmp_path):
     assert original.read_text() == "keep me"
 
 
-def test_browser_harness_default_command(tmp_path, js_runtime):
-    result = subprocess.run([js_runtime, ROOT / "tests/page_harness.js"], env={**os.environ, "PYTHON": sys.executable},
+# The default command, and the scenarios it leaves out that no other test starts.
+@pytest.mark.parametrize("flag", ["", "--identity-faces", "--poll-scan", "--pricing-evidence", "--pricing-handling",
+                                  "--shared-review"])
+def test_browser_harness_default_command(tmp_path, js_runtime, flag):
+    result = subprocess.run([js_runtime, ROOT / "tests/page_harness.js", *flag.split()],
+                            env={**os.environ, "PYTHON": sys.executable},
                             cwd=tmp_path, capture_output=True, text=True, timeout=40)
     assert result.returncode == 0, result.stderr or result.stdout
     report = json.loads(result.stdout)

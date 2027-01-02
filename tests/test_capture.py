@@ -1435,8 +1435,18 @@ def test_leading_edge_follows_the_jpeg_through_orientation_and_side_changes(tmp_
     folder, library = tmp_path / "pages", tmp_path / "library"
     save(fed(photo_card(1)), folder / "page_01.tif")
     save(fed(print_card()), folder / "page_02.tif")
-    row, = capture.import_cards(capture.pair_scans(sorted(folder.glob("*.tif"))), library, "box",
-                                turned_sides=("front",))
+    pages = capture.pair_scans(sorted(folder.glob("*.tif")))
+
+    def review(loaded, swaps, mispaired):
+        assert all(p.path.suffix == ".tif" for p in loaded[0])
+        return {}
+
+    direct, = capture.import_cards(pages, tmp_path / "direct", "box")
+    reviewed, = capture.import_cards(pages, tmp_path / "review", "box", on_check=review)
+    for field in ("front_file", "back_file"):
+        original = (tmp_path / "review" / reviewed[field]).read_bytes()
+        assert (tmp_path / "direct" / direct[field]).read_bytes() == original
+    row, = capture.import_cards(pages, library, "box", turned_sides=("front",))
     assert capture.is_cut_off(row)
     for side, edge in [("front", turned), ("back", start)]:
         with Image.open(library / row[side + "_file"]) as image:

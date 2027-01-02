@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from card_grading import activity, app, backup, capture, catalogue
+from card_grading import activity, app, backup, capture, card_store, catalogue
 
 
 def _sample_rows() -> tuple[list[str], list[dict[str, str]]]:
@@ -44,6 +44,85 @@ def test_write_and_read_use_sqlite_and_mirror_csv(tmp_path: Path) -> None:
     assert catalogue.count_cards(tmp_path) == 2
     assert catalogue.get_card(tmp_path, "box01-0002")["player"] == "Reggie Jackson"
     assert catalogue.get_card(tmp_path, "missing") is None
+    got_rows[0]["player"] = "not saved"
+    assert catalogue.get_card(tmp_path, "box01-0001") == rows[0]
+    nested = '{"fields":["first"]}'
+    card_store.parse(nested)["fields"].clear()
+    assert card_store.parse(nested) == {"fields": ["first"]}
+
+
+def test_review_reads_see_commits_and_reopen_after_a_database_replacement(tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    cols, rows = _sample_rows()
+    for library in (tmp_path, other):
+        capture.write_catalogue(library / "cards.csv", cols, rows)
+    initial = catalogue.revision(tmp_path)
+    replacement = catalogue.revision(other)
+    assert initial and replacement and replacement != initial
+    connections = []
+    connect = catalogue._connect
+
+    def opened(path):
+        conn = connect(path)
+        connections.append(conn)
+        return conn
+
+    monkeypatch.setattr(catalogue, "_connect", opened)
+    db = tmp_path / "cards.db"
+    with catalogue.review_reads(tmp_path):
+        assert catalogue.revision(tmp_path) == initial
+        assert catalogue.revision(tmp_path) == initial
+        assert len(connections) == 1
+        # No transaction may hide a commit from another connection.
+        with contextlib.closing(connect(db)) as writer:
+            writer.execute("UPDATE meta SET value='next' WHERE key='revision'")
+        assert catalogue.revision(tmp_path) == "next"
+        assert catalogue.revision(other) == replacement
+        os.replace(other / "cards.db", db)
+        assert catalogue.revision(tmp_path) == replacement
+        with pytest.raises(sqlite3.OperationalError):
+            catalogue.review_data(tmp_path, "SELECT * FROM missing_table")
+        assert catalogue.revision(tmp_path) == replacement
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+
+
+def test_fast_mirror_preserves_column_order_missing_fields_and_csv_quoting(tmp_path):
+    cols, rows = _sample_rows()
+    rows[0]["player"] = 'María, "Mimi"\r\nGómez'
+    rows.append(dict(reversed(list(rows[0].items()))))
+    rows.append({"year": "1981", "player": None, "other": "omitted", "card_number": 0})
+    expected = io.StringIO(newline="")
+    writer = csv.DictWriter(expected, fieldnames=cols, restval="", extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    path = tmp_path / "cards.csv"
+    catalogue._write_csv_atomic(path, cols, rows)
+    assert path.read_bytes() == expected.getvalue().encode()
+
+
+def test_catalogue_overwrite_only_writes_changed_slots_and_preserves_order(tmp_path):
+    path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    capture.write_catalogue(path, cols, rows)
+    with contextlib.closing(sqlite3.connect(tmp_path / "cards.db")) as db:
+        db.executescript("""
+            CREATE TABLE changes (op TEXT, slot INTEGER);
+            CREATE TRIGGER track_edit AFTER UPDATE ON cards BEGIN INSERT INTO changes VALUES ('edit', new.seq); END;
+            CREATE TRIGGER track_add AFTER INSERT ON cards BEGIN INSERT INTO changes VALUES ('add', new.seq); END;
+            CREATE TRIGGER track_drop AFTER DELETE ON cards BEGIN INSERT INTO changes VALUES ('drop', old.seq); END;
+        """)
+        rows[1]["player"] = "Corrected"
+        capture.write_catalogue(path, cols, rows)
+        assert db.execute("SELECT * FROM changes").fetchall() == [("edit", 1)]
+        capture.write_catalogue(path, cols, rows[::-1] + rows[:1])
+        assert capture.read_catalogue(path) == (cols, rows[::-1] + rows[:1])
+        capture.write_catalogue(path, cols, rows[:1])
+        assert capture.read_catalogue(path) == (cols, rows[:1])
+        capture.write_catalogue(path, cols, [])
+        assert capture.read_catalogue(path) == (cols, [])
 
 
 def test_review_writes_only_changed_cards_and_rolls_back_everything_on_failure(tmp_path):
