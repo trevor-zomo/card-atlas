@@ -36,7 +36,7 @@ Earlier versions cut the last 9 mm off a page when a shadow or a hair crossed th
 .venv/bin/python drivers/ff680w/recover_rows.py --library "$HOME/Pictures/Card Grading Tests" --write
 ```
 
-A repaired pass is measured again and keeps its short TIFF, `sane.json` and `report.json` as `*.original`. The calibration page checks the short TIFF and the old `sane.json` each time it opens the pass. An earlier-start trial goes through `analyse` instead, described below. If a file does not match its JPEG or the new measurements do not confirm the pass, it stays as it was.
+A repaired pass is measured again and keeps its short TIFF, `sane.json` and `report.json` as `*.original`. The calibration page checks the short TIFF and the old `sane.json` each time it opens the pass. An earlier-start trial goes through `analyse`, described below, and keeps `comparison.json` as well. If a file does not match its JPEG or the new measurements do not confirm the pass, it stays as it was.
 
 Newer passes carry checksums of their files (`evidence` in `report.json`) and are never rewritten. Scan those cards again instead.
 
@@ -152,7 +152,7 @@ After verified restoration, review a private copy of the run offline. Set `run_i
 
 On the tested card, the −50 pass left **16 leading rows on the front and 37 on the back**, up from 0 and 5 at zero. All eight corners were visible after rechecking the back. The front had only four rows to spare. At 600 dpi a 2½-inch card tilted by 1° can put one corner about 13 rows closer to the start than the midpoint of that edge. Check both tips on each new capture.
 
-The back transfer contained 2,362 rows. Epson still reported paper end at row 2,146, partway through the card. For this −50 trial only, the analyser checks for one standard card continuing across that marker and ending within the next 30 rows. The rest of the window must match the textured backing on both sides. The TIFF can then use the complete original JPEG. The receipt keeps the marker in `expected_lines`, the initial TIFF height in `initial_lines` and the updated height in `received_lines`. The original JPEGs are never overwritten. A page that only a shadow cut short is completed by the regular paper-end check.
+The back transfer contained 2,362 rows. Epson still reported paper end at row 2,146, partway through the card. For this −50 trial only, the analyser checks for one standard card continuing across that marker and ending within the next 30 rows. The rest of the window must match the textured backing on both sides. The TIFF can then use the complete original JPEG. The receipt keeps the marker in `expected_lines`, the initial TIFF height in `initial_lines` and the updated height in `received_lines`. The original JPEGs are never overwritten. A page that only a shadow cut short is completed by the regular paper-end check. When `analyse` replaces a short TIFF, the old TIFF, `sane.json`, `report.json` and `comparison.json` stay next to the new files as `*.original`. A folder with two versions of a page cannot be imported as a load. Export a clean pair with `review` instead.
 
 ### Review both complete frames without another feed
 

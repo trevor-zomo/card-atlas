@@ -540,6 +540,9 @@ def test_offline_analysis_recovers_original_pixels_once_without_a_feed(tmp_path,
     after = _snapshot(folder)
     for name in ("request.json", "restored.json", "page_0001.jpg", "page_0002.jpg", "page_0002.tif"):
         assert before[name] == after[name]
+    # The first analysis had no report to replace.
+    assert {n for n in after if n.endswith(".original")} == {"page_0001.tif.original", "sane.json.original"}
+    assert all(after[n + ".original"] == before[n] for n in ("page_0001.tif", "sane.json"))
     assert trial.execute(tmp_path, "analyse", run=folder.name) == summary
     assert _snapshot(folder) == after
     # A full TIFF in a different trial cannot bypass the paper-end test.

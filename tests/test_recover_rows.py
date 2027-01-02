@@ -178,8 +178,18 @@ def test_trial_goes_through_its_own_check(tool, tmp_path, capsys):
     driver = json.loads((folder / "sane.json").read_text())
     (folder / "sane.json").write_text(json.dumps(driver | {"settings": {"resolution": 600}}))
     (folder / "report.json").write_text('{"scan_seconds": 7}')
+    (folder / "comparison.json").write_text("{}")
+    before, modes = _snapshot(folder), _modes(folder, 0o600)
     tool.main(["--library", str(tmp_path), "--write"])
     assert "lead-trials" in capsys.readouterr().out
     assert json.loads((folder / "comparison.json").read_text())["all_edges_clear"]
     with Image.open(folder / "page_0001.tif") as saved:
         assert saved.height == ROWS
+    # A trial keeps the same old files as an ordinary pass, and all of them stay private.
+    after, archived = _snapshot(folder), ("page_0001.tif", "sane.json", "report.json", "comparison.json")
+    assert {n for n in after if n.endswith(".original")} == {n + ".original" for n in archived}
+    for name in archived:
+        assert after[name + ".original"] == before[name] and after[name][1] != before[name][1]
+    assert _modes(folder).items() >= modes.items() and all(_modes(folder)[n + ".original"] == 0o600 for n in archived)
+    tool.main(["--library", str(tmp_path), "--write"])
+    assert "Repaired 0" in capsys.readouterr().out and _snapshot(folder) == after

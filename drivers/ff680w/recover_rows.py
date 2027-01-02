@@ -1,9 +1,9 @@
 """Give saved "Overscan + paper end" passes the rows that an earlier check cut off at the far edge.
 
 Works offline from the original JPEGs and never opens the scanner. It only lists the passes unless
---write is set. The short TIFF and both records then stay next to the new ones as *.original. An
-earlier-start trial goes through the analyse step of lead_trial.py instead. A pass that carries
-checksums is never rewritten.
+--write is set. The short TIFF and the records then stay next to the new ones as *.original. An
+earlier-start trial goes through the analyse step of lead_trial.py, which keeps them too. A pass
+that carries checksums is never rewritten.
 """
 
 from __future__ import annotations

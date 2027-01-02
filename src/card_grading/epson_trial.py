@@ -164,11 +164,16 @@ def stage_pages(folder: Path, stage: Path, codes: list[int], driver: dict) -> li
         if clear is not None and page["received_lines"] == end:
             page.update({"card_crosses_paper_end": True} if crossing else {},
                         received_lines=image.height, initial_lines=end, backing_checked_from=clear)
+            _preserve_original(source, stage)
             image.save(target, format="TIFF", compression="raw", dpi=(DPI, DPI))
         else:
             # Calibration only reads pages. Keep intact originals byte for byte.
             os.link(source, target)
         pages.append(target)
+    if any(stage.glob("page_*.original")):  # The old measurements belong to the old page.
+        for name in ("sane.json", "report.json", "comparison.json"):
+            if (folder / name).exists():
+                _preserve_original(folder / name, stage)
     (stage / "sane.json").write_text(json.dumps(driver, indent=2))
     return pages
 
